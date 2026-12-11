@@ -1,0 +1,22 @@
+[package]
+name = "memmap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "memmap"
+
+[features]
+benchmarks = []
+
+[[bin]]
+name = "memmap"
+path = "src/main.rs"
+required-features = ["benchmarks"]
+
+[[bin]]
+name = "transfer_profile"
+path = "src/bin/transfer_profile.rs"
+required-features = ["benchmarks"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }

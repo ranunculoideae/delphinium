@@ -1,0 +1,7 @@
+# The title itself needs AVX2, FMA and BMI2 to run, so any host that runs it has x86-64-v3.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# `cargo diag`: the release build with the diagnostics feature, in target\diag.
+[alias]
+diag = "build --profile diag -p delphinium --features diagnostics"

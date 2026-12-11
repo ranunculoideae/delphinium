@@ -1,0 +1,7 @@
+# Normalize all text files to LF across Windows and WSL.
+* text=auto eol=lf
+
+# The translated shader cache hashes these sources verbatim.
+# Keep cache keys stable across Git checkout settings.
+crates/shaders/src/**/*.rs text eol=lf
+crates/d3d12x/src/shader_cache.rs text eol=lf

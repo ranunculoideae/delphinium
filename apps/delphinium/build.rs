@@ -1,0 +1,270 @@
+//! Exports the two data symbols the D3D12 loader reads to pick the Agility
+//! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
+//!
+//! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
+//! by the layer from `target/shader-replace/`, compiled. They are compiled
+//! here so that no build of the program leaves them out or behind their
+//! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
+//! that is missing or older than the source or than any include (`*.hlsli`,
+//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
+//! source is copied beside the output. A file that fails, or is misnamed,
+//! fails the build. A source may also be named `<name>.<16 hex>.<stage>.hlsl`,
+//! the name for people; two sources of one program fail the build. Every
+//! source's `mad()`s compile fused (`build_support/fused_mads.rs`).
+//!
+//! The compiler is dxc: the one `DXC` names, else on a Windows host the
+//! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
+//! default, stated); validation on, which also writes the container's hash
+//! (native D3D12 refuses a container without one outside developer mode);
+//! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
+//! `-Qstrip_debug` defensively ensures no debug container section is emitted
+//! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
+//! outputs byte-for-byte identical).
+//!
+//! The script runs again when anything under `shaders/` changes, and when
+//! the output folder does: a compiled file taken out of it (to see a fault
+//! go with a replacement) is put back by the next build. A build that
+//! wrote into that folder is therefore followed by one more run of the
+//! script, which writes nothing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
+
+#[path = "build_support/fused_mads.rs"]
+mod fused_mads;
+#[path = "build_support/shader_sources.rs"]
+mod shader_sources;
+use shader_sources::{output_name, source_files};
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
+        // not while Windows starts the process: mods that read the host's
+        // name then see `DELPHINIUM_HOST_NAME` (`src/host_name.rs`).
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
+        // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
+        // its first use, after `agility::choose` set it in `main`.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
+    replacements();
+}
+
+/// A replacement's stage names and dxc's target profiles.
+const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+
+/// The target profile of a file named `<16 hex>.<stage>` (without its
+/// extension); `None` for any other name.
+fn profile(name: &str) -> Option<&'static str> {
+    let (hash, stage) = name.split_once('.')?;
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The newest include under `dir`, by modification time.
+fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            newest_include(&path, newest);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            *newest = (*newest).max(modified(&path));
+        }
+    }
+}
+
+fn dxc() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    #[cfg(windows)]
+    {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("dxc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
+        }
+    }
+    "dxc".into()
+}
+
+/// One file compiled; written beside the output and renamed, so a reader
+/// never sees half a file, and on failure the old output stays.
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    heap_size: Option<u32>,
+    opt_flag: &str,
+    wave32: bool,
+) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if let Some(size) = heap_size {
+        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
+        // 1.9, and the DXIL it emits is what every existing replacement uses.
+        command.arg(format!("-DVIEW_HEAP_SIZE={size}u"));
+    }
+    if wave32 {
+        command.arg("-DHOST_WAVE=32");
+    }
+    let run = command
+        .arg(from)
+        .arg("-Fo")
+        .arg(&part)
+        .output()
+        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    if !run.status.success() {
+        return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    let marked = std::fs::read(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+    let fused = fused_mads::unmark_precise(marked).map_err(|e| format!("{}: {e}", from.display()))?;
+    std::fs::write(&part, fused).map_err(|e| format!("{}: {e}", part.display()))?;
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
+/// near 260 MB on the largest (3 MiB) source and near 110 MB on
+/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
+/// driver's compiler at runtime, not dxc.)
+fn parallel_jobs() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
+fn replacements() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let shaders = repo.join("shaders");
+    let out = repo.join("target").join("shader-replace");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let mut sources = source_files(&shaders.join("replace")).unwrap_or_else(|e| {
+        panic!("{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build")
+    });
+    sources.sort();
+    let mut failed: Vec<String> = Vec::new();
+    // Each source with the name its output takes, `<key>.<stage>`: the last two parts of its
+    // stem, a name for people before them or not. A program has one source.
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for path in sources {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(output_name) else { continue };
+        let name = name.to_owned();
+        match files.iter().find(|(other, n)| *n == name && other.extension() == path.extension()) {
+            Some((other, _)) => failed.push(format!("{} and {}: two sources of {name}", other.display(), path.display())),
+            None => files.push((path, name)),
+        }
+    }
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    // The loader takes every file it finds there, so one whose source has gone goes too.
+    shader_sources::prune(&out, &files.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>());
+    let mut include = None;
+    newest_include(&shaders, &mut include);
+    let fused_mads = Path::new(env!("CARGO_MANIFEST_DIR")).join("build_support").join("fused_mads.rs");
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    for (path, name) in &files {
+        let (name, Some(kind)) = (name.as_str(), path.extension().and_then(|e| e.to_str())) else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "views" | "interface") {
+            continue;
+        }
+        let Some(profile) = profile(name) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+            continue;
+        };
+        let from = modified(path).max(modified(&fused_mads));
+        if kind != "hlsl" {
+            let to = out.join(format!("{name}.{kind}"));
+            if modified(&to) < from
+                && let Err(e) = std::fs::copy(path, &to)
+            {
+                failed.push(format!("{}: {e}", to.display()));
+            }
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // The user-data dwords it says it reads, which the loader compares with the translation's.
+        let user = out.join(format!("{name}.user"));
+        match source.lines().find_map(|line| line.trim().strip_prefix("// user data:")) {
+            Some(words) if std::fs::read_to_string(&user).ok().as_deref() != Some(words.trim()) => {
+                std::fs::write(&user, words.trim()).unwrap_or_else(|e| panic!("{}: {e}", user.display()));
+            }
+            Some(_) => {}
+            None => drop(std::fs::remove_file(&user)),
+        }
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let uses_layout = shader_sources::includes_heap_layout(&source, dir, &|p| std::fs::read_to_string(p).ok());
+        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        // A source written for both widths of host wave (it names `HOST_WAVE`, the console's
+        // 64 unset) is also compiled for hosts of 32-lane waves, with the portable heap such hosts make.
+        let waves = source.contains("HOST_WAVE");
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        ]
+        .into_iter()
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
+        .chain(waves.then(|| (out.join("wave32"), uses_layout.then_some(1_000_000), "-O3", true)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain((needs_nvidia_od && uses_layout).then(|| {
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+        }))
+        .collect();
+        for (dir, heap_size, opt_flag, wave32) in variants {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, wave32));
+        }
+    }
+    if !jobs.is_empty() {
+        let compiler = dxc();
+        // Every job runs in the pool (see `parallel_jobs`), largest first, so
+        // the longest compiles never start last and run alone.
+        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        let workers = parallel_jobs().min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let compile_failed = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, wave32)) = jobs.get(index) else {
+                            break;
+                        };
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, wave32) {
+                            compile_failed.lock().unwrap().push((index, e));
+                        }
+                    }
+                });
+            }
+        });
+        let mut compile_failed = compile_failed.into_inner().unwrap();
+        compile_failed.sort_by_key(|(index, _)| *index);
+        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}

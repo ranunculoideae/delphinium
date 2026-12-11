@@ -1,0 +1,25 @@
+[package]
+name = "shader-verification"
+description = "Ray-tracing programs verified: one scene as a console-format structure for the reference and as host structures for the translation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# On Windows only, as `shader-diff`: the host structures (`host`), the harness of
+# `shader-diff` and its reference, and the replacements as the layer applies them.
+[dependencies]
+shaders = { workspace = true, features = ["host"] }
+d3d12x.workspace = true
+shader-diff = { path = "../shader-diff" }
+# The archive's records (`game::sgd5`), and the key a program is known by.
+loader.workspace = true
+blake3.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[lints]
+workspace = true
