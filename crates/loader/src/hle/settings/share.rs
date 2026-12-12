@@ -732,7 +732,7 @@ mod tests {
     fn entries() -> Vec<Entry> {
         vec![
             entry(SETTINGS_SECTION, "gamma", "default"),
-            entry(SETTINGS_SECTION, "upscaler_mode", "default"),
+            entry(SETTINGS_SECTION, "upscaler", "default"),
             entry(MENU_SECTION, "style", "new"),
             entry(MENU_SECTION, "see", "30"),
             entry(MENU_SECTION, "text", "large"),
@@ -757,7 +757,7 @@ mod tests {
         assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
         assert!(plan.ignored.is_empty(), "{:?}", plan.ignored);
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
-        assert_eq!(keys, ["gamma", "upscaler_mode"]);
+        assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
         assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text("large")]);
         assert_eq!(plan.starts.len(), 1);
@@ -804,12 +804,12 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_ignored_and_invalid_values_are_skipped() {
-        let text = "[settings]\nversion = 1\nno_such_option = 3\ngamma = banana\nupscaler_mode = default\n\
+        let text = "[settings]\nversion = 1\nno_such_option = 3\ngamma = banana\nupscaler = default\n\
                     [menu]\nsee = 33\nstyle = sideways\nfuture_thing = 1\n[controls]\nsensitivity = 99\nmove_up = NotAKey\n\
                     invert_y = maybe\n[extras]\nx = 1\n";
         let plan = plan(&parse(text).unwrap());
         assert_eq!(plan.settings.len(), 1);
-        assert_eq!(SETTINGS[plan.settings[0].0].key, "upscaler_mode");
+        assert_eq!(SETTINGS[plan.settings[0].0].key, "upscaler");
         assert!(plan.menu.is_empty());
         let skipped: Vec<&str> = plan.skipped.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(

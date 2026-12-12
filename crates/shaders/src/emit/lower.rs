@@ -907,9 +907,11 @@ struct Span {
 /// programs (`Lower::count_iteration`). The console runs a loop as long as its data says;
 /// data the host has not mirrored yet (a null view reads zeros) can make that four billion
 /// iterations, which hangs the host GPU until the driver resets it. A lane that reaches the
-/// limit leaves the program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: [u32; 3] = [1 << 7, 1 << 8, 1 << 12];
+/// limit leaves the program as killed (a pixel discards). A compute loop of up to 65,536
+/// passes runs in full (`CS_ReduceSumTechnique`'s loop over a count it reads, 2,031,619 in a
+/// fuzzed world, some 31,700 passes a lane, was cut at 4,096).
+// shortcut: a genuine pixel or vertex loop of more iterations than this is cut short too.
+pub(super) const LOOP_LIMIT: [u32; 3] = [1 << 7, 1 << 8, 1 << 16];
 
 /// The bits of a corner's vertex index in a GFX10 primitive export: each corner has ten
 /// bits, a 9-bit index (bits 0-8, 10-18, 20-28) and above it the corner's edge flag
@@ -6937,7 +6939,18 @@ impl<'a> Lower<'a> {
     /// if `quad`), where `on` (None: always) says the read writes: with the read of a lane that
     /// left by a branch above ([`Self::note_presence`]) giving 0 where `zero`, else not written.
     fn gate(&mut self, r: V, on: Option<V>, src: Option<V>, quad: bool, zero: bool) -> (V, Option<V>) {
-        let Some(&[lo, hi]) = self.presence.get(&self.cur_ir) else { return (r, on) };
+        let Some(&[lo, hi]) = self.presence.get(&self.cur_ir) else {
+            // (no record where a lane may have left: the branch is taken by the whole wave, as
+            // for a lane read at a computed lane)
+            if matches!(self.x.native.io, StageIo::Cs(_))
+                && !SPLIT_JOINS.get()
+                && (self.whole_blocks().is_some_and(|w| !w[self.cur_ir]) || lane_loop(self.x.st, self.cur_ir))
+            {
+                need(self.cur_ir);
+                self.split_join_needed.set(true);
+            }
+            return (r, on);
+        };
         let Some(src) = src.filter(|_| quad || !self.s.pixel) else { return (r, on) };
         let (c, one, z) = (self.cur, self.s.m.i32(1), self.s.m.i32(0));
         let m = self.s.m.i32(if self.s.pixel { 3 } else { 31 });
@@ -9829,7 +9842,16 @@ impl<'a> Lower<'a> {
         if let Some(&cached) = self.joined_alike_memo.borrow().get(&key) {
             return cached;
         }
-        let ans = match src {
+        // (loads of one fixed address on every way in: one descriptor, whichever way a lane came)
+        let read = |s: &Source| match s {
+            Source::Loaded { load, first } => {
+                self.scalar.get(load).filter(|a| a.dynamic.is_none()).map(|a| (a.param, a.offset, *first))
+            }
+            _ => None,
+        };
+        let leaves = src.leaves();
+        let one = leaves.first().and_then(|l| read(l)).is_some_and(|a| leaves.iter().all(|l| read(l) == Some(a)));
+        let ans = one || match src {
             Source::Phi { block, args } => {
                 let wb = self.whole_blocks();
                 let whole = |q: &usize| wb.is_some_and(|w| w.get(*q).copied().unwrap_or(false));
@@ -15913,12 +15935,13 @@ impl<'a> Lower<'a> {
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
         // (PS_Textured_Eight).
-        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
-        // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
-        // 14-25 frames in, in a minimap or shadow mesh draw; with every
-        // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
+        // shortcut: a pixel loop past 128 iterations or a vertex or mesh
+        // loop past 256 is cut short. (They were 1,024 and 4,096: the
+        // opening cutscene then lost the card 14-25 frames in, in a minimap
+        // or shadow mesh draw; with every loop cut at 64 it ran 90 frames.
+        // Raise them again once shaders stop reading data that is not there
+        // yet.) A compute loop's limit is back at 65,536, where it was, a net
+        // for data not mirrored: under it a title's loop runs in full.
         let limit = if self.s.pixel {
             LOOP_LIMIT[0]
         } else if self.s.mesh.is_some() || self.s.threads.is_none() {

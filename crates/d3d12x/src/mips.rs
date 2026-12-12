@@ -479,8 +479,19 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (out, evicted) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let out = f(m);
+        let evicted = if m.store.evicted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.store.evicted)
+        };
+        (out, evicted)
+    };
+    drop(evicted);
+    out
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1024,6 +1035,13 @@ pub fn landed(into: Destination, ok: bool) {
     let bytes = unsafe { b.memory.bytes() };
     let image = shifted_image(image);
     let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES);
+    // Pre-create the host D3D12 texture (and any needed 64 MiB D3D12MA heap)
+    // here on the storage worker, off both `MIPS` and `Host::submitted`, so
+    // `Host::mips_send` does not stall submissions on `CreatePlacedResource` /
+    // `CreateHeap`.
+    if d.upload.is_some() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     if d.misplaced {
         let (offset, size) = (b.offset, b.memory.len);
         premise(PLACE, || {
@@ -1402,6 +1420,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
+                    crate::texevents::precreate(&hosted);
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
             }
@@ -1506,6 +1525,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Evicted/superseded textures deferred until `with_mips` drops the `MIPS`
+    /// lock so `Hosted::drop` / retirement never runs under `MIPS`.
+    evicted: Vec<Arc<Hosted>>,
 }
 
 impl Store {
@@ -1561,7 +1583,9 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0 });
+        if let Some(prev) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0 }) {
+            self.evicted.push(prev.hosted);
+        }
         true
     }
 
@@ -1575,7 +1599,9 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(removed) = self.by_name.remove(&name) {
+                self.evicted.push(removed.hosted);
+            }
             return;
         };
         self.tick += 1;
@@ -1614,7 +1640,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()));
+        self.limit = cache_limit(f);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1647,6 +1673,7 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.evicted.push(s.hosted);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -1655,9 +1682,11 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
+/// Cache at most half the remaining headroom, up to the device ceiling.
+fn cache_limit(f: crate::cardmem::Figures) -> u64 {
+    kept_limit(Some(f.target())).min(f.target().saturating_sub(f.used) / 2)
+}
+
 fn kept_limit(target: Option<u64>) -> u64 {
     target.map_or(0, |target| (target / 24).clamp(128 << 20, 512 << 20))
 }
@@ -1667,11 +1696,49 @@ mod kept_limit_tests {
     use super::kept_limit;
 
     #[test]
+    fn pressure_releases_kept_levels_before_the_target() {
+        let limit = |used| super::cache_limit(crate::cardmem::Figures {
+            budget: 8192 << 20, system: 8192 << 20, used,
+        });
+        assert_eq!(limit(6000 << 20), 320 << 20);
+        assert_eq!(limit(7424 << 20), 128 << 20);
+        assert_eq!(limit(7680 << 20), 0);
+        assert_eq!(limit(7800 << 20), 0);
+    }
+
+    #[test]
     fn ceiling_scales_with_native_memory_budget() {
         assert_eq!(kept_limit(None), 0);
         assert_eq!(kept_limit(Some(0)), 128 << 20);
         assert_eq!(kept_limit(Some(7680 << 20)), 320 << 20);
         assert_eq!(kept_limit(Some(u64::MAX)), 512 << 20);
+    }
+
+    #[test]
+    fn eviction_defers_hosted_drop_until_after_mips_lock_releases() {
+        use super::{Name, Stored, with_mips};
+        use crate::texevents::Hosted;
+        use std::sync::Arc;
+
+        let hosted = Hosted::for_test();
+        let name = Name { path: 0xDEAD_BEEF, index: 42, first: 0 };
+        let count_while_locked = with_mips(|m| {
+            m.store.tick += 1;
+            let tick = m.store.tick;
+            m.store.by_name.insert(
+                name,
+                Stored { hosted: Arc::clone(&hosted), key: [0; 14], users: 0, since: tick, bytes: 4 << 20 },
+            );
+            m.store.kept.insert(tick, name);
+            m.store.kept_bytes += 4 << 20;
+
+            let dropped_bytes = m.store.drop_oldest(1);
+            assert_eq!(dropped_bytes, Some(4 << 20));
+            // Evicted Arc must still be alive inside `store.evicted` while `MIPS` is held.
+            Arc::strong_count(&hosted)
+        });
+        assert_eq!(count_while_locked, 2, "Hosted dropped while MIPS lock was still held");
+        assert_eq!(Arc::strong_count(&hosted), 1, "evicted Hosted was not dropped after MIPS lock released");
     }
 }
 
@@ -1679,6 +1746,11 @@ mod kept_limit_tests {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Sample the cache without making the overlay wait for a streaming job.
+pub(crate) fn try_kept_bytes() -> Option<u64> {
+    Some(MIPS.try_lock().ok()?.as_ref().map_or(0, |m| m.store.kept_bytes))
 }
 
 /// The store's look at the card's memory once a submission
@@ -1813,6 +1885,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES);
+            // Pre-create the host D3D12 texture here on the placing thread,
+            // off both `MIPS` and `Host::submitted`.
+            if d.upload.is_some() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == crate::texture_layout::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2091,19 +2168,28 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+/// Batched [`sent`] for `Host::mips_send`: marks every loaded handle in
+/// `handles` as sent under one `MIPS` lock and drops their unsent upload
+/// references outside the lock.
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let dropped: Vec<Unsent> = with_mips(|m| {
+        let mut dropped = Vec::new();
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                if let Some(unsent) = l.unsent.take() {
+                    dropped.push(unsent);
+                }
+                l.sent = true;
+            }
         }
+        dropped
     });
+    drop(dropped);
 }
 
 /// A reader's plain image of title level `level` of loaded handle

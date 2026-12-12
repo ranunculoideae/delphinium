@@ -491,7 +491,7 @@ mod tests {
         let first = m.call(header, read, vec![k118, loaded]);
         let k140 = m.i32(140);
         m.call(header, store, vec![k140, first]);
-        let limit = m.i32(1 << 12);
+        let limit = m.i32(super::super::lower::LOOP_LIMIT[2]);
         let go = m.cmp(header, pred::IULT, next, limit);
         let both = m.bin(header, Bin::And, go, any);
         let lane = m.element(header, lds, zero);

@@ -1,6 +1,6 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`, and the ray-tracing passes (`src/rt/<name>.hlsl`, for `src/rt.rs`) into
-//! `OUT_DIR/rt/<name>.dxil`. Only a Windows target has D3D12.
+//! `src/texheap.rs`, and our compute passes (`src/passes/<name>.hlsl`, for `src/rt.rs` and
+//! `src/heapfeed.rs`) into `OUT_DIR/passes/<name>.dxil`. Only a Windows target has D3D12.
 
 use std::path::Path;
 use std::process::Command;
@@ -28,12 +28,12 @@ fn main() {
 /// lacks what they use). Shader model 6.0; validated, which signs the container (native D3D12
 /// refuses an unsigned one outside developer mode); reflection and debug parts stripped.
 fn passes() {
-    println!("cargo:rerun-if-changed=src/rt");
+    println!("cargo:rerun-if-changed=src/passes");
     println!("cargo:rerun-if-env-changed=DXC");
-    let out = Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("rt");
-    std::fs::create_dir_all(&out).expect("OUT_DIR/rt");
+    let out = Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("passes");
+    std::fs::create_dir_all(&out).expect("OUT_DIR/passes");
     let dxc = build_dxc::dxc();
-    for from in std::fs::read_dir("src/rt").expect("src/rt").flatten().map(|e| e.path()) {
+    for from in std::fs::read_dir("src/passes").expect("src/passes").flatten().map(|e| e.path()) {
         if from.extension().is_none_or(|e| e != "hlsl") {
             continue;
         }

@@ -1392,7 +1392,7 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
         if !old.is_empty() {
-            crate::host::retire(old);
+            crate::host::retire_release(0, old);
         }
     }
 
@@ -1489,7 +1489,7 @@ impl HostHeap {
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
     }
@@ -1512,7 +1512,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
     }
@@ -3541,15 +3541,19 @@ impl TextureSide {
                 let this = *resource as crate::object::This;
                 TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
-                    copy: crate::resource::host_side(this).map(|(copy, _)| copy),
+                    copy: crate::resource::host_copy(this),
                     twin: None,
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
-                None => TextureSide::default(),
-            },
+            View::Unordered(resource, ..) => {
+                let this = *resource as crate::object::This;
+                TextureSide {
+                    copy: crate::resource::host_copy(this),
+                    twin: crate::resource::depth_twin(this).cloned(),
+                    ..TextureSide::default()
+                }
+            }
             _ => TextureSide::default(),
         }
     }

@@ -69,7 +69,7 @@ const DEFAULT: u32 = u32::MAX;
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -119,11 +119,13 @@ fn upscaler_of(taken: u64) -> u32 {
     (taken >> UPSCALER_SHIFT) as u32
 }
 
-/// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// The upscaler asked for, as it can answer: the default is the console's,
+/// the title's own on Series X, and on Series S DLSS where it is ready,
+/// else FSR where it is, else the title's own; one asked that is not ready
+/// leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
+        DEFAULT if crate::console::current() == crate::console::Console::SeriesX => OWN,
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
@@ -151,8 +153,8 @@ pub fn missing(upscaler: u32, why: &str) {
 }
 
 /// Asks for a render size of `scale` of the output size (to the title's
-/// grid: [`render_size`]); from any thread, taken at the title's frame
-/// reset.
+/// grid: [`render_size`]; 0: the title's own); from any thread, taken at
+/// the title's frame reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
 }
@@ -260,15 +262,31 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
-pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+/// `height`: [`grid_size`] of the scale taken; none with no scale asked
+/// (the title's own answer stands).
+pub fn render_size(width: i32, height: i32) -> Option<(i32, i32)> {
     let scale = f64::from(f32::from_bits(taken() as u32));
+    (scale > 0.0).then(|| grid_size(scale, width, height))
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+pub fn grid_size(scale: f64, width: i32, height: i32) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
+}
+
+#[cfg(test)]
+#[test]
+fn the_render_size_is_on_the_titles_grid_and_not_past_the_output() {
+    assert_eq!(grid_size(0.75, 3440, 1440), (2576, 1088));
+    assert_eq!(grid_size(0.5, 3440, 1440), (1728, 720));
+    assert_eq!(grid_size(1.0, 3440, 1440), (3440, 1440));
+    assert_eq!(grid_size(1.0, 1664, 936), (1664, 928));
+    assert_eq!(grid_size(0.001, 1280, 720), (16, 16));
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).

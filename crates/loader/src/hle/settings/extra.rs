@@ -251,7 +251,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "graphics_preset",
         label: "Performance preset",
-        about: "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
+        about: "Applies a reversible graphics preset: a 720p render size and textures two levels down. It leaves the upscaler, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
         store: Store::Menu,
         values: &[
             ("performance", "performance"),
@@ -442,7 +442,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
-    ("upscaler_mode", "ultra performance"),
+    ("resolution", "720p"),
     ("texture_detail", "2 levels down"),
 ];
 const PERFORMANCE_BACKUP_MARKER: &str = "performance_preset_backup";

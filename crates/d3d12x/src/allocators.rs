@@ -27,13 +27,15 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The kinds of allocator: for direct lists, for the copy queue's, and for
-/// the compute queue's (`crate::queues::COMPUTE_TYPE`).
+/// the compute queue's (`crate::queues::COMPUTE_TYPE`). The copy queue is a
+/// compute queue: its lists copy buffers and scatter the fed heap
+/// (`crate::heapfeed::record_scatter`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 pub(crate) const COMPUTE: usize = 2;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_COMMAND_LIST_TYPE_COPY,
+    crate::queues::COMPUTE_TYPE,
     crate::queues::COMPUTE_TYPE,
 ];
 

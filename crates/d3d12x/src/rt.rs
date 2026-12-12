@@ -3834,10 +3834,15 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 // ---- our passes ----
 
 /// A compute pass of ours.
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(crate) struct Pass {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
 }
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
 
 impl Pass {
     fn bind(&self, l: &HostList) {
@@ -3850,10 +3855,10 @@ impl Pass {
 }
 
 /// Root parameters: `constants` constants at b0, then root SRVs and UAVs from register 0 each.
-struct RootShape {
-    constants: u32,
-    srvs: u32,
-    uavs: u32,
+pub(crate) struct RootShape {
+    pub(crate) constants: u32,
+    pub(crate) srvs: u32,
+    pub(crate) uavs: u32,
 }
 
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
@@ -3862,9 +3867,9 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `code` (compiled by `build.rs` from `rt/*.hlsl`) for a root signature of
-/// `shape`.
-fn pass(device: &ID3D12Device, what: &str, code: &[u8], shape: &RootShape) -> Option<Pass> {
+/// One of our passes, `code` (compiled by `build.rs` from `passes/*.hlsl`) for a root signature
+/// of `shape`.
+pub(crate) fn pass(device: &ID3D12Device, what: &str, code: &[u8], shape: &RootShape) -> Option<Pass> {
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
@@ -3880,7 +3885,7 @@ fn pass(device: &ID3D12Device, what: &str, code: &[u8], shape: &RootShape) -> Op
     match pso {
         Ok(pso) => Some(Pass { root, pso }),
         Err(e) => {
-            tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
+            tracing::warn!(what, error = %e, "a pass of ours has no pipeline");
             None
         }
     }
@@ -3902,7 +3907,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
-const DECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/decode.dxil"));
+const DECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/decode.dxil"));
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
@@ -3929,7 +3934,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
-const POSITIONS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/positions.dxil"));
+const POSITIONS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/positions.dxil"));
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
@@ -3940,7 +3945,7 @@ const POSITIONS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/positions.
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
-const INSTANCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/instances.dxil"));
+const INSTANCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/instances.dxil"));
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
@@ -3951,11 +3956,11 @@ const INSTANCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/instances.
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
 /// geometry's the count, the last's the total); the threads step by `threads`.
-const TRIANGLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/triangles.dxil"));
+const TRIANGLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/triangles.dxil"));
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
-const COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/copy.dxil"));
+const COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/copy.dxil"));
 
 // ---- what the report says of the structures the committed hits' samples name ----
 
@@ -5029,7 +5034,7 @@ mod live_parts_tests {
 
     #[test]
     fn triangles_shader_hoists_transform_loads() {
-        let source = include_str!("rt/triangles.hlsl");
+        let source = include_str!("passes/triangles.hlsl");
         let loop_pos = source.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = source.split_at(loop_pos);
         assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));

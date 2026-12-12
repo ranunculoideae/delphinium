@@ -1155,6 +1155,20 @@ pub mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// A compute loop whose end the data sets (`s20` counts to the root constant `s0`, `v0`
+    /// goes up by one a pass) runs every pass up to `LOOP_LIMIT`'s 65,536: 5,000 passes give
+    /// 5,000 where a limit of 4,096 left the lane out before its store.
+    #[test]
+    fn a_compute_loop_of_5000_passes_the_data_asks_for_runs_them_all() {
+        let shader = build_valu_cs(&looped(&[v_add_nc_u32(0, 129, 0)]));
+        let cases = [[1, 0, 0, 0], [4096, 0, 0, 0], [5000, 0, 0, 0]];
+        let mut wrong = Vec::new();
+        run_cases(&shader, &cases, |backend, case, got| {
+            wrong.extend((got != case[0]).then(|| format!("{backend}: {} passes give {got}", case[0])));
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A title truncates `x * (2^n - 1)` back to the code it stored (a
     /// material index read from a vertex colour's alpha, as
     /// `v_mul_legacy_f32` by 255.0 then `v_cvt_u32_f32`): every code comes
@@ -1530,12 +1544,19 @@ pub mod gpu {
         handles.iter().all(|&(_, nonuniform)| nonuniform)
     }
 
+    /// SMEM [`s_load_dwordx4`] of the table's next descriptor (byte 32): not the one first
+    /// loaded, so a join of the two may differ between lanes.
+    const fn s_load_next(dst: u8, base: u8) -> [u32; 2] {
+        let [a, b] = s_load_dwordx4(dst, base);
+        [a, b | 32]
+    }
+
     /// A descriptor loaded again in a region that lanes skip on their own (`s_and_saveexec`
     /// of a per-lane compare, `s_cbranch_execz`), used after the join: a phi of two edges,
     /// the skip's and the region's.
     fn per_lane_skip() -> Vec<u32> {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.push(s_or_exec(20));
         body
     }
@@ -1543,7 +1564,7 @@ pub mod gpu {
     /// [`per_lane_skip`] in wave64 form (`s_and_saveexec_b64`, `s_or_b64 exec`).
     fn per_lane_skip64() -> Vec<u32> {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2)];
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.push(s_or_exec64(20));
         body
     }
@@ -1564,12 +1585,25 @@ pub mod gpu {
     #[test]
     fn a_descriptor_joined_after_nested_per_lane_skips_takes_both_wave_wide() {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(8)];
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.extend([v_cmp_eq_v0(1), s_and_saveexec_vcc(21), s_cbranch_execz(2)]);
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.extend([s_or_exec(21), s_or_exec(20)]);
         let (handles, widened) = handles_of(&body);
         assert_eq!(widened, 2, "{handles:?}");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// [`per_lane_skip`] with the region's load of the descriptor from the address it was first
+    /// loaded from: both ways into the join bring one descriptor, a uniform handle, and no skip
+    /// is taken wave-wide.
+    #[test]
+    fn a_descriptor_loaded_from_one_address_both_ways_into_a_join_needs_no_wave_wide_skip() {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.push(s_or_exec(20));
+        let (handles, widened) = handles_of(&body);
+        assert_eq!(widened, 0, "{handles:?}");
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
@@ -1616,7 +1650,7 @@ pub mod gpu {
     #[test]
     fn a_join_after_a_skip_holding_a_group_barrier_in_several_waves_falls_back_to_non_uniform() {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.extend([S_BARRIER, s_or_exec(20)]);
         for host_wave32 in [true, false] {
             let (handles, widened) = translated(&body, 128, false, host_wave32);
@@ -1716,7 +1750,7 @@ pub mod gpu {
     #[test]
     fn a_descriptor_joined_after_a_per_lane_skip_in_a_mesh_program_is_non_uniform() {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
-        body.extend_from_slice(&s_load_dwordx4(12, 8));
+        body.extend_from_slice(&s_load_next(12, 8));
         body.push(s_or_exec(20));
         let handles = mesh_handles_of(&body);
         assert!(all_non_uniform(&handles), "{handles:?}");
@@ -1773,7 +1807,7 @@ pub mod gpu {
     #[test]
     fn a_descriptor_joined_beside_another_escaping_scalar_is_uniform_once_the_skip_is_the_waves() {
         let mut body = vec![s_mov_b32(12, 128), v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.extend([s_mov_b32(12, 133), s_or_exec(20), vop1(0x001, 0, sgpr(12))]);
         let (handles, widened) = handles_of(&body);
         assert_eq!(widened, 1, "{handles:?}");
@@ -1785,7 +1819,7 @@ pub mod gpu {
     #[test]
     fn a_descriptor_joined_after_an_execnz_skip_is_uniform_once_the_skip_is_the_waves() {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), 0xBF80_0000 | 9 << 16 | 2];
-        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend_from_slice(&s_load_next(8, 4));
         body.push(s_or_exec(20));
         let (handles, widened) = handles_of(&body);
         assert_eq!(widened, 1, "{handles:?}");
@@ -2459,6 +2493,56 @@ pub mod gpu {
                 assert_eq!(got, &reads_of_lanes_off_want(n)[..], "{backend}: skip {skip}, lanes below {n}");
             });
         }
+    }
+
+    /// A wave64 program of 64 threads in which v1 is the lane's number plus 1 and v2 is 9.
+    /// Where root constant 1 is 0 (`s_cmp_eq_u32; s_cbranch_scc1`) every lane goes straight to
+    /// a `ds_swizzle_b32` that reads v1 of lane `l ^ 1` into v2; else the lanes from root
+    /// constant 0 up leave by a branch (`v_cmpx_gt_u32 exec, s0, v0; s_cbranch_execz`) and the
+    /// others set v2 to 7 and then reach the same read, where a lane that left reads as 0.
+    /// With EXEC back, lane `l` stores v2 at byte `4 + 4 * l`; byte 0 gets 0.
+    pub fn swizzle_of_a_lane_that_left() -> NativeProgram {
+        let vopc = |op: u32, src0: u32, vsrc1: u32| 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0;
+        // v_add_nc_u32 v1, 1, v0; v_mov_b32 v2, 9; s_mov_b64 s[18:19], exec; s_cmp_eq_u32 s1, 0;
+        // s_cbranch_scc1 to the read; v_cmpx_gt_u32 exec, s0, v0; s_cbranch_execz past it;
+        // v_mov_b32 v2, 7
+        let mut body = vec![0x25 << 25 | 1 << 17 | 129, vop1(0x001, 2, 137), 0xBE92_047E, 0xBF06_8001, 0xBF85_0003];
+        body.extend([vopc(0xD4, 0, 0), 0xBF88_0004, vop1(0x001, 2, 135)]);
+        // ds_swizzle_b32 v2, v1 offset:swizzle(BITMASK_PERM, xor 1); s_waitcnt lgkmcnt(0);
+        // s_mov_b64 exec, s[18:19]
+        body.extend([0xD8D4_041F, 0x0200_0001, 0xBF8C_C07F, 0xBEFE_0412]);
+        // v_lshlrev_b32 v6, 2, v0; v_add_nc_u32 v6, 4, v6; buffer_store_dword v2, v6, s[8:11], 0
+        // offen; v_mov_b32 v0, 0
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 6, vop1(0x001, 0, 128)]);
+        let mut native = console_cs(&body, false, [64, 1, 1], true, None, 0);
+        native.vgprs = 16;
+        native
+    }
+
+    /// The branch above [`swizzle_of_a_lane_that_left`]'s read, which the lanes from the
+    /// uniform branch join below it (so no record of the lanes going in stands there), is
+    /// taken by the whole wave: the host's read of a lane that left is undefined.
+    #[test]
+    fn a_swizzle_below_a_per_lane_branch_with_no_record_takes_the_branch_wave_wide() {
+        super::super::WIDENED.set(0);
+        translated_for_wave64(&swizzle_of_a_lane_that_left());
+        assert_eq!(super::super::WIDENED.get(), 1);
+    }
+
+    /// [`swizzle_of_a_lane_that_left`] on the host GPU: a lane that left reads as 0.
+    #[cfg(windows)]
+    #[test]
+    fn a_swizzle_of_a_lane_that_left_reads_zero_on_the_gpu() {
+        let shader = translated_for_wave64(&swizzle_of_a_lane_that_left());
+        let cases = [[5, 1, 0, 0], [33, 1, 0, 0], [64, 1, 0, 0], [0, 1, 0, 0], [6, 0, 0, 0]];
+        d3d12_cases::run_dwords_cases(&shader, &cases, 65, |backend, i, got| {
+            let [on, uniform, ..] = cases[i];
+            let read = |l: u32| if uniform == 0 || l ^ 1 < on { (l ^ 1) + 1 } else { 0 };
+            let want: Vec<u32> =
+                std::iter::once(0).chain((0..64).map(|l| if uniform == 0 || l < on { read(l) } else { 9 })).collect();
+            assert_eq!(got, &want[..], "{backend}: lanes below {on}, s1 {uniform}");
+        });
     }
 
     /// A wave64 program of 64 threads in which v1 is the lane's number plus 1 and v2 is 9,

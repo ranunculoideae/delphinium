@@ -17,6 +17,10 @@ const SAMPLES: usize = 41;
 // A real resource wrapper with a host-owned texture. HostList emits its
 // transitions and returns it to COMMON when a list closes.
 fn texture(w: u32, h: u32, format: u32) -> Box<Resource> {
+    make_texture(w, h, format, 0)
+}
+
+fn make_texture(w: u32, h: u32, format: u32, flags: u32) -> Box<Resource> {
     let desc = ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -28,7 +32,7 @@ fn texture(w: u32, h: u32, format: u32) -> Box<Resource> {
         sample_count: 1,
         sample_quality: 0,
         layout: 0,
-        flags: 0,
+        flags,
     };
     let heap = HeapProperties {
         kind: 1,
@@ -47,13 +51,37 @@ fn texture(w: u32, h: u32, format: u32) -> Box<Resource> {
         std::ptr::null(),
         &[],
     );
-    let (native, _) = host_texture(&desc, common, std::ptr::null(), Some(&[]), 0).unwrap();
+    if flags != 0 {
+        return obj;
+    }
+    let (native, _) = host_texture(&desc, common, std::ptr::null(), &[], 0).unwrap();
     assert_eq!(unsafe { native.GetDesc() }.Format.0 as u32, format);
     let _ = obj
         .host
         .made
-        .set((std::sync::Arc::new(HostTexture::own(native, 0)), None));
+        .set((std::sync::Arc::new(HostTexture::own(native, 0)), None.into()));
     obj
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 device"]
+fn lazy_depth_twins() {
+    let bytes = || crate::hostmem::now().pools[Pool::Textures as usize][crate::hostmem::Place::Card as usize];
+    for format in [39, 44] {
+        let obj = make_texture(1024, 1024, format, 6);
+        let id = &obj.object;
+        let copy = host_copy(id).unwrap();
+        assert!(host_side(id).unwrap().1.is_none());
+        let before = bytes();
+        let first = twin_resource(id).unwrap();
+        let after = bytes();
+        assert!(after > before);
+        eprintln!("format {format} deferred {} bytes", after - before);
+        assert_eq!(first, twin_resource(id).unwrap());
+        assert_eq!(twin_plane_resource(id).is_some(), format == 44);
+        assert_eq!(bytes(), after);
+        assert!(std::sync::Arc::ptr_eq(&copy, &host_copy(id).unwrap()));
+    }
 }
 
 fn transfer(
@@ -178,7 +206,7 @@ fn bench(host: &Host, timer: &mut Timer, w: u32, h: u32) {
         },
         crate::barriers::LAYOUT_COMMON,
         std::ptr::null(),
-        Some(&[]),
+        &[],
         0,
     )
     .unwrap();

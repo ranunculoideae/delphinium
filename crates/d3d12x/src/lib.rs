@@ -124,7 +124,7 @@ mod writers;
 pub use host::{
     WindowHost, ask_sync_interval, on_every_report, on_failure, on_report, set_window_host,
 };
-pub use output_mode::{NATIVE_OUTPUT, set_default_present_cap, set_present_size};
+pub use output_mode::{NATIVE_OUTPUT, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`loader::hle` xmem): `f`, a call

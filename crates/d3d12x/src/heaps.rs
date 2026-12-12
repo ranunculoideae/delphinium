@@ -33,8 +33,8 @@
 //! for it, so that pieces gather in few heaps and the others empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers: made and let go every frame, they would
-//! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
+//! otherwise make and release a heap at the boundary. Under pressure
+//! an unused card-local spare is returned after 120 idle frames. So
 //! memory the reserved buffers give back is the card's again, but for one
 //! heap. A heap's number stays its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -91,6 +91,7 @@ struct Heap<H = ID3D12Heap> {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    empty_since: u64,
 }
 
 impl<H> Heap<H> {
@@ -204,7 +205,7 @@ fn take_from<H: Clone>(
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: 0 };
     let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -243,6 +244,9 @@ fn carve<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, u64)> {
 fn put_back_from<H>(pool: &mut Pool<H>, heap: usize, mut at: u64, mut len: u64) -> Option<Heap<H>> {
     let Some(Some(h)) = pool.heaps.get_mut(heap) else { return None };
     h.free_bytes += len;
+    if h.empty() {
+        h.empty_since = crate::frame::current();
+    }
     if let Some((&before, &n)) = h.free.range(..at).next_back()
         && before + n == at
     {
@@ -315,6 +319,22 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let mut pool = pool_of(kind);
         put_back_from(&mut pool, heap, at, len)
     };
+    release(kind, released);
+}
+
+fn idle_spare<H>(pool: &mut Pool<H>, frame: u64) -> Option<Heap<H>> {
+    pool.heaps.iter_mut().find(|slot| {
+        slot.as_ref().is_some_and(|h| h.empty() && frame.saturating_sub(h.empty_since) >= 120)
+    })?.take()
+}
+
+pub(crate) fn trim_card(frame: u64) {
+    let kind = Kind::Card as usize;
+    let released = idle_spare(&mut pool_of(kind), frame);
+    release(kind, released);
+}
+
+fn release(kind: usize, released: Option<Heap>) {
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
@@ -510,6 +530,12 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
+/// The overlay skips a busy sample instead of waiting behind an allocation.
+pub(crate) fn largest_card_gap() -> Option<u64> {
+    let pool = POOLS[Kind::Card as usize].try_lock().ok()?;
+    Some(pool.heaps.iter().flatten().flat_map(|h| h.free.values()).copied().max().unwrap_or(0))
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
@@ -528,6 +554,19 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn spare_must_be_empty_and_idle_for_120_frames() {
+        let pool = Mutex::new(Pool::default());
+        let (_, i, at) = take_from(&pool, &Condvar::new(), STEP, || Some(7)).unwrap();
+        let mut p = pool.lock().unwrap();
+        assert!(idle_spare(&mut p, u64::MAX).is_none());
+        assert!(put_back_from(&mut p, i, at, STEP).is_none());
+        let start = p.heaps[i].as_ref().unwrap().empty_since;
+        assert!(idle_spare(&mut p, start + 119).is_none());
+        assert_eq!(idle_spare(&mut p, start + 120).unwrap().heap, 7);
+        assert!(idle_spare(&mut p, start + 121).is_none());
+    }
 
     #[test]
     fn concurrent_take_creates_single_heap() {

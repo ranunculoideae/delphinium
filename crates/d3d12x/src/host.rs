@@ -231,45 +231,6 @@ fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow:
 }
 
 type RecordedCopy = (Small, [u64; 2 * COPY_CLASSES]);
-type EarlyHeap = (Vec<crate::heapfeed::Queued>, Vec<RecordedCopy>);
-
-// One prefix for the next actual drain, even if an older submission gets
-// there first. Only the submitter executes lists and assigns fence lifetimes.
-static EARLY_HEAP: Mutex<Option<EarlyHeap>> = Mutex::new(None);
-
-pub(crate) fn prepare_heap() {
-    if !crate::heapfeed::large_batch() {
-        return;
-    }
-    static WAKE: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
-    let tx = WAKE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        // A disconnected sender leaves the normal numbered drain in charge.
-        let _ = std::thread::Builder::new().name("delphinium-uploads".into()).spawn(move || {
-            while rx.recv().is_ok() {
-                let mut ready = EARLY_HEAP.lock().unwrap();
-                if ready.is_none() && crate::heapfeed::large_batch()
-                    && let Some(host) = host()
-                    && let Some((batch, buffer)) = crate::heapfeed::drain(None)
-                {
-                    let mut lists = Vec::new();
-                    let copies: Vec<_> = heap_copies(&batch, &buffer).collect();
-                    host.record_copies(&copies, |copy| lists.push(copy));
-                    *ready = Some((batch, lists));
-                }
-            }
-        });
-        tx
-    });
-    let _ = tx.try_send(());
-}
-
-fn heap_copies<'a>(batch: &'a [crate::heapfeed::Queued], to: &'a ID3D12Resource) -> impl Iterator<Item = CopyRef<'a>> {
-    batch.iter().map(move |q| CopyRef {
-        class: CopyClass::Heap, to, from: &q.buffer, offset: q.offset, at: q.at, len: q.len,
-    })
-}
-
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
@@ -1816,7 +1777,7 @@ fn create() -> windows::core::Result<Host> {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
         })?;
         let _ = queue.SetName(windows::core::w!("delphinium_graphics"));
@@ -6755,7 +6716,7 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    /// Early heap lists precede later writes on the copy queue. Reserved-buffer
+    /// The fed heap goes first on the copy queue. Reserved-buffer
     /// tile mappings precede piece data.
     fn send_buffer_uploads(&self, number: u64) {
         let pieces = crate::pieces::take();
@@ -6765,32 +6726,36 @@ impl Host {
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         prof::mark(prof::BUF_OWNED, &mut prof_t);
-        let (early, heap) = if crate::heapfeed::queued() {
-            let mut ready = EARLY_HEAP.lock().unwrap();
-            (ready.take(), crate::heapfeed::take_for_send(number))
-        } else {
-            (None, None)
-        };
+        let heap = if crate::heapfeed::queued() { crate::heapfeed::take_for_send(number) } else { None };
         prof::mark(prof::BUF_HEAP, &mut prof_t);
         let mut retired_bytes: usize = 0;
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
 
-        let (prefix, lists) = early.unwrap_or_default();
-        if !lists.is_empty() {
-            // Separate queue calls order any overlapping late writes after this prefix.
-            for list in lists {
-                self.send_copy(number, list);
+        // The fed heap's batch: one list of the copy queue, a dispatch an upload buffer
+        // (`crate::heapfeed::record_scatter`).
+        if let Some((ref queued, ref buffer)) = heap {
+            let Some((lease, list)) = self.small_list_of(crate::allocators::COPY) else {
+                fail(format_args!("no list for the copy queue"));
+            };
+            let mut counts = [0; 2 * COPY_CLASSES];
+            if let Some(own) = crate::heapfeed::record_scatter(&list, queued, buffer, number, |n, bytes| {
+                counts[2 * CopyClass::Heap as usize..][..2].copy_from_slice(&[n, bytes]);
+            }) {
+                // SAFETY: a plain query of a live buffer.
+                retired_bytes = retired_bytes.saturating_add(unsafe { own.GetDesc() }.Width as usize);
+                retired_up.push(own);
             }
+            // SAFETY: this thread owns the open list.
+            unsafe { list.Close() }.unwrap_or_else(|e| fail(format_args!("closing copy list failed ({e})")));
+            lease.closed();
+            self.send_copy(number, ((lease, list), counts));
             self.note_copy_batch(true, std::iter::empty());
         }
-        let heap_len = heap.as_ref().map_or(0, |(q, _)| q.len());
-        let fast_total = up.len() + heap_len;
-        // Send `up` (owned_sends) + `heap` (heapfeed) BEFORE `sparse::send` +
-        // `copies_behind_tiles` + `pieces` so they never stall behind GRAPHICS
-        // tile mappings.
-        if fast_total > 0 {
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(fast_total);
+        // Send `up` (owned_sends) BEFORE `sparse::send` + `copies_behind_tiles` + `pieces` so
+        // they never stall behind GRAPHICS tile mappings.
+        if !up.is_empty() {
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len());
             for send in &up {
                 copies.push(CopyRef {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -6801,14 +6766,8 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
-                copies.extend(heap_copies(queued, buffer));
-            }
             if self.copy_send(number, &copies) {
-                self.note_copy_batch(
-                    heap_len > 0,
-                    up.iter().map(|s| std::sync::Arc::as_ptr(&s.copy) as usize),
-                );
+                self.note_copy_batch(false, up.iter().map(|s| std::sync::Arc::as_ptr(&s.copy) as usize));
             }
             drop(copies);
         }
@@ -6822,7 +6781,7 @@ impl Host {
                 retired_shadows.push(send.copy);
             }
         }
-        for q in prefix.into_iter().chain(heap.into_iter().flat_map(|(batch, _)| batch)) {
+        for q in heap.into_iter().flat_map(|(batch, _)| batch) {
             if q.arena.is_none() {
                 retired_bytes = retired_bytes.saturating_add(q.len as usize);
                 retired_up.push(q.buffer);
@@ -7277,9 +7236,16 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        let buffers: Vec<ID3D12Resource> = drained.uploads.into_iter().filter_map(|u| u.buffer()).collect();
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for u in drained.uploads {
+            if let Some(buffer) = u.buffer()
+                && !buffers.iter().any(|b| b.as_raw() == buffer.as_raw())
+            {
+                buffers.push(buffer);
+            }
+        }
         if !buffers.is_empty() {
-            retire(buffers);
+            retire_release(0, buffers);
         }
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
@@ -7315,14 +7281,21 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(
+            seen: &mut Vec<Seen>,
+            seen_idx: &mut FastMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = seen_idx.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            seen_idx.insert(key, i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -7339,8 +7312,9 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -7350,8 +7324,10 @@ impl Host {
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            if !buffers.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+                                buffers.push(buffer.clone());
+                            }
+                            let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -7363,7 +7339,10 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (
+                                find(&mut seen, &mut seen_idx, from),
+                                find(&mut seen, &mut seen_idx, into),
+                            ) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -7378,7 +7357,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut seen_idx, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -7401,30 +7380,33 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
+        let shader_read = crate::texevents::shader_read();
+        let mut loaded_handles = Vec::new();
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            if hosted.rest() != shader_read {
+                loaded_handles.push(*handle);
+            }
         }
+        // One exchanged with no drain's copies behind it waited behind
+        // the handle's entry: it is the entry from here on, before the
+        // handle's slots are made again below.
+        crate::texevents::handles_sent(&shows);
+        // A loaded handle's upload is on the queue ahead of anything
+        // sent from here on (`crate::mips::level_image`).
+        crate::mips::sent_batch(&loaded_handles);
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         if !buffers.is_empty() {
-            retire(buffers);
+            retire_release(0, buffers);
         }
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let slots = crate::texevents::slots_showing_many(shows.into_iter().map(|(handle, _)| handle));
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -7480,10 +7462,7 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
-        }
+        retire_release(0, uploads);
     }
 
     /// Lists of ours just went to host queue `queue` and `fence` was already
@@ -9154,7 +9133,6 @@ impl Host {
             return;
         }
         late_threads();
-        prepare_heap();
         {
             let mut q = SUBMIT_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
             q.items.push_back(SubmitItem::Run { lists, order, queue, after });

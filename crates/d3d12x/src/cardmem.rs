@@ -172,10 +172,13 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    let result = (l.figures, l.heaps);
+    drop(l);
+    if result.0.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
+        crate::heaps::trim_card(frame);
     }
-    (l.figures, l.heaps)
+    result
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the

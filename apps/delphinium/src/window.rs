@@ -6,7 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -37,7 +38,7 @@ impl d3d12x::WindowHost for DelphiniumWindow {
     }
 
     fn monitor_size(&self, hwnd: HWND) -> Option<(u32, u32)> {
-        monitor_size(hwnd)
+        monitor_size(Some(hwnd))
     }
 
     fn on_swap_chain_attached(&self, hwnd: HWND, oversized: bool) {
@@ -120,9 +121,16 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     })
 }
 
-/// The monitor containing `hwnd` in its own physical pixels, whatever DPI
-/// awareness the process declared.
-fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+/// The size of the display the game's window is on, before there is one:
+/// the window of this process the picture will be shown in if there is
+/// one ([`title_window`]), else the primary, where ours is made.
+pub fn display_size() -> Option<(u32, u32)> {
+    monitor_size(title_window())
+}
+
+/// The monitor containing `hwnd` (the primary for none) in its own physical
+/// pixels, whatever DPI awareness the process declared.
+fn monitor_size(hwnd: Option<HWND>) -> Option<(u32, u32)> {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
@@ -136,8 +144,11 @@ fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
     // SAFETY: plain monitor query; the thread's DPI context is restored.
     let known = unsafe {
         let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let known =
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        let monitor = match hwnd {
+            Some(hwnd) => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY),
+        };
+        let known = GetMonitorInfoW(monitor, &mut mi).as_bool();
         if was != 0 {
             SetThreadDpiAwarenessContext(was);
         }

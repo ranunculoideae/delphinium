@@ -2992,7 +2992,8 @@ impl From<Vec<Vec<u8>>> for Console {
 ///
 /// Those dwords are `raced`, and so are those that LDS a lane reads before
 /// any writes it decides (not said: the hardware's holds what an earlier
-/// group left), found by running again with other bytes there. A program
+/// group left), found by running again with other bytes there
+/// ([`LDS_FILLS`]). A program
 /// with atomics that hand out what they found ([`hands_out`]) runs them
 /// rotated instead ([`interp::Order::Rotated`]), every place moved (the
 /// middle of an odd number reversed keeps its slots): the dwords that differ
@@ -3022,10 +3023,8 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
     let mut raced = contended_dwords(w, &contended);
     let dword = |bytes: &[u8], i: usize| bytes.get(i * 4..i * 4 + 4).map(|d| u32::from_le_bytes(d.try_into().expect("4")));
     if matches!(&native.io, StageIo::Cs(io) if io.lds_bytes() > 0) {
-        let (filled, _) = run(w.groups, How { lds: 0x41, ..How::default() })?;
-        for (k, b) in w.buffers.iter().enumerate().filter(|&(k, _)| filled[k] != buffers[k]) {
-            raced.extend((0..b.bytes.len() / 4).filter(|&i| dword(&filled[k], i) != dword(&buffers[k], i)).map(|i| (k, i)));
-        }
+        let filled = LDS_FILLS.map(|lds| run(w.groups, How { lds, ..How::default() }).map(|r| r.0)).into_iter().collect::<Result<Vec<_>, _>>()?;
+        raced.extend(disagreements(&buffers, &filled));
     }
     raced.extend(halves(native, &buffers, &took, |how| run(w.groups, how).map(|r| r.0))?);
     raced.sort_unstable();
@@ -3182,6 +3181,13 @@ fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(native: &NativePro
     found.dedup();
     Ok((found, nudged))
 }
+
+/// The bytes LDS starts filled with in the runs that find what LDS no lane wrote decides,
+/// of either sign and as floats above and below 1: a title's clamp hides some
+/// (`7f61193d` CS_BeginUpdate's `max(0, min(old, x))` of an LDS counter only group 0 sets
+/// hides 0x41's; `780546be` CS_TemporalResolveWater's texels of LDS its lanes out of the
+/// image skip writing show only with 0x3f's 0.75).
+const LDS_FILLS: [u8; 3] = [0x41, 0xbf, 0x3f];
 
 /// How [`run_groups`] runs ([`interp::Memory`]): each byte of a group's LDS
 /// as it starts, the nudge of approximate results and its directions,
@@ -3801,7 +3807,7 @@ fn mesh_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resul
         return Err(format!("interpreter unsupported: a result that depends on a register nothing loads at {at:#x}"));
     }
     if m.lds_bytes > 0 {
-        raced.extend(disagreements(&buffers, &[run(0, How { lds: 0x41, ..How::default() })?.0]));
+        raced.extend(disagreements(&buffers, &LDS_FILLS.map(|lds| run(0, How { lds, ..How::default() }).map(|r| r.0)).into_iter().collect::<Result<Vec<_>, _>>()?));
     }
     raced.extend(halves(native, &buffers, &took, |how| run(0, how).map(|r| r.0))?);
     raced.sort_unstable();
@@ -6447,6 +6453,48 @@ pub(crate) mod tests {
         let c = run_console(&native, &w).expect("console");
         let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
         assert_eq!(c.buffers[uav][4..8], 0x1234u32.to_le_bytes());
+        assert_eq!(c.raced, [(uav, 0)]);
+    }
+
+    #[test]
+    fn what_lds_no_lane_wrote_decides_through_a_clamp_is_not_compared() {
+        use crate::interp::tests::ds;
+        // The LDS dword at 4, never written, its min with 0 stored at 0: a
+        // positive fill keeps the 0.
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(vop1(0x001, 1, 132));
+        code.extend(ds("ds_read_b32", 2, 1, 0, 0, 0, 0));
+        code.push(S_WAITCNT_LGKM0);
+        code.push(vop2(0x11, 2, 128, 2));
+        code.extend(buffer_store_dword(2, 8, 0));
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let w = world(&native, &shape, 1);
+        let c = run_console(&native, &w).expect("console");
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        assert_eq!(c.raced, [(uav, 0)]);
+    }
+
+    #[test]
+    fn what_lds_no_lane_wrote_decides_through_a_range_is_not_compared() {
+        use crate::interp::tests::ds;
+        // The LDS dword at 4, never written, clamped to [0.5, 1], doubled and its
+        // fraction stored at 0: 0 for a fill of 0, of 12 or of -1.5, not of 0.75.
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(vop1(0x001, 1, 132));
+        code.extend(ds("ds_read_b32", 2, 1, 0, 0, 0, 0));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend([vop2(0x10, 2, 240, 2), vop2(0x0F, 2, 242, 2), vop2(0x08, 2, 244, 2), vop1(0x020, 2, 258)]);
+        code.extend(buffer_store_dword(2, 8, 0));
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let w = world(&native, &shape, 1);
+        let c = run_console(&native, &w).expect("console");
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
         assert_eq!(c.raced, [(uav, 0)]);
     }
 

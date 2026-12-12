@@ -1,4 +1,4 @@
-//! Host copies of memory the GPU owns outside the title's alias pool
+//! Host copies of memory the GPU owns
 //! (`crate::shadow`'s owned copies), placed in heaps shared by many.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
@@ -8,7 +8,9 @@
 //! 2,320 (640 ms). Placing a buffer in a heap made already takes
 //! microseconds.
 //!
-//! A copy is placed at the next free offset of the heap made last, and a
+//! Keep taken buffers separate from the alias pool so one long-lived pool
+//! buffer cannot pin the slabs of many short-lived taken buffers.
+//! A copy is placed at the next free offset of its class's last heap, and a
 //! range is never placed twice: a heap is zeroed when it is made, so a copy
 //! starts with zeroed bytes, as a committed buffer did. When a copy does not
 //! fit, a new heap is made and the last one is let go here: each placed copy
@@ -24,10 +26,10 @@
 //! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
-//! and the heap being filled; a committed buffer each kept the bytes alive.
+//! and the heaps being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -55,6 +57,11 @@ static COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
+
+/// Unused bytes in slabs, already included in title memory copies.
+pub(crate) fn unused_bytes() -> u64 {
+    COUNTS.kept.load(Relaxed).saturating_sub(COUNTS.live.load(Relaxed))
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -112,35 +119,26 @@ struct Now<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    /// A thread is currently calling `CreateHeap` for this slab class; other
+    /// threads short of room wait on [`READY`] instead of stampeding.
+    creating: bool,
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
+    fn carve(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
+        let n = self.now.as_mut()?;
+        let (at, end) = fit(n.next, bytes)?;
+        n.next = end;
+        self.counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed {
+            book: n.book.clone(),
+            bytes,
+        };
+        Some((n.heap.clone(), at, placed))
+    }
+
+    fn install(&mut self, heap: H, bytes: u64) -> Option<(H, u64, Placed)> {
         let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return Some((n.heap.clone(), at, placed));
-        }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
-        }
-        let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
         let (at, end) = fit(0, bytes)?;
@@ -156,21 +154,105 @@ impl<H: Clone> Slabs<H> {
         });
         Some((heap, at, placed))
     }
+
+    /// Single-threaded helper retained for unit tests.
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        if let Some(found) = self.carve(bytes) {
+            return Some(found);
+        }
+        // The last heap is let go here: the copies in it hold it.
+        self.now = None;
+        if !may_grow(self.counts.live.load(Relaxed), self.counts.kept.load(Relaxed), bytes) {
+            return None;
+        }
+        let heap = make()?;
+        self.install(heap, bytes)
+    }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
-    counts: &COUNTS,
-    now: None,
-});
+/// Carves a piece from `lock`, releasing `lock` across `make` (`CreateHeap`)
+/// and across dropping/reaping any replaced old heap so concurrent threads in
+/// the other class are never stalled and waiters in the same class coalesce
+/// onto a single `CreateHeap`.
+fn place_in<H: Clone>(
+    lock: &Mutex<Slabs<H>>,
+    ready: &Condvar,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+    drop_old: impl FnOnce(H),
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let old_heap = {
+        let mut slab = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(found) = slab.carve(bytes) {
+                return Some(found);
+            }
+            if slab.creating {
+                slab = ready.wait(slab).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            // Drop `book` under the lock so `kept` updates before `may_grow`,
+            // but defer dropping `old.heap` until after the lock is released.
+            let old = slab.now.take().map(|n| {
+                drop(n.book);
+                n.heap
+            });
+            if !may_grow(slab.counts.live.load(Relaxed), slab.counts.kept.load(Relaxed), bytes) {
+                drop(slab);
+                if let Some(old) = old {
+                    drop_old(old);
+                }
+                return None;
+            }
+            slab.creating = true;
+            break old;
+        }
+    };
+    if let Some(old) = old_heap {
+        drop_old(old);
+    }
+    struct ClearCreating<'a, H>(&'a Mutex<Slabs<H>>, &'a Condvar);
+    impl<H> Drop for ClearCreating<'_, H> {
+        fn drop(&mut self) {
+            let mut slab = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            slab.creating = false;
+            self.1.notify_all();
+        }
+    }
+    let _clear = ClearCreating(lock, ready);
+    let heap = make()?;
+    let mut slab = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let out = slab.install(heap, bytes);
+    slab.creating = false;
+    ready.notify_all();
+    drop(slab);
+    std::mem::forget(_clear);
+    out
+}
+
+static SLABS: [Mutex<Slabs<ID3D12Heap>>; 2] = [
+    Mutex::new(Slabs { counts: &COUNTS, now: None, creating: false }),
+    Mutex::new(Slabs { counts: &COUNTS, now: None, creating: false }),
+];
+static READY: [Condvar; 2] = [const { Condvar::new() }; 2];
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+pub(crate) fn place(size: u64, taken: bool) -> Option<(ID3D12Heap, u64, Placed)> {
+    let class = usize::from(taken);
+    place_in(&SLABS[class], &READY[class], size, make, |old| {
+        crate::host::reap_now(0, old);
+    })
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -234,11 +316,30 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_copy_per_slab_does_not_pin_transient_allocations() {
+        fn retained(split: bool) -> u64 {
+            let c = counts();
+            let mut slabs = [(); 2].map(|_| Slabs { counts: c, now: None, creating: false });
+            let mut persistent = Vec::new();
+            for _ in 0..4 {
+                persistent.push(slabs[0].place(ALIGN, || Some(())).unwrap());
+                for _ in 1..HEAP / ALIGN {
+                    drop(slabs[usize::from(split)].place(ALIGN, || Some(())).unwrap());
+                }
+            }
+            c.kept.load(Relaxed)
+        }
+        assert_eq!(retained(false), 4 * HEAP);
+        assert_eq!(retained(true), 2 * HEAP);
+    }
+
+    #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            creating: false,
         };
         let a = slabs.place(1, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
@@ -266,6 +367,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            creating: false,
         };
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
@@ -324,5 +426,145 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn place_in_does_not_block_other_class_or_hold_lock_during_create_heap() {
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        let c = counts();
+        let classes: Arc<[Mutex<Slabs<u32>>; 2]> = Arc::new([
+            Mutex::new(Slabs { counts: c, now: None, creating: false }),
+            Mutex::new(Slabs { counts: c, now: None, creating: false }),
+        ]);
+        let ready: Arc<[Condvar; 2]> = Arc::new([Condvar::new(), Condvar::new()]);
+        let in_create = Arc::new(Barrier::new(2));
+        let release_create = Arc::new(Barrier::new(2));
+
+        let c_slow = Arc::clone(&classes);
+        let r_slow = Arc::clone(&ready);
+        let entered = Arc::clone(&in_create);
+        let release = Arc::clone(&release_create);
+        let slow = std::thread::spawn(move || {
+            place_in(
+                &c_slow[1],
+                &r_slow[1],
+                ALIGN,
+                || {
+                    // The class's own mutex must NOT be held across CreateHeap.
+                    assert!(c_slow[1].try_lock().is_ok(), "slab mutex held during CreateHeap");
+                    entered.wait();
+                    release.wait();
+                    std::thread::sleep(Duration::from_millis(25));
+                    Some(101)
+                },
+                |_| {},
+            )
+            .unwrap()
+        });
+
+        // Wait until class 1 is inside its slow CreateHeap.
+        in_create.wait();
+
+        // Class 0 must complete allocations immediately without blocking on class 1.
+        let t0 = Instant::now();
+        let mut kept = Vec::new();
+        for _ in 0..64 {
+            kept.push(
+                place_in(&classes[0], &ready[0], ALIGN, || Some(202), |_| {}).unwrap(),
+            );
+        }
+        let class0_elapsed = t0.elapsed();
+        release_create.wait();
+        let slow_res = slow.join().unwrap();
+
+        assert_eq!(slow_res.0, 101);
+        assert!(
+            class0_elapsed < Duration::from_millis(20),
+            "class 0 stalled {class0_elapsed:?} behind class 1 CreateHeap"
+        );
+        drop(kept);
+    }
+
+    #[test]
+    fn place_in_coalesces_concurrent_waiters_onto_single_create_heap() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let c = counts();
+        let lock = Arc::new(Mutex::new(Slabs::<u32> { counts: c, now: None, creating: false }));
+        let ready = Arc::new(Condvar::new());
+        let start = Arc::new(Barrier::new(6));
+        let creates = Arc::new(AtomicUsize::new(0));
+
+        let mut threads = Vec::new();
+        for _ in 0..6 {
+            let lock = Arc::clone(&lock);
+            let ready = Arc::clone(&ready);
+            let start = Arc::clone(&start);
+            let creates = Arc::clone(&creates);
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                place_in(
+                    &lock,
+                    &ready,
+                    ALIGN,
+                    || {
+                        creates.fetch_add(1, Relaxed);
+                        std::thread::sleep(Duration::from_millis(15));
+                        Some(77)
+                    },
+                    |_| {},
+                )
+                .unwrap()
+            }));
+        }
+
+        let mut offsets = Vec::new();
+        let mut guards = Vec::new();
+        for t in threads {
+            let (heap, offset, placed) = t.join().unwrap();
+            assert_eq!(heap, 77);
+            offsets.push(offset);
+            guards.push(placed);
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        assert_eq!(creates.load(Relaxed), 1, "concurrent waiters must coalesce into one CreateHeap");
+        assert_eq!(offsets.len(), 6, "all 6 waiters must carve distinct offsets");
+        drop(guards);
+    }
+
+    #[test]
+    fn place_in_drops_replaced_old_heap_outside_lock() {
+        let c = counts();
+        let lock = Mutex::new(Slabs::<u32> { counts: c, now: None, creating: false });
+        let ready = Condvar::new();
+
+        // Fill an entire 16 MiB slab and drop all `Placed` handles.
+        for _ in 0..(HEAP / LARGEST) {
+            let (h, _, placed) = place_in(&lock, &ready, LARGEST, || Some(1), |_| {}).unwrap();
+            assert_eq!(h, 1);
+            drop(placed);
+        }
+
+        // Next allocation rolls over to a fresh heap and must drop old heap 1
+        // strictly outside `lock`.
+        let mut dropped_old = None;
+        let (h2, _, _placed) = place_in(
+            &lock,
+            &ready,
+            ALIGN,
+            || Some(2),
+            |old| {
+                assert!(lock.try_lock().is_ok(), "old heap dropped while slab mutex was held");
+                dropped_old = Some(old);
+            },
+        )
+        .unwrap();
+        assert_eq!(h2, 2);
+        assert_eq!(dropped_old, Some(1));
     }
 }

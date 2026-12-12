@@ -1352,12 +1352,11 @@ pub(crate) fn owned_copies() -> [u64; 3] {
     std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
 }
 
-/// For the alias pool's line (`crate::regions::log_pool`): the copies of
+/// For F9 and the alias pool report, the copies of
 /// memory the GPU owns that start in `[from, to)` and are not taken
 /// buffers' ([`Shadow::owned`]), each once: its title memory (start,
 /// length) and whether it is a window outside buffers. Read only.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
+pub(crate) fn owned_in(from: u64, to: u64) -> Option<Vec<(u64, u64, bool)>> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut add = |s: &Arc<Shadow>| {
@@ -1365,15 +1364,15 @@ pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
             out.push((s.start, s.len, s.window));
         }
     };
-    for entry in buffers().range((from, 0)..(to, 0)) {
+    for entry in BUFFERS.try_read().ok()?.range((from, 0)..(to, 0)) {
         if let Some(s) = &entry.1.shadow {
             add(s);
         }
     }
-    for s in LOOSE.lock().unwrap_or_else(|e| e.into_inner()).range((from, 0)..(to, 0)) {
+    for s in LOOSE.try_lock().ok()?.range((from, 0)..(to, 0)) {
         add(s.1);
     }
-    out
+    Some(out)
 }
 
 /// Of them, copies of taken buffers of the write-combined heap
@@ -1974,18 +1973,15 @@ impl Shadow {
     /// unchanged; what copies does nothing ([`Shadow::refresh`],
     /// [`Shadow::gpu_writes`], [`Shadow::update`]).
     ///
-    /// A buffer of the title's alias pool is placed in the pool's heap
-    /// where its host copies share memory (`crate::poolheap`): its bytes
-    /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// Each small copy gets a fresh, zeroed range in a slab shared
+    /// with other copies of the same ownership class.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         // Placed with other small copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let pooled = crate::ownedslab::place(size, taken).and_then(|(heap, offset, placed)| {
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
@@ -2004,7 +2000,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {

@@ -942,6 +942,43 @@ pub fn mapped_pages_from(pages: MappedPages) {
     let _ = MAPPED_PAGES.set(pages);
 }
 
+/// Potential savings for whole-page buffers with identical ordered backing.
+/// Matching pages alone say nothing about overlapping lifetimes or queue waits.
+fn matching_buffers(ranges: &[(usize, usize)], mapped: &[(usize, [usize; 2])]) -> usize {
+    const PAGE: usize = 64 << 10;
+    let pages: std::collections::HashMap<_, _> = mapped.iter().copied().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for &(start, end) in ranges {
+        if start >= end || start % PAGE != 0 || end % PAGE != 0 {
+            continue;
+        }
+        let key: Option<Vec<_>> = (start..end).step_by(PAGE).map(|a| pages.get(&a).copied()).collect();
+        if let Some(key) = key && !seen.insert(key) {
+            bytes += end - start;
+        }
+    }
+    bytes
+}
+
+/// Sample once per overlay report. Never use page matches to authorize aliasing.
+pub(crate) fn matching_pool_bytes() -> Option<usize> {
+    let ask = MAPPED_PAGES.get()?;
+    let mut mapped = Vec::new();
+    let mut buffers = Vec::new();
+    for (from, to) in pool_ranges() {
+        for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64)? {
+            if !window {
+                buffers.push((start as usize, (start + len) as usize));
+            }
+        }
+        if !ask(from, to, &mut mapped) {
+            return None;
+        }
+    }
+    Some(matching_buffers(&buffers, &mapped))
+}
+
 /// Logs what the alias pool's reservation holds on the card and in
 /// physical pages: the host copies of buffers in it (`crate::shadow`), of
 /// textures in it (`textures`: each one's title memory, start and end, and
@@ -985,7 +1022,8 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
     let mut buffer_ranges = Vec::new();
     let mut window_ranges = Vec::new();
     for &(from, to) in &pool {
-        for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64) {
+        let Some(copies) = crate::shadow::owned_in(from as u64, to as u64) else { return };
+        for (start, len, window) in copies {
             let i = if window { 2 } else { 0 };
             buffers[i] += 1;
             buffers[i + 1] += len.next_multiple_of(PAGE as u64);
@@ -993,7 +1031,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
             if window { window_ranges.push(range) } else { buffer_ranges.push(range) }
         }
     }
-    let buffer_ranges = under(buffer_ranges);
+    let buffers_by_page = under(buffer_ranges.clone());
     let window_ranges = under(window_ranges);
     let texture_ranges = under(textures.iter().map(|&(s, e, _)| (s, e)).collect());
     let texture_host: u64 = textures.iter().map(|t| t.2).sum();
@@ -1012,7 +1050,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
             let mut physical: std::collections::HashMap<[usize; 2], (u64, u8)> =
                 std::collections::HashMap::with_capacity(mapped.len());
             for &(at, page) in &mapped {
-                let kinds = u8::from(lies(&buffer_ranges, at))
+                let kinds = u8::from(lies(&buffers_by_page, at))
                     | u8::from(lies(&texture_ranges, at)) << 1
                     | u8::from(lies(&window_ranges, at)) << 2;
                 for (bit, n) in by_address.iter_mut().take(3).enumerate() {
@@ -1047,7 +1085,8 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
                      pages one physical page shows at {most}; distinct physical pages any of whose address pages lies \
                      under a buffer's host copy {b} ({:.1} MiB), a texture's {t} ({:.1} MiB), either {e} ({:.1} MiB), a \
                      window's {w} ({:.1} MiB), none of these at any address {none} ({:.1} MiB); address pages under a \
-                     buffer's host copy {}, a texture's {}, a window's {}, none {}",
+                     buffer's host copy {}, a texture's {}, a window's {}, none {}; whole-page buffers with identical \
+                     backing {:.1} MiB redundant before queue checks",
                     mapped.len(),
                     page_mib(mapped.len() as u64),
                     reserved / PAGE,
@@ -1063,6 +1102,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
                     by_address[1],
                     by_address[2],
                     by_address[3],
+                    mib(matching_buffers(&buffer_ranges, &mapped) as u64),
                 )
             }
         }
@@ -1801,6 +1841,17 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_ordered_page_matches_count() {
+        const P: usize = 64 << 10;
+        let mapped = [1, 2, 2, 1, 1, 2, 1, 2].map(|i| [7, i]);
+        let pages: Vec<_> = mapped.into_iter().enumerate().map(|(i, p)| (i * P, p)).collect();
+        let ranges = [(0, 2 * P), (2 * P, 4 * P), (4 * P, 6 * P), (6 * P, 8 * P), (1, 2 * P)];
+        assert_eq!(matching_buffers(&ranges, &pages), 4 * P);
+        assert_eq!(matching_buffers(&ranges, &pages[..7]), 2 * P);
+        assert_eq!(matching_buffers(&ranges, &[]), 0);
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {

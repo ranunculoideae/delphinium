@@ -123,13 +123,6 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
         ram[a..a + 64].fill(i as u8);
         written(address + a, 64, Event::WriteBack);
         expected[a..a + 64].fill(i as u8);
-        assert_eq!(large_batch(), i == 127);
-    }
-    crate::host::prepare_heap();
-    let start = std::time::Instant::now();
-    while queued_count() != 0 {
-        assert!(start.elapsed().as_secs() < 5, "copy worker did not detach the prefix");
-        std::thread::yield_now();
     }
     assert!(queued());
     ram[32784..32816].fill(0xde);
@@ -170,7 +163,6 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
         submit();
         phase.wait();
         while finished.load(Ordering::Acquire) != WORKERS {
-            crate::host::prepare_heap();
             if queued() { submit(); } else { std::thread::yield_now(); }
         }
     });

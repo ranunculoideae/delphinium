@@ -559,18 +559,19 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        #[cfg(test)]
+        if let Some(hook) = PRECREATE_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            hook(self, by);
+            return None;
+        }
         self.made
             .get_or_init(|| {
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
+                // SAFETY: plain query on a live resource.
+                let made = unsafe { texture.GetDesc() };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -610,6 +611,24 @@ impl Hosted {
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        })
     }
 
     /// An entry of the registry holds it from now on.
@@ -658,8 +677,10 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it. Offload COM release (and any
+        // empty D3D12MA 64 MiB heap release) to `delphinium-reaper` so
+        // `relay_worker` does not stall in `NtGdiDdDDIDestroyAllocation2`.
+        crate::host::retire_release(0, texture);
     }
 }
 
@@ -924,15 +945,25 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+enum TextureWork {
+    Late(Arc<Late>),
+    Make(Arc<Hosted>),
+}
+
+/// Hands background texture work to `delphinium-textures`, started at the
+/// first item. Without the thread, the drain handles it.
+fn send_work(item: TextureWork) {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<TextureWork>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+        let (send, receive) = std::sync::mpsc::channel::<TextureWork>();
         let work = move || {
-            for late in receive {
-                read_late(&late, false);
+            for item in receive {
+                match item {
+                    TextureWork::Late(late) => read_late(&late, false),
+                    TextureWork::Make(hosted) => {
+                        let _ = hosted.texture(Maker::Thread);
+                    }
+                }
             }
         };
         match std::thread::Builder::new().name("delphinium-textures".into()).spawn(work) {
@@ -944,8 +975,24 @@ fn send_late(late: &Arc<Late>) {
         }
     });
     if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(item);
     }
+}
+
+/// Hands `late` to the texture thread, started at the first one. Without
+/// the thread the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    send_work(TextureWork::Late(late.clone()));
+}
+
+/// Asks `delphinium-textures` to pre-create `hosted`'s D3D12 texture off the
+/// submission lock when it has not been made yet (e.g. a mip-drop `Op::Copy`
+/// whose target had no storage read).
+pub(crate) fn precreate(hosted: &Arc<Hosted>) {
+    if hosted.made.get().is_some() {
+        return;
+    }
+    send_work(TextureWork::Make(hosted.clone()));
 }
 
 struct Arena {
@@ -2517,44 +2564,117 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Batched [`handle_sent`] for `Host::mips_send`: promotes every waiting entry
+/// under a single `REGISTRY` lock acquisition and drops replaced entries
+/// outside the lock.
+pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>)]) {
+    let (mut notify, mut dropped) = (Vec::new(), Vec::new());
+    with_registry(|r| {
+        if r.waiting.is_empty() {
+            return;
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
+        for (handle, hosted) in shows {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+                dropped.push(e);
+            }
+            // (The handle's entry leaves only at its release, which takes
+            // those waiting with it.)
+            let Some(shown) = r.entries.get_mut(handle) else {
+                entry.hosted.leave();
+                dropped.push(entry);
+                continue;
+            };
+            let prev = std::mem::replace(shown, entry);
+            prev.hosted.leave();
+            dropped.push(prev);
+            add(HANDLE_SENT, 1);
+            notify.push(*handle);
         }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
     });
-    if made {
+    drop(dropped);
+    for handle in notify {
         told(handle);
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// The title slots whose host slot shows a texture of any entry in `addresses`
+/// (mip handles drained by `Host::mips_send`), gathered under one `REGISTRY`
+/// lock and deduplicated when a handle appears more than once in the drain.
+pub(crate) fn slots_showing_many(addresses: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut handles: Vec<u64> = addresses.into_iter().collect();
+    handles.sort_unstable();
+    handles.dedup();
+    with_registry(|r| {
+        let mut slots = Vec::new();
+        for address in handles {
+            if let Some(v) = r.by_address.get(&address) {
+                slots.extend(v.iter().map(|(h, _)| *h));
+            }
+        }
+        slots
+    })
+}
+
+#[cfg(test)]
+static PRECREATE_TEST_HOOK: Mutex<Option<Box<dyn Fn(&Hosted, Maker) + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+mod stall_reduction_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn precreate_runs_texture_creation_on_background_texture_thread() {
+        let on_bg = Arc::new(AtomicBool::new(false));
+        let seen_maker = Arc::new(AtomicU64::new(u64::MAX));
+        let on_bg_cb = Arc::clone(&on_bg);
+        let seen_maker_cb = Arc::clone(&seen_maker);
+        *PRECREATE_TEST_HOOK.lock().unwrap() = Some(Box::new(move |_, by| {
+            seen_maker_cb.store(by as u64, Ordering::SeqCst);
+            if std::thread::current().name() == Some("delphinium-textures") {
+                on_bg_cb.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let h = Hosted::for_test();
+        precreate(&h);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !on_bg.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                *PRECREATE_TEST_HOOK.lock().unwrap() = None;
+                panic!("precreate did not run on delphinium-textures");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        *PRECREATE_TEST_HOOK.lock().unwrap() = None;
+        assert_eq!(seen_maker.load(Ordering::SeqCst), Maker::Thread as u64);
+    }
+
+    #[test]
+    fn slots_showing_many_dedups_repeated_handles() {
+        let handle = crate::mips::HANDLE | 0x0100_0001;
+        let h = Hosted::for_test();
+        with_registry(|r| {
+            r.by_address.insert(handle, vec![(0x1000, h.clone()), (0x2000, h.clone())]);
+        });
+        let slots = slots_showing_many([handle, handle, handle]);
+        with_registry(|r| {
+            r.by_address.remove(&handle);
+        });
+        assert_eq!(slots, vec![0x1000, 0x2000]);
+    }
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the

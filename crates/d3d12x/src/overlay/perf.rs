@@ -205,7 +205,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{AtomicU64, BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -422,8 +422,7 @@ mod sampler {
     /// row for each of these of [`ROW_LEAST`] or more, its name in its
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
-        let a = crate::hostmem::now();
+    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64, a: crate::hostmem::Account) {
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
@@ -457,6 +456,65 @@ mod sampler {
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
+        // These details overlap the pool totals. Keep them out of the stacked bar.
+        let texture = a.streamed_free;
+        let buffer = a.free[Place::Card as usize].saturating_sub(texture);
+        let gap = crate::heaps::largest_card_gap();
+        let cached = crate::mips::try_kept_bytes();
+        let slabs = crate::ownedslab::unused_bytes();
+        let sample = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), size);
+        rows.push(line("Free tex / buf", format!("{} / {} MB", texture >> 20, buffer >> 20), Tone::Value));
+        rows.push(line("Largest buffer gap", sample(gap), Tone::Value));
+        rows.push(line("Cached mips", sample(cached), Tone::Value));
+        rows.push(line("Unused in slabs", size(slabs), Tone::Value));
+
+        // The pool scan stays on its 30-second timer. Log large changes between scans
+        // using only the account and counters already available to the panel.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        static LAST_USED: AtomicU64 = AtomicU64::new(0);
+        static MATCHED: AtomicU64 = AtomicU64::new(u64::MAX);
+        let now = crate::host::now_ms();
+        let periodic = now >= NEXT.load(Ordering::Relaxed);
+        if periodic {
+            NEXT.store(now + 30_000, Ordering::Relaxed);
+            let matched = crate::regions::matching_pool_bytes();
+            MATCHED.store(matched.map_or(u64::MAX, |n| n as u64), Ordering::Relaxed);
+        }
+        let matched = MATCHED.load(Ordering::Relaxed);
+        if periodic || LAST.load(Ordering::Relaxed).abs_diff(unnamed) >= 64 << 20
+            || LAST_USED.load(Ordering::Relaxed).abs_diff(used) >= 256 << 20
+        {
+            LAST_USED.store(used, Ordering::Relaxed);
+            LAST.store(unnamed, Ordering::Relaxed);
+            let [made, loaded, _, _] = crate::pipeline::host_counts();
+            let pools = a.largest(Place::Card).into_iter()
+                .map(|(p, n)| (p.name(), n >> 20)).collect::<Vec<_>>();
+            tracing::info!(
+                used = used >> 20, budget = budget >> 20, untracked = unnamed >> 20, ?pools,
+                frame = crate::frame::current(), pipelines = made + loaded,
+                lists = crate::host::ALIVE[0].load(Ordering::Relaxed),
+                texture_free = texture >> 20, buffer_free = buffer >> 20,
+                largest_buffer_gap = ?gap.map(|n| n >> 20), cached_mips = ?cached.map(|n| n >> 20),
+                unused_in_slabs = slabs >> 20, matching_buffers = ?(matched != u64::MAX).then_some(matched >> 20),
+                "F9 GPU memory (MiB)"
+            );
+        }
+        rows.push(line("Pool matches (30s)", sample((matched != u64::MAX).then_some(matched)), Tone::Value));
+    }
+
+    #[test]
+    fn free_heap_detail_is_counted_only_once() {
+        let mut a = crate::hostmem::now();
+        a.pools.fill([0; 2]);
+        a.free[Place::Card as usize] = 838 << 20;
+        a.streamed_free = 600 << 20;
+        let mut rows = Vec::new();
+        memory(&mut rows, 8 << 30, 838 << 20, a);
+        let panel = Panel { columns: COLUMNS, rows }.fit(COLUMNS);
+        assert_eq!(panel.rows[1].spans[1].text, "838 MB");
+        assert_eq!(panel.rows[3].spans[1].text, "600 / 238 MB");
+        assert_eq!(panel.rows.iter().filter(|r| matches!(r.band, Band::Meter { .. })).count(), 2);
     }
 
     impl Sampler {
@@ -562,7 +620,7 @@ mod sampler {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
+                memory(&mut rows, g[0][0], g[0][1], crate::hostmem::now());
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
                         "shared",

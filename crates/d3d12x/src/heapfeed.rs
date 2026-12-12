@@ -12,10 +12,12 @@
 //! overwrite of the same address, before any queue submission or fence.
 //! A contained update can patch the most recent pending snapshot under the
 //! feed lock. Draining the batch ends all mutation of its cuts. memmap
-//! supplies the staging arena and records the ordered copies.
-//! Ahead of every host submission the copies queued so far go to the copy
-//! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
+//! supplies the staging arena. Ahead of every host submission the copies
+//! queued so far go to the copy queue as one scatter ([`record_scatter`]):
+//! where copies overlap the later one's bytes win, and each 1 KiB of the card
+//! buffer a copy writes is one group of a dispatch an upload buffer, however
+//! many copies there are. The submission's queue waits for them
+//! (`Host::behind_copies`). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
@@ -235,6 +237,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
         if !released.is_empty() {
             tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
         }
+    }
+    if let Ok(mut staging) = RECORDS.try_lock() {
+        staging.trim(finished, now);
     }
 }
 
@@ -855,50 +860,22 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-// A hint only. A concurrent drain can take writes beyond its starting sequence.
-static DRAINED: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn large_batch() -> bool {
-    queued() && SEQ.load(Ordering::Acquire).saturating_sub(DRAINED.load(Ordering::Relaxed)) >= 128
-}
-
+/// The copies queued so far, for submission `number`, in order of publication, with the card
+/// buffer they go to: every slot's, its upload arenas held to `number`.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    drain(Some(number))
-}
-
-/// The early pass detaches only the prefix published before its cutoff. Visit
-/// every slot then, including a writer between assigning a sequence and setting
-/// its flag. Leave flags and arena references pending until the numbered drain
-/// stamps both that prefix and any later writes under the same writer locks.
-pub(crate) fn drain(number: Option<u64>) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let buffer = &FED.get()?.buffer;
-    let cutoff = SEQ.load(Ordering::Acquire);
-    DRAINED.store(cutoff, Ordering::Relaxed);
-    if number.is_some() {
-        QUEUED.store(false, Ordering::SeqCst);
-    }
+    QUEUED.store(false, Ordering::SeqCst);
     let active: Vec<_> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .filter(|s| number.is_none() || s.has_queued.load(Ordering::SeqCst)).cloned().collect();
+        .filter(|s| s.has_queued.load(Ordering::SeqCst)).cloned().collect();
     let mut queued = Vec::new();
     let mut multi = false;
     for slot in active {
         let mut feed = slot.feed.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut feed.state;
-        let batch = if let Some(number) = number {
-            slot.has_queued.store(false, Ordering::Release);
-            state.staging.take_all_except(number, state.in_flight);
-            std::mem::take(&mut state.queued)
-        } else {
-            let n = state.queued.partition_point(|q| q.seq <= cutoff);
-            if n == 0 {
-                continue;
-            }
-            let tail = state.queued.split_off(n);
-            std::mem::replace(&mut state.queued, tail)
-        };
-        if state.queued.is_empty() {
-            state.last_data = 0;
-        }
+        slot.has_queued.store(false, Ordering::Release);
+        state.staging.take_all_except(number, state.in_flight);
+        let batch = std::mem::take(&mut state.queued);
+        state.last_data = 0;
         if queued.is_empty() {
             queued = batch;
         } else if !batch.is_empty() {
@@ -910,6 +887,155 @@ pub(crate) fn drain(number: Option<u64>) -> Option<(Vec<Queued>, ID3D12Resource)
         queued.sort_unstable_by_key(|q| q.seq);
     }
     (!queued.is_empty()).then(|| (queued, buffer.clone()))
+}
+
+/// Bytes of upload memory a group of the scatter (`passes/scatter.hlsl`) puts, a lane a dword.
+const WINDOW: u32 = 1024;
+
+/// Upload memory of the scatter's piece records and windows.
+static RECORDS: Mutex<Staging> = Mutex::new(Staging::new("upload memory of the fed graphics heap's scatter records", uploads_made));
+
+/// A bit a byte of the heap, clear between batches ([`pieces`]).
+static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Calls `run` with each stretch `(heap offset, bytes)` of `[at, at + len)` not set in `seen` (a
+/// bit a heap byte), in order (one stretch may come as several, one after the other), and sets
+/// them all.
+fn uncovered(seen: &mut Vec<u64>, at: u64, len: u64, mut run: impl FnMut(u64, u64)) {
+    let end = at + len;
+    if (seen.len() as u64) < end.div_ceil(64) {
+        seen.resize(end.div_ceil(64) as usize, 0);
+    }
+    let mut a = at;
+    while a < end {
+        let (w, last) = ((a / 64) as usize, (end / 64) as usize);
+        if a % 64 == 0 && w < last && seen[w] == 0 {
+            // Whole words none of which is set, at once.
+            let n = seen[w..last].iter().position(|&x| x != 0).unwrap_or(last - w);
+            seen[w..w + n].fill(u64::MAX);
+            run(a, n as u64 * 64);
+            a += n as u64 * 64;
+            continue;
+        }
+        let (lo, hi) = (a % 64, (end - (a & !63)).min(64));
+        let mask = (u64::MAX >> (64 - (hi - lo))) << lo;
+        let mut free = !seen[w] & mask;
+        seen[w] |= mask;
+        while free != 0 {
+            let (s, n) = (free.trailing_zeros() as u64, (!(free >> free.trailing_zeros())).trailing_zeros() as u64);
+            run((a & !63) + s, n);
+            free &= !((u64::MAX >> (64 - n)) << s);
+        }
+        a = (a & !63) + hi;
+    }
+}
+
+/// What a batch of copies `(upload buffer, upload offset, heap offset, bytes)`, in order of
+/// publication, writes: of each copy, what no later one writes; as pieces `[upload offset,
+/// heap offset, bytes]` by upload buffer, each buffer's in order of publication. `seen` (a bit a
+/// heap byte) is clear before and after.
+fn pieces<B: PartialEq + Copy>(
+    batch: impl DoubleEndedIterator<Item = (B, u64, u64, u64)> + Clone,
+    seen: &mut Vec<u64>,
+) -> Vec<(B, Vec<[u32; 3]>)> {
+    let mut out: Vec<(B, Vec<[u32; 3]>)> = Vec::new();
+    for (buffer, offset, at, len) in batch.clone().rev() {
+        let i = out.iter().position(|o| o.0 == buffer).unwrap_or_else(|| {
+            out.push((buffer, Vec::new()));
+            out.len() - 1
+        });
+        let v = &mut out[i].1;
+        let first = v.len();
+        uncovered(seen, at, len, |a, n| match v[first..].last_mut() {
+            Some(p) if u64::from(p[1] + p[2]) == a => p[2] += n as u32,
+            _ => v.push([(offset + a - at) as u32, a as u32, n as u32]),
+        });
+        v[first..].reverse();
+    }
+    for (_, _, at, len) in batch.filter(|c| c.3 > 0) {
+        seen[(at / 64) as usize..=((at + len - 1) / 64) as usize].fill(0);
+    }
+    out.retain_mut(|(_, v)| {
+        v.reverse();
+        !v.is_empty()
+    });
+    out
+}
+
+/// Records `batch` (drained, for submission `number`) into the card buffer `heap` on `list`, an
+/// open list of the copy queue: of each upload buffer the batch's copies come from, a dispatch of
+/// a group a KiB of what the batch staged there, the work its bytes whatever the copies; then a
+/// UAV barrier. Nothing where there is no upload memory for the records (said once). Returns
+/// the records' upload buffer where it is one of its own, for the caller to keep until `number`
+/// has finished; counts pieces and bytes into `count`.
+pub(crate) fn record_scatter(
+    list: &ID3D12GraphicsCommandList,
+    batch: &[Queued],
+    heap: &ID3D12Resource,
+    number: u64,
+    count: impl FnOnce(u64, u64),
+) -> Option<ID3D12Resource> {
+    static PASS: OnceLock<Option<crate::rt::Pass>> = OnceLock::new();
+    const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/scatter.dxil"));
+    let shape = crate::rt::RootShape { constants: 3, srvs: 3, uavs: 1 };
+    let Some(pass) = PASS.get_or_init(|| crate::rt::pass(&crate::host::host()?.device, "scatter", CODE, &shape)) else {
+        crate::host::fail(format_args!("the fed graphics heap's scatter has no pipeline"));
+    };
+    let pieces = pieces(batch.iter().map(|q| (&q.buffer, q.offset, q.at, q.len)), &mut SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+    let n = pieces.iter().map(|(_, v)| v.len()).sum::<usize>();
+    count(n as u64, pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum());
+    // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
+    // piece ending past its start, then the count: the dispatch's t1 and t2.
+    let mut records: Vec<u32> = Vec::with_capacity(3 * n);
+    let mut dispatches = Vec::with_capacity(pieces.len());
+    for (buffer, v) in &pieces {
+        let (base, end) = (v[0][0] & !3, v[v.len() - 1][0] + v[v.len() - 1][2]);
+        let groups = (end - base).div_ceil(WINDOW);
+        let at = records.len() as u64 * 4;
+        records.extend(v.iter().flatten());
+        let mut i = 0;
+        for w in 0..groups {
+            while v[i][0] + v[i][2] <= base + w * WINDOW {
+                i += 1;
+            }
+            records.push(i as u32);
+        }
+        records.push(v.len() as u32);
+        dispatches.push((buffer, [base, end, v.len() as u32], at, groups));
+    }
+    let mut made = None;
+    let cut = loop {
+        match RECORDS.lock().unwrap_or_else(|e| e.into_inner()).cut_from(records.len() as u64 * 4, &mut made) {
+            Ok(cut) => break cut,
+            Err(want) => match want.make() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return None;
+                }
+            },
+        }
+    };
+    // SAFETY: the cut is mapped upload memory of as many bytes, ours alone; the list is open; the
+    // pass is static; the upload buffers and the card buffer stay live until `number` has
+    // finished (the batch's and the records' are held to it).
+    unsafe {
+        std::ptr::copy_nonoverlapping(records.as_ptr(), cut.data.cast(), records.len());
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootUnorderedAccessView(4, heap.GetGPUVirtualAddress());
+        let address = cut.buffer.GetGPUVirtualAddress() + cut.offset;
+        for (buffer, shape, at, groups) in dispatches {
+            list.SetComputeRoot32BitConstants(0, 3, shape.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(2, address + at);
+            list.SetComputeRootShaderResourceView(3, address + at + u64::from(shape[2]) * 12);
+            list.Dispatch(groups, 1, 1);
+        }
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+    }
+    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).taken(cut.arena, number);
+    cut.arena.is_none().then_some(cut.buffer)
 }
 
 #[cfg(test)]
@@ -928,6 +1054,187 @@ mod publication;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Up to `n` copies `(source, offset in it, heap offset, bytes)` in order of publication: short
+    /// and long, aligned and not, many overlapping, to random spots of a `heap`-byte buffer;
+    /// staged as the feed stages them, each of `sources` sources of `source` bytes filled from its
+    /// start, a copy on 16 bytes or right after the one before.
+    fn random_copies(seed: u64, n: usize, heap: u64, sources: usize, source: u64) -> Vec<(usize, u64, u64, u64)> {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut used = vec![0u64; sources];
+        let mut copies = Vec::new();
+        for _ in 0..n {
+            let len = 1 + next() % [7, 300, 5000, 40_000][(next() % 4) as usize];
+            let s = (next() % sources as u64) as usize;
+            let offset = if next() % 3 == 0 { used[s] } else { used[s].next_multiple_of(16) };
+            if offset + len > source {
+                break;
+            }
+            used[s] = offset + len;
+            copies.push((s, offset, next() % (heap - len), len));
+        }
+        copies
+    }
+
+    #[test]
+    fn pieces_write_what_the_copies_write_in_order() {
+        // A byte stands for (source, byte of it): the pieces, in any order, write what the copies
+        // write one after the other, no byte twice, each source's in its order.
+        const HEAP: u64 = 1 << 16;
+        let mut seen = Vec::new();
+        for seed in 1..200u64 {
+            let copies = random_copies(seed, 1 + seed as usize % 60, HEAP, 3, 1 << 20);
+            let mut want = vec![u64::MAX; HEAP as usize];
+            for &(s, offset, at, len) in &copies {
+                for k in 0..len {
+                    want[(at + k) as usize] = (s as u64) << 32 | (offset + k);
+                }
+            }
+            let mut got = vec![u64::MAX; HEAP as usize];
+            for (s, v) in pieces(copies.iter().copied(), &mut seen) {
+                assert!(v.is_sorted_by_key(|p| p[0]), "seed {seed}: out of upload order");
+                for [offset, at, len] in v {
+                    for k in 0..len {
+                        let b = (at + k) as usize;
+                        assert_eq!(got[b], u64::MAX, "seed {seed}: two pieces write byte {b}");
+                        got[b] = (s as u64) << 32 | u64::from(offset + k);
+                    }
+                }
+            }
+            assert_eq!(got, want, "seed {seed}");
+            assert!(seen.iter().all(|&w| w == 0), "seed {seed}: seen left set");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn scatter_writes_what_the_copies_write_in_order() {
+        use crate::{host::host, hostmem::Pool};
+        const HEAP: u64 = 4 << 20;
+        const SOURCE: u64 = 16 << 20;
+        let h = host().expect("D3D12");
+        // Records on a list of the graphics queue, runs it and waits.
+        let run = |record: &dyn Fn(&ID3D12GraphicsCommandList) -> Option<ID3D12Resource>| {
+            let list = h.new_list().unwrap();
+            let keep = record(&list.list);
+            list.close();
+            h.execute(&[&list]);
+            drop(keep);
+        };
+        let upload = |bytes: &[u8]| {
+            let (buffer, ptr) = h.upload_buffer(Pool::Upload, bytes.len() as u64).unwrap();
+            // SAFETY: mapped upload memory of as many bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+            buffer
+        };
+        let heap = h.uav_buffer(Pool::Copies, HEAP).unwrap();
+        let mut want: Vec<u8> = (0..HEAP).map(|i| (i * 7 + 3) as u8).collect();
+        let seed = upload(&want);
+        // SAFETY: both buffers are live until the run has finished.
+        run(&|l| {
+            unsafe { l.CopyBufferRegion(&heap, 0, &seed, 0, HEAP) };
+            None
+        });
+        let sources: Vec<(ID3D12Resource, Vec<u8>)> = (0..3u64)
+            .map(|s| (0..SOURCE).map(|i| (i.wrapping_mul(2654435761) >> (8 + s)) as u8 ^ (s as u8 * 85)).collect())
+            .map(|bytes: Vec<u8>| (upload(&bytes), bytes))
+            .collect();
+        let rb = h.read_back_buffer(Pool::ReadBack, HEAP).unwrap();
+        for round in 1..=4u64 {
+            let copies = random_copies(round * 0x9E37_79B9, 400 * round as usize, HEAP, 3, SOURCE);
+            let mut batch = Vec::new();
+            for (i, &(s, offset, at, len)) in copies.iter().enumerate() {
+                want[at as usize..(at + len) as usize].copy_from_slice(&sources[s].1[offset as usize..(offset + len) as usize]);
+                batch.push(Queued { buffer: sources[s].0.clone(), offset, arena: Some(0), at, len, seq: i as u64 + 1 });
+            }
+            run(&|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}));
+            // SAFETY: both buffers are live until the run has finished.
+            run(&|l| {
+                unsafe { l.CopyBufferRegion(&rb, 0, &heap, 0, HEAP) };
+                None
+            });
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the read-back has landed; HEAP bytes are mapped.
+            unsafe {
+                rb.Map(0, None, Some(&mut data)).unwrap();
+                let got = std::slice::from_raw_parts(data as *const u8, HEAP as usize);
+                let first = got.iter().zip(&want).position(|(a, b)| a != b);
+                rb.Unmap(0, None);
+                assert_eq!(first, None, "round {round} ({} copies): first differing byte", copies.len());
+            }
+        }
+    }
+
+    /// Not a check: one batch of 16 MiB cut into ever more copies, as a copy each on a copy
+    /// queue and as the scatter on a compute queue, timed running and recording.
+    #[test]
+    #[ignore = "requires D3D12; prints timings"]
+    fn scatter_time_follows_bytes_not_copies() {
+        use crate::{host::host, hostmem::Pool};
+        const BYTES: u64 = 16 << 20;
+        let h = host().expect("D3D12");
+        let heap = h.uav_buffer(Pool::Copies, 4 * BYTES).unwrap();
+        let (source, _) = h.upload_buffer(Pool::Upload, BYTES).unwrap();
+        // Least microseconds of five runs of `record` on a new queue of `kind`, from the send to
+        // the fence (less an empty list's) and while recording.
+        let timed = |kind: D3D12_COMMAND_LIST_TYPE, record: &dyn Fn(&ID3D12GraphicsCommandList) -> Option<ID3D12Resource>| unsafe {
+            let device = &h.device;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut value = 0;
+            let mut run = |record: &dyn Fn(&ID3D12GraphicsCommandList) -> Option<ID3D12Resource>| {
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+                let started = std::time::Instant::now();
+                let keep = record(&list);
+                let recorded = started.elapsed().as_secs_f64() * 1e6;
+                list.Close().unwrap();
+                value += 1;
+                let sent = std::time::Instant::now();
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast::<ID3D12CommandList>(&list).unwrap())]);
+                queue.Signal(&fence, value).unwrap();
+                fence.SetEventOnCompletion(value, Default::default()).unwrap();
+                drop(keep);
+                (sent.elapsed().as_secs_f64() * 1e6, recorded)
+            };
+            let empty = (0..5).map(|_| run(&|_| None).0).fold(f64::MAX, f64::min);
+            (0..5).map(|_| run(record)).fold((f64::MAX, f64::MAX), |(g, c), (rg, rc)| (g.min(rg - empty), c.min(rc)))
+        };
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for n in [1u64 << 10, 1 << 12, 1 << 14, 1 << 16, 1 << 18, 1 << 20] {
+            let len = BYTES / n;
+            // n of the heap's 4n slots of len bytes, at random.
+            let mut slots: Vec<u64> = (0..4 * n).collect();
+            for i in (1..slots.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                slots.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+            let batch: Vec<Queued> = (0..n)
+                .map(|i| Queued { buffer: source.clone(), offset: i * len, arena: Some(0), at: slots[i as usize] * len, len, seq: i + 1 })
+                .collect();
+            // SAFETY: both buffers are live until the run has finished.
+            let copies = timed(D3D12_COMMAND_LIST_TYPE_COPY, &|l| {
+                batch.iter().for_each(|q| unsafe { l.CopyBufferRegion(&heap, q.at, &q.buffer, q.offset, q.len) });
+                None
+            });
+            let scatter = timed(D3D12_COMMAND_LIST_TYPE_COMPUTE, &|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}));
+            eprintln!(
+                "{n:>8} copies of {len:>6} B: copy queue {:>8.0} us running, {:>7.0} us recording; scatter {:>6.0} us running, {:>6.0} us recording",
+                copies.0, copies.1, scatter.0, scatter.1
+            );
+        }
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

@@ -184,21 +184,18 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // The settings file before the hooks that read it.
     loader::hle::settings::load(loader::hle::runtime::title().settings_file());
-    if let Some(res) = loader::hle::settings::requested_resolution() {
-        let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = d3d12x::hud_layout::selected_virtual_size(res)
-                .context("HUD dimensions exceed supported texture limits")?;
-            crate::hud_virtual::install(image.base(), &hash, &original, res)?;
-            // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = d3d12x::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
-        } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-        }
-    } else if matches!(console, Console::SeriesS) {
-        d3d12x::set_default_present_cap(1920, 1080);
+    let res = loader::hle::settings::output(crate::window::display_size());
+    let series_s = matches!(console, Console::SeriesS);
+    if matches!(res, (3440, 1440) | (5120, 1440)) {
+        let legacy = d3d12x::hud_layout::selected_virtual_size(res)
+            .context("HUD dimensions exceed supported texture limits")?;
+        crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+        // SAFETY: the mapped image is live and no title thread has started.
+        unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
+        let _ = d3d12x::NATIVE_OUTPUT.set(res);
+        println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+    } else {
+        crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
     }
     drop(original);
     loader::report_crashes();

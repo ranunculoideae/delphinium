@@ -25,11 +25,11 @@ mod menu;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::game::hooks::SettingsManager;
-use crate::game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use crate::game::settings::{BLOCK_SIZE, Kind, OUTPUT_AT, RATIOS, SCALING_MODE_AT, SETTINGS, Setting, Target, When};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -84,7 +84,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::UpscalerScale) && !d3d12x::dlss::live() => {
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::RenderHeight) && !d3d12x::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -122,10 +122,6 @@ impl Opt {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
         }
-        if let Target::OutputSize { .. } = self.def.target {
-            let (w, h) = size_of(v);
-            return format!("{w}x{h}");
-        }
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
@@ -162,6 +158,13 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// The title's output this run, the display's ([`output`]).
+static OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
+/// The render height asked (`resolution`), 0 for the default.
+static ASKED_HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// The title's own scaling mode, as its first apply has it ([`applying`]);
+/// `u32::MAX` before.
+static TITLE_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -182,20 +185,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn output_size_alias(text: &str) -> &str {
+/// A render height's text: `4k` and an output size of the files before
+/// (`3440x1440`) as their height (`1440p`).
+fn render_height_alias(text: &str) -> String {
     let t = text.trim();
-    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
-        "3840x2160"
-    } else if t.eq_ignore_ascii_case("1440p") {
-        "2560x1440"
-    } else if t.eq_ignore_ascii_case("1080p") {
-        "1920x1080"
-    } else if t.eq_ignore_ascii_case("936p") {
-        "1664x936"
-    } else if t.eq_ignore_ascii_case("720p") {
-        "1280x720"
-    } else {
-        t
+    match t.to_ascii_lowercase().split_once('x') {
+        _ if t.eq_ignore_ascii_case("4k") => "2160p".to_owned(),
+        Some((_, h)) => format!("{h}p"),
+        None => t.to_owned(),
     }
 }
 
@@ -205,15 +202,15 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
-    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
-        output_size_alias(value)
+    let lookup = if s.target == Target::RenderHeight {
+        render_height_alias(value)
     } else {
-        value
+        value.to_owned()
     };
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(lookup))
+        .position(|c| c.text.eq_ignore_ascii_case(&lookup))
     {
         return Some(Some(i));
     }
@@ -227,42 +224,20 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
-    let text = if matches!(s.target, Target::OutputSize { .. }) {
-        ["DELPHINIUM_NATIVE_OUTPUT", "DELPHINIUM_NATIVE_SIZE", var]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
-    } else {
-        std::env::var(var).ok()?
-    };
-    env_value(s, var, &text)
+    env_value(s, var, &std::env::var(var).ok()?)
 }
 
 /// The value of `s` that its variable `var` set to `text` fixes.
 fn env_value(s: &Setting, var: &str, text: &str) -> Option<(String, f64)> {
     let value = match s.target {
-        // One of the option's own values, by its text (as `settings.ini`
-        // takes it), or a part of the output's size.
-        Target::UpscalerScale => {
-            let t = text.trim();
-            s.choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(t))
-                .map(|c| c.value)
-                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
-        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
             .ok()
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
-        // One of the option's own values, by its text.
-        Target::HudScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        // One of the option's own values, as `settings.ini` takes it.
+        Target::Upscaler | Target::RenderHeight | Target::HudScale => parse(s, text).flatten().map(|i| s.choices[i].value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -290,24 +265,104 @@ fn env_value(s: &Setting, var: &str, text: &str) -> Option<(String, f64)> {
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     match target {
-        Target::UpscalerScale => d3d12x::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::Upscaler => d3d12x::dlss::ask_upscaler(match value.map(|v| v as u32) {
+            Some(1) => Some(d3d12x::dlss::DLSS),
+            Some(2) => Some(d3d12x::dlss::FSR),
+            Some(3) => Some(d3d12x::dlss::OWN),
+            _ => None,
+        }),
+        Target::RenderHeight => {
+            ASKED_HEIGHT.store(value.map_or(0, |v| v as u32), Ordering::Relaxed);
+            ask_render();
+        }
         Target::HudScale => d3d12x::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::TextureDetail => d3d12x::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => d3d12x::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::hle::firstperson::set(value == Some(1.0)),
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } => {}
     }
+}
+
+/// The console's output height: 2160 lines on Series X, 1080 on Series S.
+fn console_height() -> u32 {
+    if d3d12x::console::current() == d3d12x::console::Console::SeriesS { 1080 } else { 2160 }
+}
+
+/// The title's output for the `display` the game's window is on
+/// (`crate::game::settings::output_for`; without one, the console's own),
+/// fixed for this run: said in the log, given to the present, and put in
+/// the title's settings at every apply ([`applying`]).
+pub fn output(display: Option<(u32, u32)>) -> (u32, u32) {
+    let console = (console_height() * 16 / 9, console_height());
+    let out = display.map_or(console, crate::game::settings::output_for);
+    let how = match display {
+        None => "the display is not known: the console's own".to_owned(),
+        Some(d) if d == out => format!("the display's, {}x{}", d.0, d.1),
+        Some(d) => format!(
+            "the display is {}x{}, which the title's HUD does not take: the nearest of its shape, scaled to the display at present",
+            d.0, d.1
+        ),
+    };
+    println!("resolution     output {}x{} ({how})", out.0, out.1);
+    let _ = OUTPUT.set(out);
+    d3d12x::set_present_size(out.0, out.1);
+    ask_render();
+    out
+}
+
+/// The output of this run, else the console's (before [`output`]).
+fn output_size() -> (u32, u32) {
+    OUTPUT.get().copied().unwrap_or((console_height() * 16 / 9, console_height()))
+}
+
+/// The render height for one `asked` (none: the default), up to the
+/// output's; none while the default is not known (before the title's first
+/// apply).
+fn render_height(asked: Option<u32>) -> Option<u32> {
+    let mode = TITLE_MODE.load(Ordering::Relaxed);
+    (asked.is_some() || mode != u32::MAX)
+        .then(|| crate::game::settings::render_height(asked, mode, console_height(), output_size().1))
+}
+
+/// The render height asked this run.
+fn asked_height() -> Option<u32> {
+    Some(ASKED_HEIGHT.load(Ordering::Relaxed)).filter(|&h| h != 0)
+}
+
+/// The size the title renders at for a render height `asked` (none: the
+/// default) as the upscaler answering takes it: DLSS and FSR on the title's
+/// grid, the title's TAA at its nearest ratio.
+fn render_size(asked: Option<u32>) -> Option<(u32, u32)> {
+    let (width, height) = output_size();
+    let render = render_height(asked)?;
+    Some(if d3d12x::dlss::answers() {
+        let (w, h) = d3d12x::dlss::grid_size(f64::from(render) / f64::from(height), width as i32, height as i32);
+        (w as u32, h as u32)
+    } else {
+        let (a, b) = RATIOS[crate::game::settings::nearest_mode(render, height) as usize];
+        (width * a / b, height * a / b)
+    })
+}
+
+/// Asks DLSS and FSR for the render height of this run, as a part of the
+/// output's, and the title's TAA for its nearest ratio ([`put_derived`] at
+/// the manager's next ask): both taken at the title's frame reset.
+fn ask_render() {
+    let height = output_size().1;
+    let scale = render_height(asked_height()).map_or(0.0, |h| f64::from(h) / f64::from(height));
+    d3d12x::dlss::ask_scale(scale);
+    QUEUED.store(true, Ordering::Release);
 }
 
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
     match target {
-        Target::UpscalerScale => d3d12x::dlss::status(),
+        Target::Upscaler | Target::RenderHeight => d3d12x::dlss::status(),
         Target::HudScale => String::new(),
         Target::TextureDetail => d3d12x::cardmem::texture_drop_status(),
         Target::NvapiCvv => d3d12x::nvapi::status(),
-        Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::FirstPerson | Target::Field { .. } => String::new(),
     }
 }
 
@@ -469,36 +524,14 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
-/// Returns the explicitly requested output resolution `(width, height)` from
-/// `DELPHINIUM_RESOLUTION` or `settings.ini`, or `None` when left at default.
-pub fn requested_resolution() -> Option<(u32, u32)> {
-    let guard = state();
-    let s = guard.as_ref()?;
-    for o in &s.opts {
-        if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
-                return Some(size_of(v));
-            }
-        }
-    }
-    None
-}
-
 /// Keys removed in newer builds whose presence in older `settings.ini` files
 /// should be silently ignored rather than logged as unknown.
 fn is_retired_key(key: &str) -> bool {
     matches!(
         key,
         "language"
-            | "upscaler"
+            | "upscaler_mode"
+            | "scaling_mode"
             | "upscaler_sharpening"
             | "hud_placement"
             | "frame_generation"
@@ -509,6 +542,9 @@ fn is_retired_key(key: &str) -> bool {
     )
 }
 
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -625,18 +661,6 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
-    for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        if let Some(value) = o.written() {
-            let (width, height) = size_of(value);
-            d3d12x::set_present_size(width, height);
-        }
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
-        };
-        println!("resolution     the title's output size this run: {given}");
-    }
     *state() = Some(State {
         path,
         file,
@@ -881,11 +905,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     unsafe {
         match target {
             Target::Field { at, kind } => Some(read(block, at, kind)),
-            Target::OutputSize { width_at, height_at } => Some(size(
-                read(block, width_at, Kind::U32) as u32,
-                read(block, height_at, Kind::U32) as u32,
-            )),
-            Target::UpscalerScale
+            Target::Upscaler
+            | Target::RenderHeight
             | Target::HudScale
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -904,27 +925,53 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     unsafe {
         match target {
             Target::Field { at, kind } => write(block, at, kind, v),
-            Target::OutputSize { width_at, height_at } => {
-                let (w, h) = size_of(v);
-                write(block, width_at, Kind::U32, f64::from(w));
-                write(block, height_at, Kind::U32, f64::from(h));
-                // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
-                // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
-                // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
-                if (w, h) != (3840, 2160) {
-                    write(block, 0x638, Kind::Bool, 1.0);
-                    let legacy = legacy_ui_size(d3d12x::hud_layout::active_virtual_size());
-                    write(block, 0x63C, Kind::U32, f64::from(legacy.0));
-                    write(block, 0x640, Kind::U32, f64::from(legacy.1));
-                }
-            }
-            Target::UpscalerScale
+            Target::Upscaler
+            | Target::RenderHeight
             | Target::HudScale
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson => {}
         }
     }
+}
+
+/// Puts into `block` what follows from the display and the render height:
+/// the output size (below 4K with the title's legacy 4K UI layout flag,
+/// +0x638, and its size, +0x63C/+0x640, so the HUD and menus scale and
+/// match the patched UI memory pool) and the TAA's ratio nearest the render
+/// height. Says what it changed.
+///
+/// # Safety
+/// As [`write`].
+unsafe fn put_derived(block: *mut u8) -> Vec<String> {
+    let mut changed = Vec::new();
+    // SAFETY: the caller's block; the offsets lie inside it (the table).
+    unsafe {
+        if let Some(&(w, h)) = OUTPUT.get() {
+            let was = (read(block, OUTPUT_AT.0, Kind::U32), read(block, OUTPUT_AT.1, Kind::U32));
+            if was != (f64::from(w), f64::from(h)) {
+                changed.push(format!("output {w}x{h} (the title's {}x{})", was.0, was.1));
+            }
+            write(block, OUTPUT_AT.0, Kind::U32, f64::from(w));
+            write(block, OUTPUT_AT.1, Kind::U32, f64::from(h));
+            if (w, h) != (3840, 2160) {
+                write(block, 0x638, Kind::Bool, 1.0);
+                let legacy = legacy_ui_size(d3d12x::hud_layout::active_virtual_size());
+                write(block, 0x63C, Kind::U32, f64::from(legacy.0));
+                write(block, 0x640, Kind::U32, f64::from(legacy.1));
+            }
+        }
+        if let Some(render) = render_height(asked_height()) {
+            let mode = crate::game::settings::nearest_mode(render, output_size().1);
+            let was = read(block, SCALING_MODE_AT, Kind::I32);
+            if was != f64::from(mode) {
+                let (a, b) = RATIOS[mode as usize];
+                changed.push(format!("TAA render ratio {a}/{b} (scaling mode {mode}, the title's {was})"));
+            }
+            write(block, SCALING_MODE_AT, Kind::I32, f64::from(mode));
+        }
+    }
+    changed
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -939,7 +986,28 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let mut ours = Vec::new();
+    if first {
+        // SAFETY: the caller's block.
+        let mode = unsafe { read(block, SCALING_MODE_AT, Kind::I32) } as u32;
+        TITLE_MODE.store(mode, Ordering::Relaxed);
+        ask_render();
+        let ratio = RATIOS.get(mode as usize).map_or("none known".to_owned(), |(a, b)| format!("{a}/{b}"));
+        let (w, h) = output_size();
+        let render = render_size(asked_height()).map_or("unknown".to_owned(), |(a, b)| format!("{a}x{b}"));
+        println!(
+            "resolution     the title's default render ratio {ratio} (its advancedGraphics.scalingMode {mode}): \
+             default render height {} ({ratio} of the {}'s {} lines, up to the output's {h}); asked: {}; \
+             renders {render} for the {w}x{h} output, upscaled by {}",
+            render_height(None).unwrap_or(h),
+            d3d12x::console::current().name(),
+            console_height(),
+            asked_height().map_or("default".to_owned(), |a| format!("{a}p")),
+            if d3d12x::dlss::answers() { "DLSS or FSR" } else { "the title's TAA" },
+        );
+    }
+    // SAFETY: the caller's block, writable.
+    let derived = unsafe { put_derived(block) };
+    let mut ours = if first { derived } else { Vec::new() };
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
@@ -1074,6 +1142,8 @@ pub unsafe fn asking(manager: usize) {
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
     }
+    // SAFETY: our copy, BLOCK_SIZE bytes.
+    given.extend(unsafe { put_derived(block) });
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1132,33 +1202,31 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use crate::game::settings::{BLOCK_SIZE, SETTINGS, Target, size_of};
+    use crate::game::settings::{BLOCK_SIZE, SETTINGS, Target};
 
     use super::{
         Opt, Pick, State, applying, effective_sync_interval, env_value, file, get, legacy_ui_size,
         lod_hold, lod_say, menu, parse, put, state,
     };
 
+    /// The `resolution` a file's text gives: its render height.
+    fn render_height(text: &str) -> Option<Option<f64>> {
+        let res = SETTINGS.iter().find(|s| s.target == Target::RenderHeight).expect("resolution setting exists");
+        assert_eq!(res.key, "resolution");
+        parse(res, text).map(|pick| pick.map(|i| res.choices[i].value))
+    }
+
     #[test]
-    fn output_size_parses_exact_and_shorthand_presets() {
-        let res = SETTINGS
-            .iter()
-            .find(|s| matches!(s.target, Target::OutputSize { .. }))
-            .expect("resolution setting exists");
-        let parsed_dims = |raw: &str| {
-            parse(res, raw)
-                .flatten()
-                .map(|idx| size_of(res.choices[idx].value))
-        };
-        assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
-        assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
-        assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
-        assert_eq!(parsed_dims("936p"), Some((1664, 936)));
-        assert_eq!(parsed_dims("720p"), Some((1280, 720)));
-        assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
-        assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
-        assert_eq!(parse(res, "default"), Some(None));
-        assert_eq!(parse(res, "800x600"), None);
+    fn the_resolution_is_a_render_height_also_as_an_output_size_of_old_files() {
+        assert_eq!(render_height("1440p"), Some(Some(1440.0)));
+        assert_eq!(render_height("900P"), Some(Some(900.0)));
+        assert_eq!(render_height("720"), Some(Some(720.0)));
+        assert_eq!(render_height(" 4k "), Some(Some(2160.0)));
+        assert_eq!(render_height("3440x1440"), Some(Some(1440.0)));
+        assert_eq!(render_height("1920X1080"), Some(Some(1080.0)));
+        assert_eq!(render_height("default"), Some(None));
+        assert_eq!(render_height("800x600"), None);
+        assert_eq!(render_height("1664x936"), None);
     }
 
     #[test]
@@ -1323,34 +1391,23 @@ mod tests {
         assert_eq!(effective_sync_interval(Some(9.0)), 4);
     }
 
-    /// `upscaler_mode` as its variable set to `value` fixes it.
-    fn scale_from_env(value: &str) -> Option<(String, f64)> {
-        let s = SETTINGS.iter().find(|s| s.target == Target::UpscalerScale).unwrap();
-        env_value(s, "DELPHINIUM_UPSCALER_SCALE", value)
-    }
-
     #[test]
-    fn upscaler_scale_env_takes_the_choice_names() {
-        assert_eq!(
-            scale_from_env("quality"),
-            Some(("quality".to_owned(), 2.0 / 3.0))
-        );
-        assert_eq!(
-            scale_from_env(" Ultra Performance "),
-            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
-        );
-        assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
-        // A number still works, in range only.
-        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
-        assert_eq!(scale_from_env("0.2"), None);
-        assert_eq!(scale_from_env("junk"), None);
+    fn the_resolution_and_upscaler_variables_take_the_files_values() {
+        let res = SETTINGS.iter().find(|s| s.target == Target::RenderHeight).unwrap();
+        let up = SETTINGS.iter().find(|s| s.target == Target::Upscaler).unwrap();
+        assert_eq!(env_value(res, "DELPHINIUM_RESOLUTION", " 1080p "), Some(("1080p".to_owned(), 1080.0)));
+        assert_eq!(env_value(res, "DELPHINIUM_RESOLUTION", "2560x1440"), Some(("2560x1440".to_owned(), 1440.0)));
+        assert_eq!(env_value(res, "DELPHINIUM_RESOLUTION", "0.5"), None);
+        assert_eq!(env_value(up, "U", "DLSS"), Some(("DLSS".to_owned(), 1.0)));
+        assert_eq!(env_value(up, "U", "junk"), None);
     }
 
     #[test]
     fn retired_settings_keys_are_ignored_while_typos_stay_unknown() {
         for key in [
             "language",
-            "upscaler",
+            "upscaler_mode",
+            "scaling_mode",
             "upscaler_sharpening",
             "hud_placement",
             "frame_generation",

@@ -677,7 +677,7 @@ fn log_memory() {
 
 /// Logs what the title textures' host copies are ([`crate::resource::Census`]):
 /// by where the title's object lies, its kind and the host copy's size; the
-/// largest; and the depth textures' twins, made with their texture, set
+/// largest; and the depth textures' twins, allocated on demand, set
 /// against those ever asked for.
 fn log_texture_kinds(c: &crate::resource::Census) {
     use crate::resource::{KINDS, SIZES};

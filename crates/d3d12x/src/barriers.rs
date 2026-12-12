@@ -775,6 +775,18 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
 }
 
+/// Only a transition across the UAV boundary with contents to preserve
+/// needs a twin copy. Global ordering still applies to every depth UAV.
+fn twin_transfer([from, to]: [u32; 2]) -> Option<bool> {
+    match (from, to) {
+        (LAYOUT_UNDEFINED, _) | (_, LAYOUT_UNDEFINED) => None,
+        (LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS) => None,
+        (_, LAYOUT_UNORDERED_ACCESS) => Some(true),
+        (LAYOUT_UNORDERED_ACCESS, _) => Some(false),
+        _ => None,
+    }
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -832,7 +844,7 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let Some(copy) = crate::resource::host_copy(resource) else {
             self.refused += 1;
             return;
         };
@@ -851,17 +863,16 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        if let Some(twin) = twin {
+        if depth_unordered {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
-            let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            if let Some(entering) = twin_transfer(r.layout)
+                && let Some(twin) = crate::resource::depth_twin(resource)
+            {
+                self.twins.push((entering, at, twin.clone(), r.sub));
             }
         }
         self.textures.push(Texture {
@@ -1693,6 +1704,18 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twins_preserve_contents_only_across_uav_transitions() {
+        let uav = LAYOUT_UNORDERED_ACCESS;
+        let read = LAYOUT_SHADER_RESOURCE;
+        assert_eq!(twin_transfer([read, uav]), Some(true));
+        assert_eq!(twin_transfer([uav, read]), Some(false));
+        assert_eq!(twin_transfer([uav, uav]), None);
+        assert_eq!(twin_transfer([read, LAYOUT_COPY_DEST]), None);
+        assert_eq!(twin_transfer([LAYOUT_UNDEFINED, uav]), None);
+        assert_eq!(twin_transfer([uav, LAYOUT_UNDEFINED]), None);
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {

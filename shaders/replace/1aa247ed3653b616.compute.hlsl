@@ -15,9 +15,8 @@
 //   cell, the median of it, B+0x0 [0x34] and the half-float at element 1024 of A+0xc0. The last slice to visit is
 //   min(slices - 1, slices * saturate(B+0x40's red at the tile / that median)), slices being A+0x1e0 [0x514].
 // - The slice loop (0x288-0x694): slice i of the cell is element ((x_cell * s16 + y_cell) * s17 + i) * 13 of
-//   A+0x2c0, s16 = A+0x1e0 [0x510], s17 = [0x514]. The slice is lit when its first word is not zero and, going
-//   through bits 0 to 11 of that word, a bit that is clear or a word at element + bit + 1 that is zero is met
-//   before the end; or, with all of those present, when bit 12 is set and the word at element + 13 is not zero.
+//   A+0x2c0, s16 = A+0x1e0 [0x510], s17 = [0x514]. The slice is lit when one of bits 0 to 12 of its first word
+//   is set and the word at element + bit + 1 is not zero (a lane leaves the chain lit at the first such bit).
 //   The loop ends at the first lit slice or after the last one.
 // - The lists (0x698-0x77c): a tile whose loop ended on a lit slice goes to the local list, the others to the main
 //   list. Both lists live in the buffer at B+0x80 and their counters in the one at B+0x60: the main list counts up
@@ -137,12 +136,9 @@ uint cell_word(Buffer<float4> cells, uint i) { return asuint(cells.Load(int(min(
 bool slice_lit(Buffer<float4> cells, uint first)
 {
     uint bits = cell_word(cells, first);
-    if (bits == 0u) return false;
-    for (uint i = 0u; i < 12u; i++) {
-        uint w = ((bits >> i) & 1u) != 0u ? cell_word(cells, first + i + 1u) : 0u;
-        if (w == 0u) return true;
-    }
-    return ((bits >> 12u) & 1u) != 0u && cell_word(cells, first + 13u) != 0u;
+    for (uint i = 0u; i < 13u; i++)
+        if (((bits >> i) & 1u) != 0u && cell_word(cells, first + i + 1u) != 0u) return true;
+    return false;
 }
 
 // 0x288-0x694: whether a slice of the cell's column, from the first to the last, is lit; the loop ends at the
@@ -176,8 +172,8 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     if (wide <= x || high <= y) return;      // 0x54-0x6c
 
     uint bit = 1u << (((y << 3u) & 24u) | (x & 7u));   // 0x78-0x90
-    Texture2D<float4> in_mask = ResourceDescriptorHeap[min(tbl_b(0x20u), NULL_SLOT)];
-    if ((asuint(in_mask.Load(int3(int(x >> 3u), int(y >> 2u), 0)).x) & bit) == 0u) return;   // 0x9c-0xb0
+    Texture2D<uint4> in_mask = ResourceDescriptorHeap[min(tbl_b(0x20u), NULL_SLOT)];
+    if ((in_mask.Load(int3(int(x >> 3u), int(y >> 2u), 0)).x & bit) == 0u) return;   // 0x9c-0xb0
 
     Raw scale = raw(tbl_b(0x0u));
     Raw grid = raw(tbl_a(0x1e0u));
@@ -193,9 +189,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 
     // 0x228-0x27c: the last slice to visit.
     Texture2D<float4> cell_depth = ResourceDescriptorHeap[min(tbl_a(0x5a0u), NULL_SLOT)];
-    Buffer<float4> limits = ResourceDescriptorHeap[min(tbl_a(0xc0u), NULL_SLOT)];
+    Buffer<uint4> limits = ResourceDescriptorHeap[min(tbl_a(0xc0u), NULL_SLOT)];
     Texture2D<float4> tile_depth = ResourceDescriptorHeap[min(tbl_b(0x40u), NULL_SLOT)];
-    float deep = f16tof32(asuint(limits.Load(1024).x) & 0xffffu);
+    float deep = f16tof32(limits.Load(1024).x & 0xffffu);
     float range = med3(cell_depth.Load(int3(int(cx), int(cy), 0)).y, raw_f(scale, 0x34u), deep);
     float depth = tile_depth.Load(int3(int(x & 0x1fffffffu), int(y & 0x1fffffffu), 0)).x;
     float reach = sat(lmul(depth, rcp_c(range)));

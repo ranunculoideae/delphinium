@@ -1777,8 +1777,8 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
-    let (w, h) = d3d12x::dlss::render_size(out_width, out_height);
+    let answer = original(fsr, width, height, out_width, out_height);
+    let Some((w, h)) = d3d12x::dlss::render_size(out_width, out_height) else { return answer };
     // SAFETY: the two results the title's function has just written.
     unsafe {
         width.write(w);

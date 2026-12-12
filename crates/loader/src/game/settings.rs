@@ -27,9 +27,12 @@ pub enum Kind {
 pub enum Target {
     /// A field of the title's settings block, at this offset.
     Field { at: usize, kind: Kind },
-    /// The render size while an upscaler of ours answers the title's, as
-    /// a part of the output size (`apps/delphinium` `fsr_render_size`).
-    UpscalerScale,
+    /// What answers the title's upscaler (`d3d12x::dlss`): 1 DLSS, 2 FSR,
+    /// 3 the title's own TAA; auto (0) the console's own.
+    Upscaler,
+    /// The render height (`loader::hle::settings` `ask_render`): the size
+    /// the upscaler takes up to the output's.
+    RenderHeight,
     HudScale,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`d3d12x::cardmem` `ask_texture_drop`): 0 to 2.
@@ -40,10 +43,6 @@ pub enum Target {
     /// The title's first-person view (`loader::hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// A size, two u32 fields of the title's settings block: the width at
-    /// `width_at`, the height at `height_at`. Its choices' values are
-    /// [`size`]'s.
-    OutputSize { width_at: usize, height_at: usize },
 }
 
 impl Target {
@@ -52,8 +51,9 @@ impl Target {
     /// title's value.
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::UpscalerScale => Some("performance"),
+            Target::Field { .. } => None,
+            Target::Upscaler => Some("auto"),
+            Target::RenderHeight => Some("the console's render height"),
             Target::HudScale => Some("100%"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
@@ -66,8 +66,9 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
-            Target::UpscalerScale
+            Target::Field { .. } => true,
+            Target::Upscaler
+            | Target::RenderHeight
             | Target::HudScale
             | Target::TextureDetail
             | Target::NvapiCvv
@@ -76,17 +77,56 @@ impl Target {
     }
 }
 
-/// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
-/// width x 65536 + height. Both sides are below 65536, so the number is
-/// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
-pub const fn size(width: u32, height: u32) -> f64 {
-    (width as u64 * 65536 + height as u64) as f64
+/// The title's output size, two u32 fields of the block
+/// (video.resolutionFullscreen): frame_settings_fill_device_cfg copies it
+/// into the device config, and rdev_init makes the window and the back
+/// buffers at that size, once.
+pub const OUTPUT_AT: (usize, usize) = (0x654, 0x658);
+/// advancedGraphics.scalingMode, an i32 of the block: the title's render
+/// ratio by [`RATIOS`] (frame_render_ratio_by_mode_q), on the restart list.
+pub const SCALING_MODE_AT: usize = 0x594;
+/// The render ratios of the title's scaling modes, by mode.
+pub const RATIOS: [(u32, u32); 11] =
+    [(1, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (7, 8), (9, 10), (11, 12), (14, 15), (29, 30)];
+/// The output sizes the title's HUD and UI memory hooks support: the
+/// ultrawide two by `ultrawide_output`, the others by
+/// `ui_pool_for_resolution` (`apps/delphinium` `hooks.rs`).
+pub const OUTPUTS: [(u32, u32); 7] =
+    [(3840, 2160), (5120, 1440), (3440, 1440), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+/// The supported output for a display: of [`OUTPUTS`] whose shape is
+/// nearest the display's, the one of the nearest height (the lower of two
+/// as near).
+pub fn output_for(display: (u32, u32)) -> (u32, u32) {
+    let shape = |(w, h): (u32, u32)| (f64::from(w) / f64::from(h.max(1))).ln();
+    let off = |o: &(u32, u32)| (shape(*o) - shape(display)).abs();
+    let nearest = OUTPUTS.iter().map(off).fold(f64::INFINITY, f64::min);
+    OUTPUTS
+        .into_iter()
+        .filter(|o| off(o) - nearest < 1e-3)
+        .min_by_key(|o| (o.1.abs_diff(display.1), o.1))
+        .expect("one output at least")
 }
 
-/// The width and the height of a number made by [`size`].
-pub fn size_of(v: f64) -> (u32, u32) {
-    let n = v as u64;
-    ((n >> 16) as u32, (n & 0xFFFF) as u32)
+/// The render height: the one asked, else the title's ratio of its scaling
+/// mode `title_mode` times the console's output height (with a mode of no
+/// ratio, the output's); never above the output's.
+pub fn render_height(asked: Option<u32>, title_mode: u32, console: u32, output: u32) -> u32 {
+    let default = || RATIOS.get(title_mode as usize).map_or(output, |&(a, b)| console * a / b);
+    asked.unwrap_or_else(default).min(output)
+}
+
+/// The render width for a render `height`: the output's shape.
+pub fn render_width(height: u32, (width, output): (u32, u32)) -> u32 {
+    (u64::from(width) * u64::from(height) / u64::from(output.max(1))) as u32
+}
+
+/// The scaling mode of the title's TAA whose ratio is nearest `height`
+/// of the `output` height.
+pub fn nearest_mode(height: u32, output: u32) -> u32 {
+    let want = f64::from(height) / f64::from(output.max(1));
+    let off = |&(a, b): &(u32, u32)| (f64::from(a) / f64::from(b) - want).abs();
+    (0..RATIOS.len()).min_by(|&i, &j| off(&RATIOS[i]).total_cmp(&off(&RATIOS[j]))).unwrap_or(0) as u32
 }
 
 /// When a changed value reaches the game.
@@ -213,31 +253,6 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// fields (the layer's swap chain is not an HDR one).
 pub const SETTINGS: &[Setting] = &[
     Setting {
-        key: "resolution",
-        page: Page::Picture,
-        label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
-        // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
-        // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
-        // becomes a listed one there, while the frame resets take the
-        // setting as it is). rdev_init makes the window and the back
-        // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
-        target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
-        choices: &[
-            c("3840x2160", size(3840, 2160)),
-            c("5120x1440", size(5120, 1440)),
-            c("3440x1440", size(3440, 1440)),
-            c("2560x1440", size(2560, 1440)),
-            c("1920x1080", size(1920, 1080)),
-            c("1664x936", size(1664, 936)),
-            c("1280x720", size(1280, 720)),
-        ],
-        when: When::Start("the title makes its window and back buffers at this size once, at start"),
-        env: Some("DELPHINIUM_RESOLUTION"),
-    },
-    Setting {
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
@@ -251,21 +266,24 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("DELPHINIUM_FRAME_RATE"),
     },
     Setting {
-        key: "upscaler_mode",
+        key: "upscaler",
         page: Page::Picture,
-        label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
-        target: Target::UpscalerScale,
-        choices: &[
-            c("native", 1.0),
-            c("ultra quality", 0.77),
-            c("quality", 2.0 / 3.0),
-            c("balanced", 0.58),
-            c("performance", 0.5),
-            c("ultra performance", 1.0 / 3.0),
-        ],
+        label: "Upscaler",
+        about: "What upscales the render size to the output, the display's own size. auto: as the console does, the title's own TAA on Series X, and on Series S DLSS where the card has it, else FSR. taa: the title's own TAA, at its render ratio nearest the resolution. dlss: NVIDIA DLSS. fsr: AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1).",
+        target: Target::Upscaler,
+        choices: &[c("auto", 0.0), c("taa", 3.0), c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Reset,
-        env: Some("DELPHINIUM_UPSCALER_SCALE"),
+        env: None,
+    },
+    Setting {
+        key: "resolution",
+        page: Page::Picture,
+        label: "Resolution",
+        about: "Render size, as a height; the width follows the output's shape, and the output is the display's own size. Default: the title's own render ratio of the console's output (2160 lines on Series X, 1080 on Series S). At the output's height or above nothing is upscaled: the upscaler only anti-aliases. DLSS and FSR take any height, to 16 pixels; the title's TAA its nearest ratio.",
+        target: Target::RenderHeight,
+        choices: &[c("2160p", 2160.0), c("1440p", 1440.0), c("1080p", 1080.0), c("900p", 900.0), c("720p", 720.0)],
+        when: When::Reset,
+        env: Some("DELPHINIUM_RESOLUTION"),
     },
     Setting {
         key: "hud_scale",
@@ -306,29 +324,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("DELPHINIUM_FIRST_PERSON"),
-    },
-    Setting {
-        key: "scaling_mode",
-        page: Page::Picture,
-        label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; the picture is then upscaled to the output. Lower is faster and softer. While DLSS or FSR upscales, the upscaler mode sets the size instead.",
-        // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
-        target: field(0x594, Kind::I32),
-        choices: &[
-            c("1/1", 0.0),
-            c("1/2", 1.0),
-            c("2/3", 2.0),
-            c("3/4", 3.0),
-            c("4/5", 4.0),
-            c("5/6", 5.0),
-            c("7/8", 6.0),
-            c("9/10", 7.0),
-            c("11/12", 8.0),
-            c("14/15", 9.0),
-            c("29/30", 10.0),
-        ],
-        when: When::Reset,
-        env: None,
     },
     Setting {
         key: "taa",
@@ -512,5 +507,58 @@ mod renamed_tests {
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{nearest_mode, output_for, render_height, render_width};
+
+    #[test]
+    fn a_display_gets_the_nearest_output_of_its_shape() {
+        // Supported sizes are their own.
+        for o in super::OUTPUTS {
+            assert_eq!(output_for(o), o);
+        }
+        assert_eq!(output_for((2560, 1600)), (2560, 1440));
+        assert_eq!(output_for((1920, 1200)), (1920, 1080));
+        assert_eq!(output_for((1366, 768)), (1280, 720));
+        assert_eq!(output_for((3840, 1600)), (3440, 1440));
+        assert_eq!(output_for((2560, 1080)), (3440, 1440));
+        assert_eq!(output_for((7680, 2160)), (5120, 1440));
+        assert_eq!(output_for((7680, 4320)), (3840, 2160));
+        // As near to 1440 as to 2160: the lower.
+        assert_eq!(output_for((3200, 1800)), (2560, 1440));
+    }
+
+    #[test]
+    fn the_render_height_is_asked_or_the_titles_ratio_of_the_console_and_capped_at_the_output() {
+        assert_eq!(render_height(Some(1080), 2, 2160, 1440), 1080);
+        assert_eq!(render_height(Some(2160), 2, 2160, 1440), 1440);
+        // Mode 2 is 2/3; mode 1 is 1/2.
+        assert_eq!(render_height(None, 2, 2160, 2160), 1440);
+        assert_eq!(render_height(None, 2, 2160, 1440), 1440);
+        assert_eq!(render_height(None, 1, 2160, 1440), 1080);
+        assert_eq!(render_height(None, 2, 1080, 1440), 720);
+        assert_eq!(render_height(None, 1, 1080, 1440), 540);
+        assert_eq!(render_height(None, 99, 2160, 1440), 1440);
+    }
+
+    #[test]
+    fn the_render_width_keeps_the_outputs_shape() {
+        assert_eq!(render_width(1080, (3440, 1440)), 2580);
+        assert_eq!(render_width(720, (5120, 1440)), 2560);
+        assert_eq!(render_width(1440, (3840, 2160)), 2560);
+    }
+
+    #[test]
+    fn the_titles_taa_takes_the_nearest_of_its_ratios() {
+        assert_eq!(nearest_mode(1440, 1440), 0);
+        assert_eq!(nearest_mode(1080, 1440), 3);
+        assert_eq!(nearest_mode(720, 1440), 1);
+        assert_eq!(nearest_mode(900, 1440), 2);
+        assert_eq!(nearest_mode(1440, 2160), 2);
+        assert_eq!(nearest_mode(1400, 1440), 10);
+        assert_eq!(nearest_mode(300, 1440), 1);
     }
 }

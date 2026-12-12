@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("Output", &["*console", "+display_mode", "frame_rate", "sync_interval"]),
             ("Picture", &["gamma"]),
             ("Output", &["+stretch"]),
             ("Menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -110,7 +110,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Upscaling",
         &[
-            ("Upscaler", &["upscaler", "scaling_mode", "upscaler_mode"]),
+            ("Upscaler", &["upscaler", "resolution"]),
             ("Detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -668,9 +668,9 @@ fn view(s: &State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(opt, j.checked_sub(1), v)).collect();
+                            let value = with_size(opt, opt.wanted, opt.display_text(opt.wanted));
+                            Line::Row { label, value, values, control, dim: false, pending }
                         }
                     }
                 }
@@ -794,15 +794,12 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let mut options = vec![(with_size(opt, None, default_text), opt.wanted.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
-            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
-                let (w, h) = output_size(s);
-                notes.push(format!("Output: {}. Each value shows the render size it gives.", format!("{w} × {h}")));
-                if unused(s, opt) {
-                    notes.push(if opt.def.key == "scaling_mode" { "Not used: DLSS or FSR is on and its mode sets the render size." } else { "Only used with DLSS or FSR on; the render scale sets the size otherwise." }.to_owned());
-                }
+            if opt.def.target == crate::game::settings::Target::RenderHeight {
+                let (w, h) = super::output_size();
+                notes.push(format!("Output: {w} × {h}, the display's. Each value shows the render size it gives."));
             }
             match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(format!("Fixed by {}={} in the environment; the file's value is not used.", var, text)),
@@ -857,59 +854,17 @@ fn view(s: &State) -> View {
     }
 }
 
-fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
-    s.opts.iter().find(|o| o.def.key == key)
-}
-
-/// The value an option has in the file (the environment's first), if any.
-fn value_of(opt: &super::Opt) -> Option<f64> {
-    match &opt.env {
-        Some((_, v)) => Some(*v),
-        None => opt.wanted.map(|i| opt.def.choices[i].value),
+/// A value of the render height with the size the title renders at, after
+/// its name: "1080p · 2576 × 1088".
+fn with_size(opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+    if opt.def.target != crate::game::settings::Target::RenderHeight {
+        return text;
     }
-}
-
-/// The output size chosen (at the next start), else the console's default.
-fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
-        Some(v) => crate::game::settings::size_of(v),
-        None if d3d12x::console::current() == d3d12x::console::Console::SeriesS => (1920, 1080),
-        None => (3840, 2160),
-    }
-}
-
-/// Whether the option does nothing as the others stand.
-fn unused(_s: &State, opt: &super::Opt) -> bool {
-    matches!(opt.def.key, "scaling_mode")
-}
-
-/// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name: "2/3 · 1280 × 720".
-fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
-    let (w, h) = output_size(s);
-    let size = match opt.def.key {
-        "scaling_mode" => {
-            let i = match pick {
-                Some(i) => Some(i),
-                None => opt.title.map(|v| v as usize),
-            };
-            i.and_then(|i| opt.def.choices.get(i)).and_then(|c| {
-                let (a, b) = c.text.split_once('/')?;
-                let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-                Some(((w as f64 * a / b).round() as u32, (h as f64 * a / b).round() as u32))
-            })
-        }
-        "upscaler_mode" => {
-            let r = match &opt.env {
-                Some((_, v)) => *v,
-                None => pick.map_or(0.5, |i| opt.def.choices[i].value),
-            };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
-        }
-        _ => None,
+    let asked = match (pick, &opt.env) {
+        (Some(i), _) => Some(opt.def.choices[i].value),
+        (None, env) => env.as_ref().map(|e| e.1),
     };
-    match size {
+    match super::render_size(asked.map(|v| v as u32)) {
         Some((a, b)) => format!("{text} · {a} × {b}"),
         None => text,
     }
