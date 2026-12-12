@@ -99,11 +99,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{Interface, PCSTR, s};
+use windows::core::Interface;
 
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
@@ -3864,46 +3862,18 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if compiled.is_err() {
-        let text = errors.map(|e| {
-            // SAFETY: the blob's own bytes.
-            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(b).into_owned()
-        });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
-        return None;
-    }
-    let code = code?;
+/// One of our passes, `code` (compiled by `build.rs` from `rt/*.hlsl`) for a root signature of
+/// `shape`.
+fn pass(device: &ID3D12Device, what: &str, code: &[u8], shape: &RootShape) -> Option<Pass> {
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
     let root = crate::host::root_signature_from_params(device, &params).ok()?;
-    // SAFETY: the blob's own bytes; the root signature outlives the call.
+    // SAFETY: the code is static; the root signature outlives the call.
     let pso = unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
             ..Default::default()
         })
     };
@@ -3932,39 +3902,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
-const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
-ByteAddressBuffer ib : register(t0);
-RWByteAddressBuffer outb : register(u0);
-uint u16at(uint o) {
-    uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
-    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
-}
-uint3 corners(uint t, uint first, uint words) {
-    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
-    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
-    uint c0 = tri & 0x7Fu;
-    uint c1 = (tri >> 7) & 0x7Fu;
-    uint c2 = (tri >> 14) & 0x7Fu;
-    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
-}
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint p = id.x;
-    if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
-    uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
-}
-";
+const DECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/decode.dxil"));
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
@@ -3991,24 +3929,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
-const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
-ByteAddressBuffer vb : register(t0);
-RWByteAddressBuffer outb : register(u0);
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint v = id.x;
-    if (v >= vertices) return;
-    uint4 head = vb.Load4(bias);
-    float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
-    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
-    float3 p = q * scale + offset;
-    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
-}
-";
+const POSITIONS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/positions.dxil"));
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
@@ -4019,57 +3940,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
-const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer table : register(t1);
-RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x;
-    if (i >= count) return;
-    uint at = bias + 64u * i;
-    uint4 d0 = src.Load4(at);
-    uint4 d1 = src.Load4(at + 16u);
-    uint4 d2 = src.Load4(at + 32u);
-    uint4 d3 = src.Load4(at + 48u);
-    // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
-    d3.y &= 0x0FFFFFFFu;
-    uint2 blas = d3.zw;
-    uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
-        bool found = false;
-        if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
-        }
-        if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
-            copy = copies.Load(4u * lo);
-        } else {
-            d3.x &= 0x00FFFFFFu;
-            d3.zw = uint2(0u, 0u);
-            uint was;
-            misses.InterlockedAdd(0, 1u, was);
-        }
-    }
-    outb.Store4(64u * i, d0);
-    outb.Store4(64u * i + 16u, d1);
-    outb.Store4(64u * i + 32u, d2);
-    outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
-}
-";
+const INSTANCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/instances.dxil"));
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
@@ -4080,105 +3951,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
 /// geometry's the count, the last's the total); the threads step by `threads`.
-const TRIANGLES: &str = r"
-cbuffer C : register(b0) {
-    uint triangles; uint first; uint geometry; uint geometries;
-    uint format; uint stride; uint vertices; uint vbias;
-    uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
-};
-ByteAddressBuffer vb : register(t0);
-ByteAddressBuffer ib : register(t1);
-ByteAddressBuffer tf : register(t2);
-RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
-float unorm16(uint h) { return float(h) / 65535.0; }
-float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
-float unorm8(uint b) { return float(b) / 255.0; }
-float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
-float3 vertex(uint v) {
-    uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
-    if (format == 24u) {
-        uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
-    }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
-    return float3(0.0, 0.0, 0.0);
-}
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
-    if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
-    }
-    return ib.Load(ibias + 4u * k);
-}
-float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
-    if (transform == 0u) return p;
-    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
-}
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
-    }
-    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
-    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
-    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
-        r0 = asfloat(tf.Load4(tbias));
-        r1 = asfloat(tf.Load4(tbias + 16u));
-        r2 = asfloat(tf.Load4(tbias + 32u));
-    }
-    uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
-    }
-}
-";
+const TRIANGLES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/triangles.dxil"));
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
-///
-/// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
-/// `RWByteAddressBuffer::Load4`: Wine's builtin `d3dcompiler_47` (vkd3d-shader) does not
-/// implement `Load4` on `RWByteAddressBuffer`, which otherwise fails compilation and disables
-/// host ray tracing on Linux/Proton unless native Microsoft `d3dcompiler_47.dll` is installed.
-const COPY: &str = r"
-cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWStructuredBuffer<uint> pool : register(u0);
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint s = source >> 2;
-    uint d = dest >> 2;
-    for (uint q = id.x; q < quads; q += threads) {
-        uint off = 4u * q;
-        pool[d + off]      = pool[s + off];
-        pool[d + off + 1u] = pool[s + off + 1u];
-        pool[d + off + 2u] = pool[s + off + 2u];
-        pool[d + off + 3u] = pool[s + off + 3u];
-    }
-}
-";
+const COPY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt/copy.dxil"));
 
 // ---- what the report says of the structures the committed hits' samples name ----
 
@@ -5251,71 +5028,13 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn triangles_shader_hoists_transform_loads_and_compiles() {
-        use super::{D3DCompile, ID3DBlob, PCSTR, TRIANGLES, s};
-
-        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
-        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+    fn triangles_shader_hoists_transform_loads() {
+        let source = include_str!("rt/triangles.hlsl");
+        let loop_pos = source.find("for (uint t = id.x;").expect("triangle loop present");
+        let (before_loop, in_loop) = source.split_at(loop_pos);
         assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
-
-        // Compile the built-in cs_5_1 shader via D3DCompile to verify syntax and
-        // register bindings without needing a GPU device.
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                TRIANGLES.as_ptr().cast(),
-                TRIANGLES.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
-    }
-
-    #[test]
-    fn copy_shader_uses_structured_uav_and_compiles() {
-        use super::{COPY, D3DCompile, ID3DBlob, PCSTR, s};
-
-        assert!(COPY.contains("RWStructuredBuffer<uint>"));
-        assert!(!COPY.contains("RWByteAddressBuffer"));
-        assert!(!COPY.contains(".Load4("));
-
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
-        let res = unsafe {
-            D3DCompile(
-                COPY.as_ptr().cast(),
-                COPY.len(),
-                PCSTR::null(),
-                None,
-                None,
-                s!("main"),
-                s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        assert!(res.is_ok(), "COPY shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
-        // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
     }
 }
 

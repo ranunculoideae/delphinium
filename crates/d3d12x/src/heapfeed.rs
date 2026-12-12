@@ -855,42 +855,61 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can submit them alongside the other ordered uploads in Host::send_buffer_uploads.
+// A hint only. A concurrent drain can take writes beyond its starting sequence.
+static DRAINED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn large_batch() -> bool {
+    queued() && SEQ.load(Ordering::Acquire).saturating_sub(DRAINED.load(Ordering::Relaxed)) >= 128
+}
+
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    QUEUED.store(false, Ordering::SeqCst);
-    let active: Vec<Arc<Slot>> = {
-        let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        slots.iter().filter(|s| s.has_queued.load(Ordering::SeqCst)).cloned().collect()
-    };
-    let mut batches: Vec<Vec<Queued>> = Vec::with_capacity(active.len());
-    let mut total = 0usize;
-    for slot in &active {
+    drain(Some(number))
+}
+
+/// The early pass detaches only the prefix published before its cutoff. Visit
+/// every slot then, including a writer between assigning a sequence and setting
+/// its flag. Leave flags and arena references pending until the numbered drain
+/// stamps both that prefix and any later writes under the same writer locks.
+pub(crate) fn drain(number: Option<u64>) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let buffer = &FED.get()?.buffer;
+    let cutoff = SEQ.load(Ordering::Acquire);
+    DRAINED.store(cutoff, Ordering::Relaxed);
+    if number.is_some() {
+        QUEUED.store(false, Ordering::SeqCst);
+    }
+    let active: Vec<_> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .filter(|s| number.is_none() || s.has_queued.load(Ordering::SeqCst)).cloned().collect();
+    let mut queued = Vec::new();
+    let mut multi = false;
+    for slot in active {
         let mut feed = slot.feed.lock().unwrap_or_else(|e| e.into_inner());
-        let batch = std::mem::take(&mut feed.state.queued);
-        feed.state.last_data = 0;
-        slot.has_queued.store(false, Ordering::Release);
-        if !batch.is_empty() {
-            let keep = feed.state.in_flight;
-            feed.state.staging.take_all_except(number, keep);
-            total += batch.len();
-            batches.push(batch);
+        let state = &mut feed.state;
+        let batch = if let Some(number) = number {
+            slot.has_queued.store(false, Ordering::Release);
+            state.staging.take_all_except(number, state.in_flight);
+            std::mem::take(&mut state.queued)
+        } else {
+            let n = state.queued.partition_point(|q| q.seq <= cutoff);
+            if n == 0 {
+                continue;
+            }
+            let tail = state.queued.split_off(n);
+            std::mem::replace(&mut state.queued, tail)
+        };
+        if state.queued.is_empty() {
+            state.last_data = 0;
+        }
+        if queued.is_empty() {
+            queued = batch;
+        } else if !batch.is_empty() {
+            multi = true;
+            queued.extend(batch);
         }
     }
-    if batches.is_empty() {
-        return None;
-    }
-    let multi = batches.len() > 1;
-    let mut iter = batches.into_iter();
-    let mut queued = iter.next()?;
     if multi {
-        queued.reserve(total - queued.len());
-        for mut batch in iter {
-            queued.append(&mut batch);
-        }
         queued.sort_unstable_by_key(|q| q.seq);
     }
-    Some((queued, FED.get()?.buffer.clone()))
+    (!queued.is_empty()).then(|| (queued, buffer.clone()))
 }
 
 #[cfg(test)]

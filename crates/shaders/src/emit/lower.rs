@@ -95,6 +95,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::constant_views`].
+    pub constant_views: Vec<(u8, u32, u32)>,
     /// See [`super::HostShader::half_accesses`].
     pub half_accesses: u32,
     /// See [`super::HostShader::slot_views`].
@@ -587,6 +589,8 @@ struct Lower<'a> {
     choosing: bool,
     /// Lowering the index of a raw view ([`Lower::raw_index`]).
     raw: bool,
+    /// See [`super::HostShader::constant_views`] ([`Self::constant_view`]).
+    constant_views: Vec<(u8, u32, u32)>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -674,8 +678,8 @@ struct Lower<'a> {
     /// Memoized [`Self::joined_alike`] results by `Source` pointer so shared DAG nodes are O(1).
     joined_alike_memo: std::cell::RefCell<HashMap<*const Source, bool>>,
     /// Set by [`Self::split_join`] when at least one widenable descriptor join was recorded via
-    /// [`need`]; checked after lowering all blocks (before `self.s.finish()`) so every split-join
-    /// site in the program is collected in a single pass.
+    /// [`need`], and by a lane read where lanes left; checked after lowering all blocks (before
+    /// `self.s.finish()`) so every such site in the program is collected in a single pass.
     split_join_needed: std::cell::Cell<bool>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
@@ -1297,7 +1301,9 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
 pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
     let around: Vec<_> = branch_regions(st, true)?
         .into_iter()
-        .filter(|(d, r)| !st.wide.contains(d) && needs.iter().any(|&b| r.get(b).copied().unwrap_or(false)))
+        .filter(|(d, r)| {
+            !st.wide.contains(d) && needs.iter().any(|&b| r.get(b).copied().unwrap_or(false) || b == *d && lane_loop(st, b))
+        })
         .collect();
     let mut out = Vec::new();
     let mut outer = Vec::new();
@@ -1319,6 +1325,15 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
         }
     }
     Some(out)
+}
+
+/// Whether block `b` is a loop of its own that each lane leaves on its own: a per-lane branch
+/// back to itself. Its block is not in its region ([`lane_regions`]), but after the first
+/// round it holds only the lanes still going around.
+fn lane_loop(st: &Structured, b: usize) -> bool {
+    matches!(st.exits.get(b), Some(&LaneExit::Branch { taken, not_taken, when }) if (taken == b || not_taken == b)
+        && !st.wide.contains(&b)
+        && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
 }
 
 /// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
@@ -3267,6 +3282,7 @@ impl<'a> Lower<'a> {
             demand: None,
             choosing: false,
             raw: false,
+            constant_views: Vec::new(),
             half_views: Default::default(),
             half_accesses: 0,
             slot_entries: Default::default(),
@@ -4147,6 +4163,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+            constant_views: std::mem::take(&mut self.constant_views),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
@@ -4616,7 +4633,7 @@ impl<'a> Lower<'a> {
     fn user_slot(&mut self, param: usize, dword: u32) -> Option<V> {
         let dword = dword / 8 * 8;
         let slot = self.x.native.layout.get(param)?.slot;
-        let room = self.slot_words_end().saturating_sub(self.layout_words() + self.slot_words.len() as u32) as usize;
+        let room = self.slot_words_end().saturating_sub(self.words_taken()) as usize;
         let x = self.x;
         let (words, demand) = (&self.slot_words, self.demand.get_or_insert_with(|| demand(x)));
         let new = |k| usize::from(!words.contains(&(slot, dword + k)));
@@ -4646,6 +4663,12 @@ impl<'a> Lower<'a> {
         at
     }
 
+    /// The root dwords the layout's user data, the slot words and the root views of constants
+    /// ([`Self::constant_view`], two each) take so far.
+    fn words_taken(&self) -> u32 {
+        self.layout_words() + self.slot_words.len() as u32 + 2 * self.constant_views.len() as u32
+    }
+
     /// The user-data dwords past which the stage takes no more slot words ([`SLOT_WORDS_END`]).
     fn slot_words_end(&self) -> u32 {
         SLOT_WORDS_END[usize::from(self.s.threads.is_some() && self.s.mesh.is_none())]
@@ -4666,7 +4689,7 @@ impl<'a> Lower<'a> {
         let key = (self.x.native.layout.get(param)?.slot, dword);
         let k = match self.slot_words.iter().position(|w| *w == key) {
             Some(k) => k,
-            None if self.layout_words() + (self.slot_words.len() as u32) < self.slot_words_end() => {
+            None if self.words_taken() < self.slot_words_end() => {
                 self.slot_words.push(key);
                 self.slot_words.len() - 1
             }
@@ -4674,6 +4697,41 @@ impl<'a> Lower<'a> {
         };
         let row = self.s.m.i32(SLOT_ROWS + k as u32 / 4);
         Some(self.user_load(row, k as u32 % 4))
+    }
+
+    /// The root view of the constants of the fixed table entry loaded at `load` (its
+    /// descriptor's dword `first` on), bound by the host at their first byte, so that a
+    /// load keeps its immediate offset, the load reading below byte `end` of them; none for
+    /// an entry the program picks, or past the budget of [`Self::user_slot`] (a root view
+    /// takes two root dwords).
+    fn constant_view(&mut self, load: Site, first: u8, end: u32) -> Option<V> {
+        let a = *self.scalar.get(&load)?;
+        let p = self.x.native.layout.get(a.param)?;
+        if p.root != RootType::Table || a.dynamic.is_some() || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        // (the driver makes a root view's descriptor of its address in some scalar steps: that
+        // pays where it spares the adds of more than one load)
+        let source = Source::Loaded { load, first };
+        let loads = self.x.res.descriptors.iter().filter(|d| d.source == source);
+        if loads.filter(|d| self.x.p.blocks[d.site.0].insts[d.site.1].name().starts_with("s_buffer_load")).count() < 2 {
+            return None;
+        }
+        let key = (p.slot, (a.offset / 4 + u32::from(first)) / 8 * 8);
+        let k = match self.constant_views.iter().position(|w| (w.0, w.1) == key) {
+            Some(k) => {
+                self.constant_views[k].2 = self.constant_views[k].2.max(end);
+                k
+            }
+            None if self.constant_views.len() < usize::from(super::shader::CONSTANT_VIEWS)
+                && self.words_taken() + 2 < self.slot_words_end() =>
+            {
+                self.constant_views.push((key.0, key.1, end));
+                self.constant_views.len() - 1
+            }
+            None => return None,
+        };
+        Some(self.s.root_srv_handle(super::shader::SLOT_CONSTANT_VIEWS + k as u8))
     }
 
     /// Places the slot words ([`Self::user_slot`]) after every other user-data dword, from
@@ -8891,7 +8949,9 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
+        // (an immediate offset within 64 KiB: the end of the last row read)
+        let end = constant.and_then(|base| base.checked_add(4 * count)).filter(|&e| e <= 1 << 16).map(|e| e.next_multiple_of(16));
+        if let Some((h, at)) = self.table_constants(src, end)? {
             if let Some(base) = constant {
                 let mut rows: HashMap<u32, V> = HashMap::new();
                 for k in 0..count {
@@ -9934,7 +9994,11 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    ///
+    /// With `immediate` (a scalar load at a constant offset, below that byte) a fixed entry's
+    /// constants are read through a root view of their own ([`Self::constant_view`]), at
+    /// offset 0: a root view has no bounds, so the host gives it the bytes up to there.
+    fn table_constants(&mut self, src: &Source, immediate: Option<u32>) -> Result<Option<(V, V)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -9943,6 +10007,11 @@ impl<'a> Lower<'a> {
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
+                if let Some(end) = immediate
+                    && let Some(h) = self.constant_view(*load, *first, end)
+                {
+                    return Ok(Some((h, self.s.m.i32(0))));
+                }
                 let key = (self.cur, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
                     return Ok(Some(found));
@@ -11495,6 +11564,24 @@ impl<'a> Lower<'a> {
                     let r = self.s.m.load(c2, ptr);
                     self.group_sync(c2);
                     return int(self, r);
+                }
+                // A lane that left by a per-lane branch above, or a loop of its own block that
+                // it reads in ([`lane_loop`]), keeps its register, which the console reads at a
+                // computed lane whatever its EXEC; the host's read of a lane not there is
+                // undefined: the branch is taken by the whole wave (`super::widen`; the host's
+                // read where it cannot be, `with_split_joins`). Not for the first lane of a mask
+                // (`s_ff1`), which is one that runs.
+                let first_of_mask = matches!(v.src.get(1), Some(&Operand::Scalar { code, .. })
+                    if inst.read(Reg::S(code)).is_some_and(|x| self.x.p.blocks.iter().flat_map(|b| &b.insts)
+                        .any(|q| q.name().starts_with("s_ff1_i32") && q.write(Reg::S(code)) == Some(x))));
+                if matches!(self.x.native.io, StageIo::Cs(_))
+                    && !matches!(lane, V::Const(_))
+                    && !first_of_mask
+                    && !SPLIT_JOINS.get()
+                    && (self.whole_blocks().is_some_and(|w| !w[self.cur_ir]) || lane_loop(self.x.st, self.cur_ir))
+                {
+                    need(self.cur_ir);
+                    self.split_join_needed.set(true);
                 }
                 let mask = self.s.m.i32(if self.x.p.wave64 { 63 } else { 31 });
                 let lane = self.s.m.bin(c, Bin::And, lane, mask);
@@ -14789,7 +14876,7 @@ impl<'a> Lower<'a> {
             };
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]). Either at any byte ([`Self::unaligned_words`]).
-            let words = match self.table_constants(src)? {
+            let words = match self.table_constants(src, None)? {
                 Some((h, at)) => self.unaligned_words(byte, count, |l, byte, n| l.constants_dwords(h, at, byte, n)),
                 None => {
                     let h = self.handle(site, src, false, (13, 0x1_0000))?;

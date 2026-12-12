@@ -198,7 +198,7 @@ static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+fn tier(host: &crate::host::Host) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
@@ -206,12 +206,12 @@ fn tier(device: &ID3D12Device) -> i32 {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
+        host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
     let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
-    // Avoid sparse GPU VA remapping on Wine, where the NVIDIA driver has
+    // Avoid sparse GPU VA remapping on Wine with NVIDIA, whose driver has
     // failed during vkQueueBindSparse. Whole buffers preserve the data.
-    if crate::host::on_wine() {
+    if crate::host::on_wine() && host.is_discrete_nvidia() {
         tier = 0;
     }
     TIER.store(tier, Ordering::Relaxed);
@@ -269,7 +269,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if tier(host) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = round_up_to_chunk(size, chunk)?;

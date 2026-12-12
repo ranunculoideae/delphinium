@@ -471,7 +471,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
-fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
+/// A native blob's programs as they lie, packed in it (`XBCH`): what [`native_programs`]
+/// reads them from (shader-diff's `--probe` writes its own back).
+pub fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     if blob.get(0..4) != Some(b"XBCH") {
         return Err(Malformed("native blob lacks XBCH magic"));
     }

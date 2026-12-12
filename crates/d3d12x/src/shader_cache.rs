@@ -247,6 +247,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    word(&mut out, s.constant_views.len() as u32);
+    for &(slot, dword, end) in &s.constant_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+        word(&mut out, end);
+    }
     word(&mut out, s.half_accesses);
     for n in s.lds_meetings {
         word(&mut out, n);
@@ -327,10 +333,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         });
     }
     let n = r.word()? as usize;
-    let mut half_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
+    let half_views = (0..n).map(|_| Some((u8::try_from(r.word()?).ok()?, r.word()?))).collect::<Option<Vec<_>>>()?;
+    let n = r.word()? as usize;
+    let constant_views = (0..n).map(|_| Some((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?))).collect::<Option<Vec<_>>>()?;
     let half_accesses = r.word()?;
     let lds_meetings = [r.word()?, r.word()?];
     let n = r.word()? as usize;
@@ -351,6 +356,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
+        constant_views,
         half_accesses,
         lds_meetings,
         slot_views,

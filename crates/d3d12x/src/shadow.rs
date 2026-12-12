@@ -4086,7 +4086,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
 /// end (`crate::draw`'s `root_view`), so that is a root view at address 0.
 /// The asks the diagnostics named were at 0 (lengths 0, 1, 32, 80, 96 and
 /// 480), at 2 (480) and at 7 (48).
-const NULL_PAGE: u64 = 0x1_0000;
+pub(crate) const NULL_PAGE: u64 = 0x1_0000;
 
 /// Asks for a copy of memory in the first 64 KiB outside any buffer since
 /// the start.

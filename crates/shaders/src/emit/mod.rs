@@ -118,10 +118,8 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod census;
 pub mod sites;
-#[cfg(not(any(test, feature = "testing")))]
-mod container;
-/// The container writer, for the tests of `shader-diff` (a console container's signatures).
-#[cfg(any(test, feature = "testing"))]
+/// The container writer, for `shader-diff` (a console container's signatures: its tests' and
+/// `--probe`'s).
 pub mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -137,7 +135,7 @@ pub mod validator;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, NativeProgram, RootType};
+use crate::native::{HwStage, NativeProgram, RootParam, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use container::SigElement;
@@ -145,8 +143,8 @@ pub use sampler::StaticSampler;
 pub use lower::{half_outputs, host_uses_wave32, input_half, integer_image_loads, packed_half, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_AT, USER_VIEW_HOST_SLOT, USER_VIEW_SLOT,
+    BYTES_IN_HEAP, CONSTANT_VIEWS, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_CONSTANT_VIEWS, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_AT, USER_VIEW_HOST_SLOT, USER_VIEW_SLOT,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 /// The view-heap handles each translation made, for the tests of `shader-diff`.
@@ -197,6 +195,13 @@ pub struct HostShader {
     /// host shows a 16-bit float or signed buffer view at these places as
     /// the unsigned format of the same layout.
     pub half_views: Vec<(u8, u32)>,
+    /// Table entries (root parameter, dword in the table, bytes read), in order, whose
+    /// constants the shader reads through root SRV `t<SLOT_CONSTANT_VIEWS + k>` in
+    /// [`ROOT_CBV_SPACE`] for entry k: a raw view from the constants' first byte, which the
+    /// host binds at their address, so that each load keeps its immediate offset. A root
+    /// view has no bounds: the host gives it zeros past the view's bytes, up to the bytes
+    /// read, as the console reads them.
+    pub constant_views: Vec<(u8, u32, u32)>,
     /// The accesses lowered so, for the log.
     pub half_accesses: u32,
     /// A console wave64 compute program run as two host waves of 32 that meet at a group
@@ -245,6 +250,44 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+impl UserData {
+    /// The dword as the log and a `.user` file name it: `index:slot/root/dword`.
+    pub fn word(&self) -> String {
+        format!("{}:{}/{:?}/{}", self.index, self.slot, self.root, self.dword)
+    }
+}
+
+/// The interface the layer runs a replacement with (and shader-diff's `--hand`): the
+/// translation's `host` with the dword of each view table of `layout` (from user-data index `first`)
+/// that the translation reads from slot words ([`USER_VIEW_SLOT`], [`USER_VIEW_HOST_SLOT`],
+/// [`USER_VIEW_AT`]) or root views of constants ([`HostShader::constant_views`]) alone, and so
+/// no longer lists: a replacement written before them reads the table's list through it. The
+/// root views of constants are the translation's own: a file reads those constants through the
+/// lists. Of the slot words only those the file's user data line `user` names stay: the others
+/// would take root dwords for nothing (with a ray-tracing file's views, past the 64 a root
+/// signature has).
+pub fn as_replaced(host: &mut HostShader, layout: &[RootParam], first: u32, user: Option<&str>) {
+    let constants = SLOT_CONSTANT_VIEWS..SLOT_CONSTANT_VIEWS + CONSTANT_VIEWS;
+    host.root_srvs.retain(|s| !constants.contains(s));
+    let views = std::mem::take(&mut host.constant_views);
+    if !views.is_empty() && !host.root_srvs.contains(&SLOT_TABLES) {
+        host.root_srvs.push(SLOT_TABLES);
+    }
+    let user_data = &mut host.user_data;
+    let slot_word = |u: &UserData| matches!(u.root, RootType::Other(USER_VIEW_SLOT | USER_VIEW_HOST_SLOT | USER_VIEW_AT));
+    for p in layout.iter().filter(|p| p.root == RootType::Table) {
+        let of = |u: &&UserData| u.slot == p.slot;
+        let alone = user_data.iter().filter(of).any(slot_word) || views.iter().any(|v| v.0 == p.slot);
+        if alone && !user_data.iter().filter(of).any(|u| u.root == RootType::Table) {
+            let index = u32::from(p.user_data) - first;
+            user_data.push(UserData { index, slot: p.slot, root: RootType::Table, dword: 0 });
+        }
+    }
+    let read = |u: &UserData| user.is_some_and(|line| line.split_whitespace().any(|w| u.word() == w));
+    user_data.retain(|u| !slot_word(u) || read(u));
+    user_data.sort_by_key(|u| u.index);
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -356,6 +399,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        constant_views: Vec::new(),
         half_accesses: 0,
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
@@ -1056,6 +1100,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        constant_views: l.constant_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         slot_views: l.slot_views,

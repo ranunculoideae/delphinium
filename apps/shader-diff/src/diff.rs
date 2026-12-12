@@ -3019,11 +3019,7 @@ pub fn run_console(native: &NativeProgram, w: &World) -> Result<Console, String>
 fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Console, String> {
     let run = |groups, how| run_groups(native, w, groups, how).map(|r| (r.0, r.1));
     let (buffers, contended, took, rays, _) = run_groups(native, w, w.groups, How::default())?;
-    let mut raced = Vec::new();
-    for (k, b) in w.buffers.iter().enumerate() {
-        let end = b.address + b.bytes.len() as u64;
-        raced.extend(contended.range(b.address..end).map(|&a| (k, ((a - b.address) / 4) as usize)));
-    }
+    let mut raced = contended_dwords(w, &contended);
     let dword = |bytes: &[u8], i: usize| bytes.get(i * 4..i * 4 + 4).map(|d| u32::from_le_bytes(d.try_into().expect("4")));
     if matches!(&native.io, StageIo::Cs(io) if io.lds_bytes() > 0) {
         let (filled, _) = run(w.groups, How { lds: 0x41, ..How::default() })?;
@@ -3156,7 +3152,9 @@ fn hands_out(name: &str) -> bool {
 /// alike, a sine's argument moved rather than its result
 /// ([`interp::Memory::nudge_flip`]): two sites whose nudges cancel (two
 /// reciprocal square roots, one in each term of a difference), or a sine
-/// whose result's last place a sum takes away, show there; and, for a
+/// whose result's last place a sum takes away, show there; and by each bit,
+/// the sites with it set alone, and those with it clear
+/// ([`interp::Memory::nudge_only`]); and, for a
 /// program with fused multiply-adds, those runs again with them unfused (a
 /// host that does not fuse rounds the products the nudges move first).
 /// And the nudged runs' buffers ([`Console::nudged`]).
@@ -3172,9 +3170,9 @@ fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(native: &NativePro
     for unfused in [false, true].into_iter().take(1 + usize::from(fuses)) {
         let first = if unfused { Some(run(How { unfused, ..How::default() })?) } else { None };
         let mut runs = Vec::new();
-        for &flip in &flips {
+        for (flip, moved) in flips.iter().map(|&f| (f, None)).chain(flips.iter().skip(2).flat_map(|&f| [(f, Some(true)), (f, Some(false))])) {
             for nudge in [1, -1] {
-                runs.push(run(How { nudge, flip, unfused, ..How::default() })?);
+                runs.push(run(How { nudge, flip, moved, unfused, ..How::default() })?);
             }
         }
         found.extend(disagreements(first.as_deref().unwrap_or(buffers), &runs));
@@ -3194,6 +3192,7 @@ struct How {
     lds: u8,
     nudge: i32,
     flip: Option<u32>,
+    moved: Option<bool>,
     unfused: bool,
     plain: bool,
     narrowed: bool,
@@ -3445,6 +3444,10 @@ impl interp::Memory for Noted {
         self.how.flip
     }
 
+    fn nudge_only(&self) -> Option<bool> {
+        self.how.moved
+    }
+
     fn unfused(&self) -> bool {
         self.how.unfused
     }
@@ -3509,6 +3512,12 @@ impl Noted {
         let level: usize = (0..mip).map(|m| l.level_bytes(m)).sum();
         Some(base + (level + l.texel_offset(mip, at)?) as u64)
     }
+}
+
+/// The dwords of world `w`'s buffers at `contended`'s addresses ([`Noted::contended`]).
+fn contended_dwords(w: &World, contended: &std::collections::BTreeSet<u64>) -> Vec<(usize, usize)> {
+    let at = |(k, b): (usize, &Buffer)| contended.range(b.address..b.address + b.bytes.len() as u64).map(|&a| (k, ((a - b.address) / 4) as usize)).collect::<Vec<_>>();
+    w.buffers.iter().enumerate().flat_map(at).collect()
 }
 
 /// What [`run_groups`] leaves.
@@ -3617,11 +3626,12 @@ fn vertex_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Res
     let ids: Vec<u32> = (0..items.len() as u32).collect();
     let lanes = if native.wave64 { 64 } else { 32 };
     // Each buffer afterwards, and where each stream channel was exported.
-    let run = |rest: u32, how: How| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took), String> {
+    let run = |rest: u32, how: How| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took, Vec<(usize, usize)>), String> {
         let mut mem = Noted { how, ..Noted::new(memory.clone(), w) };
         let (mut out, mut offsets) = (Vec::new(), Vec::new());
         for instance in 0..drawn.instances {
-            for wave in ids.chunks(lanes) {
+            for (n, wave) in ids.chunks(lanes).enumerate() {
+                let first_lane = 64 * (u64::from(instance) * ids.len().div_ceil(lanes) as u64 + n as u64);
                 let mut vgprs = vec![(0, wave.to_vec()), (3, vec![instance; wave.len()])];
                 let mut loaded = Vec::new();
                 for (k, &(vgpr, _)) in v.attributes.iter().enumerate() {
@@ -3633,7 +3643,7 @@ fn vertex_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Res
                     (FETCH_ADDRESS, std::mem::take(&mut loaded))
                 });
                 vgprs.extend(loaded);
-                let start = interp::Start { sgprs, vgprs, exec: u64::MAX >> (64 - wave.len()), rest, routine, ..Default::default() };
+                let start = interp::Start { sgprs, vgprs, exec: u64::MAX >> (64 - wave.len()), rest, routine, first_lane, ..Default::default() };
                 let ran = interp::run_wave(native, &start, &mut [], &mut mem).map_err(interp_error)?;
                 for lane in 0..wave.len() {
                     for &(target, ch, part) in &d.stream {
@@ -3658,14 +3668,16 @@ fn vertex_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Res
         let mut buffers: Vec<_> = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
         let stream = Arc::make_mut(&mut buffers[drawn.stream]);
         stream.get_mut(..out.len()).ok_or("more stream output than its buffer takes")?.copy_from_slice(&out);
-        Ok((buffers, offsets, mem.taken()))
+        Ok((buffers, offsets, mem.taken(), contended_dwords(w, &mem.contended)))
     };
-    let (buffers, offsets, took) = run(0, How::default())?;
+    let (buffers, offsets, took, mut raced) = run(0, How::default())?;
     if let Some(&(buffer, dword)) = disagreements(&buffers, &[run(REST, How::default())?.0]).first() {
         let at = if buffer == drawn.stream { offsets[dword] } else { 0 };
         return Err(format!("interpreter unsupported: a result that depends on a register nothing loads at {at:#x}"));
     }
-    let raced = halves(native, &buffers, &took, |how| run(0, how).map(|r| r.0))?;
+    raced.extend(halves(native, &buffers, &took, |how| run(0, how).map(|r| r.0))?);
+    raced.sort_unstable();
+    raced.dedup();
     sided(native, buffers, raced, took, wide, |how| run(0, how).map(|r| r.0))
 }
 
@@ -3797,6 +3809,12 @@ fn mesh_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resul
     sided(native, buffers, raced, took, wide, |how| run(0, how).map(|r| r.0))
 }
 
+/// Set for `shader-diff --probe`'s runs: a pixel the reference does not keep is not
+/// compared ([`run_pixel`]), as a probe's export may run where the console's EXEC is not
+/// the host's lanes (in a branch the host's other lanes go round to the export); with a
+/// pixel (`--probe-pixel`), only that one, bit for bit.
+pub static PROBING: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+
 /// [`run_console`] of a pixel program drawing world `w`'s triangles
 /// ([`PixelDraw`]), as the console runs it: in waves of quads, a quad of
 /// four lanes for each triangle (lane k of a quad the pixel in its column k
@@ -3855,10 +3873,10 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
     let quads = if native.wave64 { 16 } else { 8 };
     let place = |id: u32| (id % SIDE, id / SIDE);
     let cleared = |target: u8| p.cleared(target);
-    let run = |rest: u32, how: How, weights: [f32; 2]| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took), String> {
+    let run = |rest: u32, how: How, weights: [f32; 2]| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took, Vec<(usize, usize)>), String> {
         let mut mem = Noted { how, ..Noted::new(memory.clone(), w) };
-        let (mut out, mut offsets) = (Vec::new(), Vec::new());
-        for wave in ids.chunks(quads) {
+        let (mut out, mut offsets, mut unkept) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, wave) in ids.chunks(quads).enumerate() {
             // What a lane of each quad holds, lane by lane.
             let lanes = |f: &dyn Fn(u32, u32) -> u32| -> Vec<u32> { wave.iter().flat_map(|&id| (0..4).map(move |k| f(id, k))).collect() };
             let mut vgprs = Vec::new();
@@ -3884,7 +3902,7 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
             let lane = |q: usize, id: u32| 4 * q + ((place(id).0 & 1) + 2 * (place(id).1 & 1)) as usize;
             let exec = wave.iter().enumerate().fold(0u64, |e, (q, &id)| e | 1 << lane(q, id));
             let sgprs = user.iter().enumerate().map(|(k, &x)| (native.stage.user_sgpr(k as u8), x)).collect();
-            let start = interp::Start { sgprs, vgprs, exec, rest, attributes, ..Default::default() };
+            let start = interp::Start { sgprs, vgprs, exec, rest, attributes, first_lane: 64 * n as u64, ..Default::default() };
             let ran = interp::run_wave(native, &start, &mut [], &mut mem).map_err(interp_error)?;
             let masks: Vec<_> = ran.exports.iter().filter(|e| e.vm).collect();
             let [last] = masks[..] else {
@@ -3892,13 +3910,20 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
             };
             for (q, &id) in wave.iter().enumerate() {
                 let lane = lane(q, id);
-                let kept = last.lanes.iter().any(|l| l.0 == lane);
+                // A probe's pixel is kept where its lane exports target 0 (on at the probe).
+                let kept = match PROBING.get() {
+                    Some(_) => ran.exports.iter().any(|e| e.target == 0 && e.lanes.iter().any(|l| l.0 == lane)),
+                    None => last.lanes.iter().any(|l| l.0 == lane),
+                };
                 for &(target, ch, _) in &d.stream {
                     let channel = |e: &interp::Exported| {
                         let lane = e.lanes.iter().find(|l| l.0 == lane).filter(|_| e.target == target)?;
                         Some((e.offset, lane.1[usize::from(ch)]?))
                     };
                     let mut exports = ran.exports.iter().filter_map(channel);
+                    if PROBING.get().is_some_and(|only| !kept || only.is_some_and(|p| p != id)) {
+                        unkept.push((drawn.stream, out.len() / 4));
+                    }
                     let (offset, x) = match (kept, exports.next()) {
                         (false, _) => (last.offset, cleared(target)),
                         (true, Some((offset, z))) if target == 8 => match f32::from_bits(z) {
@@ -3924,10 +3949,11 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
         let mut buffers: Vec<_> = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
         let stream = Arc::make_mut(&mut buffers[drawn.stream]);
         stream.get_mut(..out.len()).ok_or("more pixels than the stream's buffer takes")?.copy_from_slice(&out);
-        Ok((buffers, offsets, mem.taken()))
+        unkept.extend(contended_dwords(w, &mem.contended));
+        Ok((buffers, offsets, mem.taken(), unkept))
     };
     const WEIGHTS: [[f32; 2]; 2] = [[0.25, 0.5], [-0.75, -0.125]];
-    let (buffers, offsets, took) = run(0, How::default(), WEIGHTS[0])?;
+    let (buffers, offsets, took, mut raced) = run(0, How::default(), WEIGHTS[0])?;
     let hangs = |other: Vec<Arc<Vec<u8>>>, on: &str| match disagreements(&buffers, &[other]).first() {
         Some(&(buffer, dword)) => {
             let at = if buffer == drawn.stream { offsets[dword] } else { 0 };
@@ -3937,8 +3963,19 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
     };
     hangs(run(REST, How::default(), WEIGHTS[0])?.0, "a register nothing loads")?;
     hangs(run(0, How::default(), WEIGHTS[1])?.0, "the barycentric weights")?;
-    let raced = halves(native, &buffers, &took, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?;
-    sided(native, buffers, raced, took, wide, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))
+    raced.extend(halves(native, &buffers, &took, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?);
+    raced.sort_unstable();
+    raced.dedup();
+    if let Some(Some(_)) = PROBING.get() {
+        raced.extend(buffers.iter().enumerate().filter(|&(k, _)| k != drawn.stream).flat_map(|(k, b)| (0..b.len() / 4).map(move |i| (k, i))));
+        raced.sort_unstable();
+    }
+    let c = sided(native, buffers, raced, took, wide, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?;
+    // A probe's pixel bit for bit: its value at the probe, not what the program makes of it.
+    Ok(match PROBING.get() {
+        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), ..c },
+        _ => c,
+    })
 }
 
 /// How close two dwords must be.
@@ -4443,6 +4480,11 @@ pub fn judge_runs(
         let mut quiet = disagreements(&runs[0], &runs[1..]);
         noisy += quiet.len();
         let word = |b: &[Arc<Vec<u8>>], k: usize, i: usize| b[k].get(i * 4..i * 4 + 4).map_or(0, |x| u32::from_le_bytes(x.try_into().expect("4")));
+        if let Some(Some(pixel)) = PROBING.get() {
+            // The probed pixel's channels, the reference's and the host's.
+            let at = |b: &[Arc<Vec<u8>>]| (0..b.len()).flat_map(|k| (0..b[k].len() / 4).map(move |i| (k, i))).filter(|d| c.raced.binary_search(d).is_err()).take(4).map(|(k, i)| format!("{:#010x}", word(b, k, i))).collect::<Vec<_>>().join(" ");
+            eprintln!("seed {} pixel {pixel}: console {} host {}", w.seed, at(&c.buffers), at(&runs[0]));
+        }
         // The dwords the order of appends decides: each buffer's the same
         // multiset in every host run as the reference's, else compared one
         // by one.
@@ -4682,7 +4724,7 @@ pub mod host {
 
     use shaders::emit::host::{Host, buffer, transition};
     use shaders::emit::{
-        HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
+        HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_CONSTANT_VIEWS, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
         USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_AT, USER_VIEW_BIAS, USER_VIEW_HOST_SLOT, USER_VIEW_SLOT, VIEW_INTEGER,
     };
     use super::*;
@@ -5395,8 +5437,20 @@ pub mod host {
                     root_table(param, lists_slot);
                     continue;
                 }
-                // A title root view: a view of its buffer, which bounds it.
                 let at = roots_slot + k as u32;
+                // A table entry's constants, through a root view of their own
+                // (`HostShader::constant_views`): a view of the entry's buffer.
+                if let Some(&(t, dword, _)) = slot.checked_sub(SLOT_CONSTANT_VIEWS).and_then(|c| shader.constant_views.get(usize::from(c)))
+                    && kind == 1
+                {
+                    let table = w.tables.iter().find(|x| x.slot == t);
+                    let b = table.and_then(|x| *x.entries.get(dword as usize / 8)?).map(|v| w.views[v].buffer);
+                    let (srv, _) = raw_desc(b.map_or(1, |b| w.buffers[b].bytes.len() as u32 / 4));
+                    device.CreateShaderResourceView(b.map(|b| &resources[b]), Some(&srv), cpu(at));
+                    root_table(param, at);
+                    continue;
+                }
+                // A title root view: a view of its buffer, which bounds it.
                 let (r, len) = match w.roots.iter().find(|r| r.0 == slot) {
                     Some(t) => (&resources[t.2], w.buffers[t.2].bytes.len() as u32),
                     None if bind(slot, kind, cpu(at)) => {
@@ -6169,6 +6223,39 @@ pub(crate) mod tests {
         };
         assert!(matches!(host(1), Verdict::Equal { approximate: 1, .. }), "{:?}", host(1));
         assert!(matches!(host(3), Verdict::Differs { total: 1, .. }), "{:?}", host(3));
+    }
+
+    #[test]
+    fn a_dword_one_sites_nudge_alone_moves_past_a_step_may_be_the_nudged_runs() {
+        // As in 58ec3b27 PS_TiledWeathering (an octahedral normal's u32(2047.5 x + 2047.5),
+        // 1343 exactly where a card's reciprocal square root of 0.99999988 is 1, a unit
+        // below the reference's): v6 = u32(64 + 2^20 (rcp(s0) - s2) + 2^50 (rcp(s1) - s3)^2),
+        // s2 and s3 the reference's reciprocals. A unit down at the first site alone, 63;
+        // a unit either way at both, 64 or 65.
+        use crate::interp::tests::{v, vop1, vop2, LIT};
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1("v_rcp_f32", 1, 0), vop1("v_rcp_f32", 2, 1), vop2("v_subrev_f32", 3, 2, 1), vop2("v_subrev_f32", 4, 3, 2)]);
+        code.extend([vop2("v_mul_f32", 4, v(4), 4), vop1("v_mov_b32", 5, LIT), 64f32.to_bits()]);
+        code.extend([vop2("v_fmac_f32", 5, LIT, 3), 2f32.powi(20).to_bits(), vop2("v_fmac_f32", 5, LIT, 4), 2f32.powi(50).to_bits()]);
+        code.extend([vop1("v_cvt_u32_f32", 6, v(5)), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(6, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let shader = translated(&native);
+        let shape = shape(&native, &shader).expect("shape");
+        let mut w = world(&native, &shape, 1);
+        let third = (1.0 / 3.0f64) as f32;
+        w.constants[0].1[..4].copy_from_slice(&[3.0, 3.0, third, third].map(f32::to_bits));
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        assert_eq!(c.buffers[uav][..4], 64u32.to_le_bytes());
+        let prepared = Prepared { native, shader, shape, runs: vec![(w, Ok(c))] };
+        let host = |_: &World| {
+            let mut b = owned(&prepared.runs[0].1.as_ref().unwrap().buffers);
+            b[uav][..4].copy_from_slice(&63u32.to_le_bytes());
+            Ok(vec![b])
+        };
+        let v = judge_runs(&prepared.runs, host, |w| prepared.widened(w), Tolerance::default());
+        assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
     }
 
     /// Each group appends its x id to a list through the slot an atomic
@@ -9206,6 +9293,57 @@ pub(crate) mod tests {
     }
 
     /// A pixel program without a render target is drawn for its depth
+    /// A pixel program that stores its pixel's y to element x + 8 (y & 1) of
+    /// the view at entry 0 of its table (user data `s10`), and exports it: a
+    /// row of pixels is a wave, each pixel at the lane of its own place in it,
+    /// so an element takes the y of every other row, each time from the same
+    /// lane. Which row's a host leaves there is any: the reference marks the
+    /// element raced, as it does where lanes of one wave store different
+    /// values.
+    #[test]
+    fn a_dword_pixels_of_different_waves_store_different_values_to_is_raced() {
+        use shaders::emit::container::{self, SigElement};
+        use crate::interp::tests::{v, vop1, vop2};
+        let mut words = vec![s_mov_b32(11, 0x80)];
+        words.extend(s_load_dwordx4(12, 10));
+        words.push(S_WAITCNT_LGKM0);
+        words.extend([vop1("v_cvt_u32_f32", 12, v(2)), vop1("v_cvt_u32_f32", 13, v(3)), vop2("v_and_b32", 13, 129, 13), vop2("v_lshlrev_b32", 13, 131, 13)]);
+        words.push(vop2("v_add_nc_u32", 12, v(12), 13));
+        words.extend(mubuf(0x1C, 3, 12, 12, true, 0));
+        let [e0, e1] = exp(0, 0xF, true, [3, 3, 3, 3]);
+        words.extend([e0 | 1 << 12, e1, S_ENDPGM]);
+        let element = |name: &str, kind, row| SigElement { name: name.into(), index: 0, kind, comp: 9, interp: 0, row: Some(row), col: 0, cols: 4, usage: 0, half: false };
+        let isg1 = container::signature(&[element("SV_Position", 3, 0)], true);
+        let bytes = container::build(&[(b"ISG1", &isg1), (b"OSG1", &container::signature(&[element("SV_Target", 16, 0)], false))]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 8, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 10, slot: 1 },
+            ],
+            used: vec![UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 4, dwords: 4, user_data: 10, slot: 1 }],
+            io: StageIo::Ps { inputs: Vec::new(), input_addr: 0x302, db_shader_control: 0, patches: Vec::new() },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let shader = translated_in(&shaders::Container::parse(&bytes).expect("container"), &native);
+        let mut shape = shape(&native, &shader).unwrap();
+        shape.draw = Some(pixel_draw(&bytes, &native, &shader).unwrap());
+        let mut all = 0;
+        for seed in [1, 2, 3, 4] {
+            let w = world(&native, &shape, seed);
+            let view = w.views[w.tables[0].entries[0].expect("view")];
+            let c = run_pixel(&native, shape.draw.as_ref().unwrap(), &w).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            // The elements within the view, of 16, each raced; nothing else is.
+            let raced: Vec<_> = c.raced.iter().filter(|r| r.0 == view.buffer).collect();
+            assert_eq!(raced.len(), c.raced.len(), "seed {seed}: {:?}", c.raced);
+            assert!(raced.len() <= 16, "seed {seed}: {raced:?}");
+            all += raced.len();
+        }
+        assert!(all > 0);
+    }
+
     /// alone, a dword a pixel: the reference gives its triangle's where the
     /// program keeps the pixel, or what the program wrote clamped to 0 to 1.
     #[test]

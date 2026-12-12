@@ -276,6 +276,7 @@ pub(crate) fn pixel(mut inputs: Vec<SigElement>, read: Option<usize>) -> HostSha
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        constant_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],
         slot_views: Vec::new(),

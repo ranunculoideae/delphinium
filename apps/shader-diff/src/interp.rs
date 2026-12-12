@@ -210,6 +210,14 @@ pub trait Memory {
         None
     }
 
+    /// With `Some(set)` and [`Memory::nudge_flip`]'s mask, only the sites whose rank has a
+    /// bit of the mask set (`set`) or none (not `set`) moved, the others not: a result at
+    /// the edge of a conversion to an integer that one site's unit down takes over and
+    /// another's up takes back shows there. The default is `None`.
+    fn nudge_only(&self) -> Option<bool> {
+        None
+    }
+
     /// Whether each fused 32-bit multiply-add (`v_fma_f32`, `v_fmac_f32`,
     /// their constant and legacy forms) is taken as a product, rounded, and
     /// then a sum: not the console's result, but what a host makes of the
@@ -854,6 +862,7 @@ pub fn unmodelled(inst: &Instruction, wave64: bool) -> Option<String> {
         probe: true,
         nudge: 0,
         flip: None,
+        only: None,
         unfused: false,
         plain: Vec::new(),
         regroup: (0, Vec::new()),
@@ -1150,6 +1159,7 @@ struct Machine {
     /// [`Memory::zeroed`].
     nudge: i32,
     flip: Option<u32>,
+    only: Option<bool>,
     unfused: bool,
     plain: Vec<usize>,
     /// [`Memory::regroup`] and where ([`regroupable`]).
@@ -1180,12 +1190,12 @@ impl Machine {
             })
             .collect();
         let (decoded, names) = insts.iter().map(|i| (Default::default(), i.name().unwrap_or(""))).collect();
-        Ok(Machine { code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, probe, nudge: 0, flip: None, unfused: false, plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, ranks, decoded, names })
+        Ok(Machine { code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, probe, nudge: 0, flip: None, only: None, unfused: false, plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, ranks, decoded, names })
     }
 
     /// The modes `mem` runs `program` in.
     fn modes(&mut self, program: &NativeProgram, mem: &dyn Memory) {
-        (self.nudge, self.flip, self.unfused, self.zeroed) = (mem.nudge(), mem.nudge_flip(), mem.unfused(), mem.zeroed());
+        (self.nudge, self.flip, self.only, self.unfused, self.zeroed) = (mem.nudge(), mem.nudge_flip(), mem.nudge_only(), mem.unfused(), mem.zeroed());
         self.plain = if mem.plain() { shaders::emit::plain_products(program) } else { Vec::new() };
         self.regroup = match mem.regroup() {
             0 => (0, Vec::new()),
@@ -1200,8 +1210,9 @@ impl Machine {
 
     /// [`Memory::nudge`] at the instruction at `pc` ([`Memory::nudge_flip`]).
     fn nudge_at(&self, pc: usize) -> i32 {
-        match (self.flip, self.index(pc)) {
-            (Some(mask), Some(k)) if self.ranks[k] & mask != 0 => -self.nudge,
+        match (self.flip, self.index(pc), self.only) {
+            (Some(mask), Some(k), Some(set)) => self.nudge * i32::from((self.ranks[k] & mask != 0) == set),
+            (Some(mask), Some(k), None) if self.ranks[k] & mask != 0 => -self.nudge,
             _ => self.nudge,
         }
     }

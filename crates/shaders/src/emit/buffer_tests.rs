@@ -208,6 +208,7 @@ pub mod gpu {
             root_uavs: l.root_uavs,
             root_indexed_views: res.root_indexed_views.clone(),
             half_views: l.half_views,
+            constant_views: l.constant_views,
             half_accesses: l.half_accesses,
             lds_meetings: l.lds_meetings,
             slot_views: l.slot_views,
@@ -371,6 +372,47 @@ pub mod gpu {
         assert_eq!(words[1].index, words[0].index + 1);
         assert!(s.user_data.iter().all(|u| u.index <= words[1].index));
         assert!(s.root_srvs.contains(&super::super::SLOT_TABLES));
+    }
+
+    /// A program that reads three constants at immediate offsets of the constant view at entry 1
+    /// of the table at s[4:5], and its translation.
+    fn constant_view_cs() -> (NativeProgram, HostShader) {
+        let native = console_cs(
+            &[
+            // s_load_dwordx4 s[12:15], s[4:5], 32: table entry 1
+            0x3D << 26 | 0x02 << 18 | 12 << 6 | 4 >> 1,
+            125 << 25 | 32,
+            // s_buffer_load_dword s16, s[12:15], 0x40 (and s17 at 0x50, s18 at 0x60)
+            0x3D << 26 | 0x08 << 18 | 16 << 6 | 12 >> 1,
+            125 << 25 | 0x40,
+            0x3D << 26 | 0x08 << 18 | 17 << 6 | 12 >> 1,
+            125 << 25 | 0x50,
+            0x3D << 26 | 0x08 << 18 | 18 << 6 | 12 >> 1,
+            125 << 25 | 0x60,
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            vop1(1, 0, 16), // v_mov_b32 v0, s16
+            vop1(1, 1, 17), // v_mov_b32 v1, s17
+            vop1(1, 2, 18), // v_mov_b32 v2, s18
+            ],
+            false,
+            [1, 1, 1],
+            false,
+            None,
+            0,
+        );
+        let shader = lower_validated(&native);
+        (native, shader)
+    }
+
+    /// The constants of a constant view a program loads from a fixed table entry more than once are read
+    /// through a root view of their own, which the host binds at their first byte, and the
+    /// entry takes no slot word.
+    #[test]
+    fn a_fixed_constant_view_is_read_through_a_root_view_of_its_own() {
+        let (_, s) = constant_view_cs();
+        assert_eq!(s.constant_views, [(1, 8, 0x70)]);
+        assert!(s.root_srvs.contains(&super::super::SLOT_CONSTANT_VIEWS));
+        assert!(!s.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_VIEW_SLOT) && u.dword == 8));
     }
 
     #[test]
@@ -2419,6 +2461,86 @@ pub mod gpu {
         }
     }
 
+    /// A wave64 program of 64 threads in which v1 is the lane's number plus 1 and v2 is 9,
+    /// whose lanes from root constant 0 up leave by a branch (`v_cmpx_gt_u32 exec, s0, v0;
+    /// s_cbranch_execz`), and the lanes left read v1 of lane s1 (`v_readlane_b32`) into v2.
+    /// With EXEC back, lane `l` stores v2 at byte `4 + 4 * l`; byte 0 gets 0.
+    pub fn read_of_a_lane_that_left() -> NativeProgram {
+        let vopc = |op: u32, src0: u32, vsrc1: u32| 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0;
+        // v_add_nc_u32 v1, 1, v0; v_mov_b32 v2, 9; s_mov_b64 s[18:19], exec;
+        // v_cmpx_gt_u32 exec, s0, v0; s_cbranch_execz past the read
+        let mut body = vec![0x25 << 25 | 1 << 17 | 129, vop1(0x001, 2, 137), 0xBE92_047E, vopc(0xD4, 0, 0), 0xBF88_0003];
+        // v_readlane_b32 s2, v1, s1; v_mov_b32 v2, s2; s_mov_b64 exec, s[18:19]
+        body.extend([0xD760_0002, 1 << 9 | 257, vop1(0x001, 2, 2), 0xBEFE_0412]);
+        // v_lshlrev_b32 v6, 2, v0; v_add_nc_u32 v6, 4, v6; buffer_store_dword v2, v6, s[8:11], 0
+        // offen; v_mov_b32 v0, 0
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 6, vop1(0x001, 0, 128)]);
+        let mut native = console_cs(&body, false, [64, 1, 1], true, None, 0);
+        native.vgprs = 16;
+        native
+    }
+
+    /// A wave64 program of 64 threads in which v1 is the lane's number plus 1, and lane `l`
+    /// reads v1 of lane `l - 1` (mod 64) into v2 in a lane loop (`v_readfirstlane_b32`,
+    /// `v_cmpx_eq_u32`, `v_readlane_b32`, `s_andn2_wrexec_b64`, `s_cbranch_execnz`): lane `l`
+    /// is served on pass `l + 1`, after lane `l - 1` has left the loop. With EXEC back, lane `l`
+    /// stores v2 at byte `4 + 4 * l`; byte 0 gets 0.
+    pub fn read_in_a_lane_loop() -> NativeProgram {
+        // v_add_nc_u32 v1, 1, v0; v_add_nc_u32 v8, 63, v0; v_and_b32 v8, 63, v8;
+        // s_mov_b64 s[4:5], exec; s_mov_b64 s[6:7], exec
+        let mut body = vec![0x25 << 25 | 1 << 17 | 129, 0x25 << 25 | 8 << 17 | 191, vop2(0x1B, 8, 191, 8), 0xBE84_047E, 0xBE86_047E];
+        // v_readfirstlane_b32 s16, v8; v_cmpx_eq_u32 exec, s16, v8; v_readlane_b32 s16, v1, s16;
+        // v_mov_b32 v2, s16; s_andn2_wrexec_b64 s[6:7], s[6:7]; s_cbranch_execnz back;
+        // s_mov_b64 exec, s[4:5]
+        body.extend([0x7E20_0508, 0x7DA4_1010, 0xD760_0010, 16 << 9 | 257, vop1(0x001, 2, 16), 0xBE86_3A06, 0xBF89_FFF9, 0xBEFE_0404]);
+        // v_lshlrev_b32 v6, 2, v0; v_add_nc_u32 v6, 4, v6; buffer_store_dword v2, v6, s[8:11], 0
+        // offen; v_mov_b32 v0, 0
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 6, vop1(0x001, 0, 128)]);
+        let mut native = console_cs(&body, false, [64, 1, 1], true, None, 0);
+        native.vgprs = 16;
+        native
+    }
+
+    /// The branch around [`read_of_a_lane_that_left`]'s lane read, and the loop of
+    /// [`read_in_a_lane_loop`]'s, are taken by the whole wave, so the lane each reads is there;
+    /// the host's read of a lane that left is undefined.
+    #[test]
+    fn a_lane_read_where_lanes_left_takes_the_branch_wave_wide() {
+        for native in [read_of_a_lane_that_left(), read_in_a_lane_loop()] {
+            super::super::WIDENED.set(0);
+            translated_for_wave64(&native);
+            assert_eq!(super::super::WIDENED.get(), 1);
+        }
+    }
+
+    /// [`read_in_a_lane_loop`] on the host GPU: each lane gets v1 of the lane below it, which
+    /// left the loop before it was read.
+    #[cfg(windows)]
+    #[test]
+    fn a_lane_read_of_a_lane_that_left_the_loop_gives_its_register_on_the_gpu() {
+        let shader = translated_for_wave64(&read_in_a_lane_loop());
+        d3d12_cases::run_dwords_cases(&shader, &[[0; 4]], 65, |backend, _, got| {
+            let want: Vec<u32> = std::iter::once(0).chain((0..64).map(|l| (l + 63) % 64 + 1)).collect();
+            assert_eq!(got, &want[..], "{backend}");
+        });
+    }
+
+    /// [`read_of_a_lane_that_left`] on the host GPU: the lane read gives the register of a
+    /// lane outside EXEC as the console's `v_readlane_b32` does.
+    #[cfg(windows)]
+    #[test]
+    fn a_lane_read_of_a_lane_that_left_gives_its_register_on_the_gpu() {
+        let shader = translated_for_wave64(&read_of_a_lane_that_left());
+        let cases = [[5, 40, 0, 0], [5, 2, 0, 0], [33, 63, 0, 0], [64, 0, 0, 0], [0, 7, 0, 0], [1, 31, 0, 0]];
+        d3d12_cases::run_dwords_cases(&shader, &cases, 65, |backend, i, got| {
+            let [on, at, ..] = cases[i];
+            let want: Vec<u32> = std::iter::once(0).chain((0..64).map(|l| if l < on { at + 1 } else { 9 })).collect();
+            assert_eq!(got, &want[..], "{backend}: lanes below {on}, lane {at} read");
+        });
+    }
+
     /// The wave sum translates though not every lane runs: the lanes that left are outside
     /// the console's mask, their terms +0, and a partner group's partial sum is read from a
     /// lane of it that runs (+0 where none does); it was refused.
@@ -2579,6 +2701,7 @@ pub mod gpu {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            constant_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
             slot_views: Vec::new(),
@@ -2898,6 +3021,39 @@ pub mod gpu {
         }
         println!("{}", report.join("\n"));
         assert!(report.iter().all(|r| r.ends_with("right")), "{}", report.join("\n"));
+    }
+
+    /// A branch on `select c2, (xor c1, true), true` (lanes where the compares do not both
+    /// hold leave, the form of a bounds test) on the host GPU, which `uninvert_branches`
+    /// turns into one on `select c2, c1, false` the other way round, with a NaN in each place:
+    /// compares of different lower sides (`x1 > 0`, `x2 > 1`, rewritten) and of one (`x1 > 0`,
+    /// `x2 > 0`, kept).
+    #[cfg(windows)]
+    #[test]
+    fn a_branch_on_two_compares_not_both_holding_on_the_gpu() {
+        use super::super::bitcode::{Term, V, pred};
+        let vals = [1.0f32, -1.0, 0.5, 2.0, f32::NAN].map(f32::to_bits);
+        let cases: Vec<[u32; 4]> = vals.iter().flat_map(|&a| vals.iter().map(move |&b| [a, b, 0, 0])).collect();
+        for k in [1.0f32, 0.0] {
+            let shader = compares_branched(move |s, b, [x1, x2, _]: [V; 3]| {
+                let (zero, kk, t) = (s.m.f32(0), s.m.f32(k.to_bits()), s.m.bool(true));
+                let c1 = s.m.cmp(b, pred::OGT, x1, zero);
+                let c2 = s.m.cmp(b, pred::OGT, x2, kk);
+                let n = s.m.bin(b, super::super::bitcode::Bin::Xor, c1, t);
+                let not_both = s.m.select(b, c2, n, t);
+                let (body, end) = (s.m.new_block(), s.m.new_block());
+                s.m.terminate(b, Term::CondBr(not_both, end, body));
+                s.m.terminate(body, Term::Br(end));
+                let (k0, k1) = (s.m.i32(0), s.m.i32(1));
+                let phi = s.m.phi(end, s.t.i32);
+                s.m.set_phi(phi, vec![(k0, b), (k1, body)]);
+                (end, phi)
+            });
+            d3d12_cases::run_dwords_cases(&shader, &cases, 1, |backend, i, got| {
+                let [a, c] = [cases[i][0], cases[i][1]].map(f32::from_bits);
+                assert_eq!(got[0], u32::from(a > 0.0 && c > k), "{backend}: x1 {a}, x2 {c}, x2 > {k}");
+            });
+        }
     }
 
     /// [`inverted_test`] on the host GPU: 16 threads counted into each of lists 0 to 2, and

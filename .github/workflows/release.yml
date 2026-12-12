@@ -27,18 +27,19 @@ jobs:
           New-Item -ItemType Directory -Force dist\D3D12 | Out-Null
           Copy-Item target\release\delphinium.exe dist\
           Copy-Item -Recurse target\shader-replace dist\
+          Copy-Item scripts\delphinium-linux.sh dist\
           Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2 -OutFile agility.zip
           Expand-Archive agility.zip agility
           Copy-Item agility\build\native\bin\x64\D3D12Core.dll, agility\build\native\bin\x64\d3d12SDKLayers.dll dist\D3D12\
-          Compress-Archive dist\* delphinium-windows-x64.zip
+          Compress-Archive dist\* delphinium-x64.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: delphinium-windows-x64
-          path: delphinium-windows-x64.zip
+          name: delphinium-x64
+          path: delphinium-x64.zip
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: delphinium-windows-x64.zip
+          files: delphinium-x64.zip

@@ -203,7 +203,8 @@ impl Backing {
     }
     fn imported(&self, device: &ID3D12Device) -> Option<ID3D12Resource> {
         let mut cache = self.imports.lock().unwrap();
-        if self.detached() {
+        // vkd3d-proton cannot import a section, yet hands back a heap of its own.
+        if self.detached() || crate::host::on_wine() {
             return None;
         }
         let key = device.as_raw() as usize;

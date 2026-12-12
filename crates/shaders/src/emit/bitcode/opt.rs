@@ -635,6 +635,24 @@ impl Module {
             }) {
                 (c, t, f) = (x, f, t);
             }
+            // `select x, (xor y, true), true`, a test that two compares do not both hold,
+            // which the driver spells with integer masks: the branch on `select x, y, false`
+            // the other way round, unless that joins ordered compares of one lower side.
+            let cmp = |v: V| matches!(v, V::Inst(j) if matches!(self.insts[j as usize].op, Op::Cmp(..)));
+            if let V::Inst(i) = c
+                && let Op::Select(x, n, yes) = self.insts[i as usize].op
+                && self.int_k(yes) == Some((1, 1))
+                && let Some(y) = self.not_of(n)
+                && cmp(x)
+                && cmp(y)
+                && let (Some(l), Some(r)) = (self.lower_sides(&FxHashMap::default(), x, false), self.lower_sides(&FxHashMap::default(), y, false))
+                && !r.iter().any(|k| l.contains(k))
+            {
+                let (mut body, no) = (std::mem::take(&mut self.blocks[b].body), self.bool(false));
+                c = self.make(&mut body, self.type_of(c), Op::Select(x, y, no));
+                self.blocks[b].body = body;
+                (t, f) = (f, t);
+            }
             self.blocks[b].term = Some(Term::CondBr(c, t, f));
         }
         self.drop_dead();
@@ -3195,6 +3213,39 @@ mod tests {
         }
         assert!(body.contains(&read));
         assert!(m.write().starts_with(b"BC\xC0\xDE"));
+    }
+
+    /// A branch on `select c2, (xor c1, true), true` of two integer compares branches on
+    /// `select c2, c1, false` the other way round; of two ordered float compares of one lower
+    /// side it stays (that `and` the driver folds so that a NaN passes).
+    #[test]
+    fn a_branch_on_two_compares_not_both_holding_branches_on_their_and() {
+        let (mut m, _, _, i32t, f32t) = simple_module();
+        let [isrc, fsrc] = [i32t, f32t].map(|t| {
+            let ty = m.func_ty(t, vec![]);
+            m.ptr(ty);
+            m.function("src", ty, Some(Attr::NoUnwind), false)
+        });
+        let [b1, b2, b3] = [0; 3].map(|_| m.new_block());
+        let (k3, k9, z, yes) = (m.i32(3), m.i32(9), m.f32(0), m.bool(true));
+        let (x, f, g) = (m.call(0, isrc, vec![]), m.call(0, fsrc, vec![]), m.call(0, fsrc, vec![]));
+        let (c1, c2) = (m.cmp(0, pred::UGT, x, k3), m.cmp(0, pred::ULT, x, k9));
+        let n = m.bin(0, Bin::Xor, c1, yes);
+        let not_both = m.select(0, c2, n, yes);
+        m.terminate(0, Term::CondBr(not_both, b1, b2));
+        let (d1, d2) = (m.cmp(b2, pred::OLT, z, f), m.cmp(b2, pred::OLT, z, g));
+        let n = m.bin(b2, Bin::Xor, d1, yes);
+        let shared = m.select(b2, d2, n, yes);
+        m.terminate(b2, Term::CondBr(shared, b1, b3));
+        m.terminate(b1, Term::Ret);
+        m.terminate(b3, Term::Ret);
+
+        m.uninvert_branches();
+
+        let no = m.bool(false);
+        let Some(Term::CondBr(V::Inst(a), t, e)) = m.blocks[0].term else { panic!() };
+        assert!(matches!(m.insts[a as usize].op, Op::Select(c, y, f) if (c, y, f, t, e) == (c2, c1, no, b2, b1)));
+        assert!(matches!(m.blocks[b2].term, Some(Term::CondBr(c, t, e)) if (c, t, e) == (shared, b1, b3)));
     }
 
     #[test]

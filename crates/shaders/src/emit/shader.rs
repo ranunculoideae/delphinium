@@ -96,6 +96,11 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
+/// The root views of the constants of fixed table entries (`Lower::constant_view`):
+/// `t<SLOT_CONSTANT_VIEWS + k>` in [`ROOT_CBV_SPACE`], [`CONSTANT_VIEWS`] of them.
+pub const SLOT_CONSTANT_VIEWS: u8 = 232;
+/// How many root views of constants a stage may take.
+pub const CONSTANT_VIEWS: u8 = 16;
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.

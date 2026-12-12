@@ -47,10 +47,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use shaders::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use shaders::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, USER_VIEW_AT, USER_VIEW_HOST_SLOT, USER_VIEW_SLOT, UserData,
+    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE,
+    UserData,
 };
-use shaders::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootParam, RootType, ShaderKind};
+use shaders::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -808,34 +808,9 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
 }
 
-/// A user-data dword as the log and a `.user` file name it: `index:slot/root/dword`.
-fn user_word(u: &shaders::emit::UserData) -> String {
-    format!("{}:{}/{:?}/{}", u.index, u.slot, u.root, u.dword)
-}
-
 /// The first of the dwords a `.user` file names that the translation's user data does not have.
 fn unmet<'a>(user: &'a str, data: &[shaders::emit::UserData]) -> Option<&'a str> {
-    user.split_whitespace().find(|w| !data.iter().any(|u| user_word(u) == *w))
-}
-
-/// `user_data` with the dword of each view table of `layout` (from user-data index `first`)
-/// that the translation reads from slot words alone ([`USER_VIEW_SLOT`], [`USER_VIEW_HOST_SLOT`],
-/// [`USER_VIEW_AT`]), and so no longer
-/// lists: a replacement written before slot words reads the table's list through it. Of the
-/// slot words only those the file's user data line `user` names stay: the others would take
-/// root dwords for nothing (with a ray-tracing file's views, past the 64 a root signature has).
-fn with_tables(user_data: &mut Vec<UserData>, layout: &[RootParam], first: u32, user: Option<&str>) {
-    let slot_word = |u: &UserData| matches!(u.root, RootType::Other(USER_VIEW_SLOT | USER_VIEW_HOST_SLOT | USER_VIEW_AT));
-    for p in layout.iter().filter(|p| p.root == RootType::Table) {
-        let of = |u: &&UserData| u.slot == p.slot;
-        if user_data.iter().filter(of).any(slot_word) && !user_data.iter().filter(of).any(|u| u.root == RootType::Table) {
-            let index = u32::from(p.user_data) - first;
-            user_data.push(UserData { index, slot: p.slot, root: RootType::Table, dword: 0 });
-        }
-    }
-    let read = |u: &UserData| user.is_some_and(|line| line.split_whitespace().any(|w| user_word(u) == w));
-    user_data.retain(|u| !slot_word(u) || read(u));
-    user_data.sort_by_key(|u| u.index);
+    user.split_whitespace().find(|w| !data.iter().any(|u| u.word() == *w))
 }
 
 /// The root signature dwords a stage with interface `host` takes alone
@@ -847,7 +822,7 @@ fn past_root(host: &HostShader) -> Option<u32> {
 /// What the host declares for a stage translated as `host`, for the log.
 fn interface(host: &HostShader) -> String {
     let slots = |s: &[u8]| s.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
-    let user = host.user_data.iter().map(user_word).collect::<Vec<_>>().join(" ");
+    let user = host.user_data.iter().map(UserData::word).collect::<Vec<_>>().join(" ");
     let (structures, raw): (Vec<u8>, Vec<u8>) = host.root_srvs.iter().partition(|&&s| is_rtas_slot(s));
     format!(
         "user data b0 space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; raw SRVs t \
@@ -984,7 +959,7 @@ pub fn has(hash: &str, stage: &str) -> bool {
 /// Puts the replacement for program `hash` of `stage` (console container
 /// `container`), if the folder has a usable one, in place of `host`'s code,
 /// with the structure views it declares and its tables' dwords
-/// ([`with_tables`]) added to the interface, and of the slot words only those
+/// ([`shaders::emit::as_replaced`]) added to the interface, and of the slot words only those
 /// it reads. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader, container: &[u8]) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
@@ -1026,7 +1001,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, container: &[u8]) -
     let programs = c.and_then(|c| shaders::native_programs(c.part(FourCC::DXIL)?.data).ok());
     if let Some(native) = programs.iter().flatten().find(|p| p.stage.translated()) {
         let first = if shaders::spill::is_spilled(native) { 16 } else { 0 };
-        with_tables(&mut read.user_data, &native.layout, first, file.user.as_deref());
+        shaders::emit::as_replaced(&mut read, &native.layout, first, file.user.as_deref());
     }
     let with = match with_views(read, &file.views) {
         Ok(with) => with,
@@ -1182,6 +1157,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        constant_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],
         slot_views: Vec::new(),
@@ -1307,10 +1283,15 @@ mod tests {
             word(10, 2, host_slot, 0),
             word(11, 2, at, 0),
         ];
-        super::with_tables(&mut data, &[table(0, 20), table(1, 21), table(2, 22)], 16, Some("9:1/Other(266)/0"));
-        let words: Vec<String> = data.iter().map(super::user_word).collect();
+        let mut host = compute(data);
+        host.constant_views = vec![(3, 8, 16)];
+        host.root_srvs = vec![shaders::emit::SLOT_CONSTANT_VIEWS];
+        shaders::emit::as_replaced(&mut host, &[table(0, 20), table(1, 21), table(2, 22), table(3, 23)], 16, Some("9:1/Other(266)/0"));
+        let words: Vec<String> = host.user_data.iter().map(shaders::emit::UserData::word).collect();
         // (the slot words the file's user data line does not name are not the file's)
-        assert_eq!(words, ["4:0/Table/0", "5:1/Table/0", "6:2/Table/0", "9:1/Other(266)/0"]);
+        // (nor the root views of constants: it reads them through the lists)
+        assert_eq!(words, ["4:0/Table/0", "5:1/Table/0", "6:2/Table/0", "7:3/Table/0", "9:1/Other(266)/0"]);
+        assert!(host.constant_views.is_empty() && host.root_srvs == [shaders::emit::SLOT_TABLES]);
     }
 
     #[test]
@@ -1325,10 +1306,10 @@ mod tests {
         user_data.extend((0..28).map(slot_word));
         let mut host = compute(user_data);
         let table = RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 1 };
-        super::with_tables(&mut host.user_data, &[table], 0, None);
+        shaders::emit::as_replaced(&mut host, &[table], 0, None);
         let view = super::View { k: 0, slot: 1, dword: 24, positions: false };
         let with = super::with_views(host, &[view]).expect("views");
-        let words: Vec<String> = with.user_data.iter().map(super::user_word).collect();
+        let words: Vec<String> = with.user_data.iter().map(UserData::word).collect();
         assert_eq!(words, ["0:1/Table/0", "1:1/Other(261)/24"]);
         assert_eq!(with.user_data_dwords(), 4);
     }
@@ -1346,6 +1327,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            constant_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
             slot_views: Vec::new(),

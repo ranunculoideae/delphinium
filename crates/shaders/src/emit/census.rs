@@ -586,8 +586,9 @@ mod lowered_tests {
     fn a_view_slot_the_host_bounds_takes_no_clamp() {
         use crate::emit::shader::{TEST_VIEW_LIMIT, recording};
         TEST_VIEW_LIMIT.set((1 << 21) - 1);
-        // s_buffer_load_dword s12, s[8:11], 0; v_mov_b32 v0, s12
-        let body = [0x3D << 26 | 0x08 << 18 | 12 << 6 | 8 >> 1, 125 << 25, 0x7E00_0000 | 1 << 9 | 12];
+        // s_buffer_load_dword s12, s[8:11], s0 (an immediate offset reads a root view of its
+        // own); v_mov_b32 v0, s12
+        let body = [0x3D << 26 | 0x08 << 18 | 12 << 6 | 8 >> 1, 0, 0x7E00_0000 | 1 << 9 | 12];
         let (_, emitted) = recording(|| lowered(&body, [64, 1, 1]));
         TEST_VIEW_LIMIT.set(0);
         // the constants' raw handle, made of the word with no clamp between

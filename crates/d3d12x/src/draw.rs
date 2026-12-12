@@ -3759,6 +3759,43 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && let Some(&(table, dword, end)) = slot
+                        .checked_sub(shaders::emit::SLOT_CONSTANT_VIEWS)
+                        .and_then(|k| plan.constant_views.get(usize::from(k)))
+                    {
+                        // Ours: the constants of the constant view at that entry of a table, from
+                        // their first byte where a list's raw view of them reads them (with the
+                        // room of 256 bytes such a view has); zeros for the null view. A root view
+                        // has no bounds: where the shader reads past that room, a copy followed
+                        // by zeros up to the bytes it reads.
+                        let view = match self.roots_ref(compute).get(usize::from(table)) {
+                            Some(&Root::Table(at)) => crate::descriptor::view(at + u64::from(dword) * 4),
+                            _ => None,
+                        };
+                        let (address, size) = match view {
+                            Some(View::Constant(address, size)) if address != 0 => (address, size),
+                            Some(View::Constant(..)) | None => (0, 0),
+                            Some(_) => {
+                                once!("constant view: a table entry the shader reads constants from holds another view; read as zeros");
+                                (0, 0)
+                            }
+                        };
+                        let room = size.next_multiple_of(256);
+                        let gpu = match size != 0 && room >= end {
+                            true => self.constants_gpu(list, address, size, room),
+                            false => None,
+                        };
+                        let gpu = match gpu {
+                            None if size != 0 || u64::from(end) > crate::shadow::NULL_PAGE => {
+                                padded_constants(list, address, size, end)
+                            }
+                            gpu => gpu,
+                        };
+                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                            return false;
+                        }
+                        continue;
+                    }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
@@ -4021,6 +4058,19 @@ impl State {
             }
         };
         (bound, Some(bias as u8))
+    }
+
+    /// The host address of a table's constant view of `size` bytes at `address`, read
+    /// through a root view (`shaders::emit::SLOT_CONSTANT_VIEWS`) up to byte `room`: where a
+    /// list's raw view of them reads them ([`table_constants`]), if `room` bytes lie there.
+    fn constants_gpu(&mut self, list: &HostList, address: u64, size: u32, room: u32) -> Option<u64> {
+        let heap = self.heaps.iter().filter(|&&h| h != 0).map(|&h| crate::descriptor::heap(h as This)).find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        match table_constants(list, host, host.heap_view_range(), &mut self.memo, address, size, &mut self.touches)? {
+            Constants::InHeap(_) => crate::heapfeed::copy_holding(address, u64::from(room)).map(|s| s.gpu(address)),
+            // SAFETY: a buffer the list holds.
+            Constants::At(buffer, offset) => Some(unsafe { buffer.GetGPUVirtualAddress() } + offset),
+        }
     }
 
     /// Looks up a cached per-heap auxiliary table (`idx`: 0 = strides, 1 = shifts),
@@ -8456,3 +8506,17 @@ mod buffer_touch_tests {
 #[cfg(test)]
 #[path = "table_binding_tests.rs"]
 mod table_binding_tests;
+
+/// The host address of a copy of the `size` bytes of constants at `address`, filled when the
+/// list is submitted, followed by zeros up to byte `end`: what a root view of constants that
+/// the shader reads past their view's room reads (`shaders::emit::SLOT_CONSTANT_VIEWS`).
+fn padded_constants(list: &HostList, address: u64, size: u32, end: u32) -> Option<u64> {
+    once!("constant view: a shader reads constants past their view's room; copied with zeros after them");
+    let (_, _, gpu, to) = list.scratch_view(u64::from(end))?;
+    // SAFETY: `end` bytes of the list's scratch memory, written by nothing else.
+    unsafe { std::ptr::write_bytes(to.add(size as usize), 0, (end - size) as usize) };
+    if size != 0 {
+        list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+    }
+    Some(gpu)
+}

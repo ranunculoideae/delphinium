@@ -419,6 +419,9 @@ pub(crate) struct Plan {
     /// The user-data entry that holds structure view k's title address:
     /// (root parameter, dword).
     pub(crate) structure_user: [Option<(u8, u32)>; shaders::emit::sites::RTAS_VIEWS as usize],
+    /// The table entry whose constants root SRV `SLOT_CONSTANT_VIEWS + k` views:
+    /// (root parameter, dword, bytes read) (`HostShader::constant_views`).
+    pub(crate) constant_views: Vec<(u8, u32, u32)>,
     /// The used-resource entries read through tables.
     pub(crate) table_used: Vec<shaders::UsedResource>,
     /// The tables whose user-data dword the stage reads or whose entries it
@@ -532,6 +535,7 @@ impl Plan {
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
             structure_user,
+            constant_views: host.constant_views.clone(),
             table_used,
             tables,
             stores: t.stores,

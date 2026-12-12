@@ -204,7 +204,7 @@ pub(crate) use retire::{finished, reap_now, retire, retire_release, retired_wait
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
 
-/// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
+/// Lists by allocator kind for the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::send_buffer_uploads`]; the
 /// texture events' uploads; title lists' waits
 /// recorded anew), each with the submission it went in, the lease of the
@@ -217,35 +217,57 @@ type SmallList = (
     ID3D12GraphicsCommandList,
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
 );
-static SMALL_LISTS: [Mutex<Vec<SmallList>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
-
-fn small_pool(kind: usize) -> &'static Mutex<Vec<SmallList>> {
-    &SMALL_LISTS[usize::from(kind == crate::allocators::COMPUTE)]
-}
-
-/// The copy queue's lists ([`Host::copy_send`]), each with the submission
-/// it went ahead of and the lease of the allocator it was recorded from:
-/// given back, and the list used again, once that submission has finished
-/// ([`FINISHED`]), which its queue ran behind the list's copies.
-type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
-static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+static SMALL_LISTS: [Mutex<Vec<SmallList>>; 3] = [const { Mutex::new(Vec::new()) }; 3];
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
 fn keep_small_of(kind: usize, number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
     lease.closed();
-    small_pool(kind).lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+    SMALL_LISTS[kind].lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
 
 fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
     keep_small_of(crate::allocators::DIRECT, number, small, held);
 }
 
-/// Keeps `copy`, closed and sent ahead of submission `number` on the copy
-/// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small) {
-    lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+type RecordedCopy = (Small, [u64; 2 * COPY_CLASSES]);
+type EarlyHeap = (Vec<crate::heapfeed::Queued>, Vec<RecordedCopy>);
+
+// One prefix for the next actual drain, even if an older submission gets
+// there first. Only the submitter executes lists and assigns fence lifetimes.
+static EARLY_HEAP: Mutex<Option<EarlyHeap>> = Mutex::new(None);
+
+pub(crate) fn prepare_heap() {
+    if !crate::heapfeed::large_batch() {
+        return;
+    }
+    static WAKE: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+    let tx = WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // A disconnected sender leaves the normal numbered drain in charge.
+        let _ = std::thread::Builder::new().name("delphinium-uploads".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                let mut ready = EARLY_HEAP.lock().unwrap();
+                if ready.is_none() && crate::heapfeed::large_batch()
+                    && let Some(host) = host()
+                    && let Some((batch, buffer)) = crate::heapfeed::drain(None)
+                {
+                    let mut lists = Vec::new();
+                    let copies: Vec<_> = heap_copies(&batch, &buffer).collect();
+                    host.record_copies(&copies, |copy| lists.push(copy));
+                    *ready = Some((batch, lists));
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send(());
+}
+
+fn heap_copies<'a>(batch: &'a [crate::heapfeed::Queued], to: &'a ID3D12Resource) -> impl Iterator<Item = CopyRef<'a>> {
+    batch.iter().map(move |q| CopyRef {
+        class: CopyClass::Heap, to, from: &q.buffer, offset: q.offset, at: q.at, len: q.len,
+    })
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -6661,7 +6683,7 @@ impl Host {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
-            let mut pool = small_pool(kind).lock().unwrap_or_else(|e| e.into_inner());
+            let mut pool = SMALL_LISTS[kind].lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
             // (dropped outside SMALL_LISTS so allocator.Reset() does not hold the lock).
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
@@ -6733,30 +6755,35 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    /// The copy queue takes piece, fed-heap, object and taken-buffer
-    /// snapshots together. Reserved-buffer tile mappings precede piece data.
+    /// Early heap lists precede later writes on the copy queue. Reserved-buffer
+    /// tile mappings precede piece data.
     fn send_buffer_uploads(&self, number: u64) {
         let pieces = crate::pieces::take();
         let mut prof_t = prof::now();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
-        } else {
-            Vec::new()
-        };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
+        let (owned, up): (Vec<_>, Vec<_>) = crate::shadow::owned_sends_waiting()
+            .then(|| crate::shadow::owned_sends(number)).unwrap_or_default()
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
         prof::mark(prof::BUF_OWNED, &mut prof_t);
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
+        let (early, heap) = if crate::heapfeed::queued() {
+            let mut ready = EARLY_HEAP.lock().unwrap();
+            (ready.take(), crate::heapfeed::take_for_send(number))
         } else {
-            None
+            (None, None)
         };
         prof::mark(prof::BUF_HEAP, &mut prof_t);
         let mut retired_bytes: usize = 0;
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
 
+        let (prefix, lists) = early.unwrap_or_default();
+        if !lists.is_empty() {
+            // Separate queue calls order any overlapping late writes after this prefix.
+            for list in lists {
+                self.send_copy(number, list);
+            }
+            self.note_copy_batch(true, std::iter::empty());
+        }
         let heap_len = heap.as_ref().map_or(0, |(q, _)| q.len());
         let fast_total = up.len() + heap_len;
         // Send `up` (owned_sends) + `heap` (heapfeed) BEFORE `sparse::send` +
@@ -6775,16 +6802,7 @@ impl Host {
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
-                }
+                copies.extend(heap_copies(queued, buffer));
             }
             if self.copy_send(number, &copies) {
                 self.note_copy_batch(
@@ -6804,12 +6822,10 @@ impl Host {
                 retired_shadows.push(send.copy);
             }
         }
-        if let Some((queued, _buffer)) = heap {
-            for q in queued {
-                if q.arena.is_none() {
-                    retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                    retired_up.push(q.buffer);
-                }
+        for q in prefix.into_iter().chain(heap.into_iter().flat_map(|(batch, _)| batch)) {
+            if q.arena.is_none() {
+                retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                retired_up.push(q.buffer);
             }
         }
         if !pieces.is_empty() {
@@ -6885,130 +6901,66 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// A list of the copy queue's for [`Host::copy_send`], open on one of
-    /// this thread's copy allocators: one whose submission has finished, or
-    /// a new one. [`keep_copy`] keeps it once it is closed and sent.
-    fn copy_list(&self) -> Option<Small> {
-        let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let kept = {
-            let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
-            // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
-        };
-        drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
-        };
-        match crate::allocators::open(crate::allocators::COPY, &list) {
-            Ok(lease) => Some((lease, list)),
-            Err(e) => {
-                tracing::warn!(error = %e, "copy queue: no list");
-                None
+    fn send_copy(&self, number: u64, (small, counts): RecordedCopy) {
+        // SAFETY: the list is closed and the caller retains both ends through number.
+        let list = small.1.cast().unwrap_or_else(|e| fail(format_args!("copy list cast failed ({e})")));
+        unsafe { self.copy_queue.ExecuteCommandLists(&[Some(list)]) };
+        keep_small_of(crate::allocators::COPY, number, small, Vec::new());
+        for (counter, value) in COPY_COUNTS.iter().zip(counts) {
+            if value != 0 {
+                counter.fetch_add(value, Ordering::Relaxed);
             }
         }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
-    /// Ahead of submission `number`'s lists, under the submission lock:
-    /// memmap plans the snapshots in publication order. Overlapping
-    /// writes use a COPY_DEST barrier between runs, or consecutive queue
-    /// submissions when the list lacks enhanced barriers.
-    /// The copy queue's fence is signalled behind them where the next host
-    /// submission's queue goes behind them ([`Host::behind_copies`]), so
-    /// that one submission's sends of every class take one signal. The lists
-    /// are used again once submission `number` has finished; what they read
-    /// and write (the upload buffers and the destinations) is the caller's
-    /// to keep until then.
     fn copy_send(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
-        if copies.is_empty() {
-            return false;
-        }
+        self.record_copies(copies, |copy| self.send_copy(number, copy))
+    }
+
+    /// Overlapping runs need COPY_DEST barriers or separate queue calls.
+    fn record_copies(&self, copies: &[CopyRef<'_>], mut emit: impl FnMut(RecordedCopy)) -> bool {
         prof::buf_copies(copies.len() as u64);
         let mut prof_t = prof::now();
         let mut uploads = memmap::d3d12::UploadBatch::new(copies);
         let count = uploads.runs();
         prof::mark(prof::BUF_COPY_PLAN, &mut prof_t);
-        if count == 0 {
-            return false;
-        }
-        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
-            // SAFETY: every source is a retained snapshot; distinct destination
-            // buffers do not alias. The caller orders runs and retires both ends.
-            unsafe { uploads.record_run(list, k, |class, len| {
-                local[2 * class as usize] += 1;
-                local[2 * class as usize + 1] += len;
-            }); }
-        };
-        let finish = |lease, list: ID3D12GraphicsCommandList, local: [u64; 2 * COPY_CLASSES]| {
-            // SAFETY: `list` is open on this thread's copy allocator; buffers
-            // stay live until `number` finishes.
-            let sent = unsafe {
-                (|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })()
-            };
-            if let Err(e) = sent {
-                fail(format_args!("copies could not be sent on the copy queue ({e})"));
-            }
-            keep_copy(number, (lease, list));
-            for (idx, val) in local.into_iter().enumerate() {
-                if val != 0 {
-                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                }
-            }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-        };
-        let mut first_list: Option<Small> = None;
-        if count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
+        let mut run = 0;
+        while run < count {
+            let Some((lease, list)) = self.small_list_of(crate::allocators::COPY) else {
                 fail(format_args!("no list for the copy queue"));
             };
-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                let global = D3D12_GLOBAL_BARRIER {
+            let mut counts = [0; 2 * COPY_CLASSES];
+            let enhanced = if count > 1 { list.cast::<ID3D12GraphicsCommandList7>().ok() } else { None };
+            loop {
+                // SAFETY: retained snapshots, disjoint within each run, ordered below.
+                unsafe { uploads.record_run(&list, run, |class, len| {
+                    counts[2 * class as usize] += 1;
+                    counts[2 * class as usize + 1] += len;
+                }); }
+                run += 1;
+                let Some(list7) = enhanced.as_ref().filter(|_| run < count) else { break };
+                let barrier = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
                     AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
                     AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
                 };
-                let group = D3D12_BARRIER_GROUP {
+                // SAFETY: the single barrier lives through the call.
+                unsafe { list7.Barrier(&[D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_GLOBAL,
                     NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-                };
-                let mut local = [0u64; 2 * COPY_CLASSES];
-                for r_idx in 0..count {
-                    if r_idx > 0 {
-                        // SAFETY: global COPY_DEST->COPY_DEST barrier orders overlapping runs.
-                        unsafe { list7.Barrier(&[group]) };
-                    }
-                    emit_run(&list, r_idx, &mut local);
-                }
-                finish(lease, list, local);
-                prof::mark(prof::BUF_COPY_REC, &mut prof_t);
-                return true;
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
+                }]) };
             }
-            first_list = Some((lease, list));
-        }
-        for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
-                fail(format_args!("no list for the copy queue"));
-            };
-            let mut local = [0u64; 2 * COPY_CLASSES];
-            emit_run(&list, r_idx, &mut local);
-            finish(lease, list, local);
+            // SAFETY: this thread owns the open list.
+            unsafe { list.Close() }.unwrap_or_else(|e| fail(format_args!("closing copy list failed ({e})")));
+            lease.closed();
+            emit(((lease, list), counts));
         }
         prof::mark(prof::BUF_COPY_REC, &mut prof_t);
-        true
+        count != 0
     }
 
     /// Records what the currently-unsignalled copy-queue batch touched:
@@ -9202,6 +9154,7 @@ impl Host {
             return;
         }
         late_threads();
+        prepare_heap();
         {
             let mut q = SUBMIT_QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
             q.items.push_back(SubmitItem::Run { lists, order, queue, after });

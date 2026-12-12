@@ -117,6 +117,27 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
     verify(&expected, Some(&prior[0]));
     assert!(crate::host::finished() >= sequence);
 
+    // Freeze a full batch, then overwrite part of it before the numbered drain.
+    for i in 0..128 {
+        let a = 32768 + i * 128;
+        ram[a..a + 64].fill(i as u8);
+        written(address + a, 64, Event::WriteBack);
+        expected[a..a + 64].fill(i as u8);
+        assert_eq!(large_batch(), i == 127);
+    }
+    crate::host::prepare_heap();
+    let start = std::time::Instant::now();
+    while queued_count() != 0 {
+        assert!(start.elapsed().as_secs() < 5, "copy worker did not detach the prefix");
+        std::thread::yield_now();
+    }
+    assert!(queued());
+    ram[32784..32816].fill(0xde);
+    written(address + 32784, 32, Event::WriteBack);
+    expected[32784..32816].fill(0xde);
+    ram.fill(0x99);
+    verify(&expected, None);
+
     // Submit while writers are still live. The first batch is deterministic,
     // then later submissions race the remaining announcements.
     const WORKERS: usize = 8;
@@ -149,6 +170,7 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
         submit();
         phase.wait();
         while finished.load(Ordering::Acquire) != WORKERS {
+            crate::host::prepare_heap();
             if queued() { submit(); } else { std::thread::yield_now(); }
         }
     });
