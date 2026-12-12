@@ -2,6 +2,8 @@
 
 If you pronounce this account and repo correctly, you're totally a bot.
 
+I run Windows + AMD, good luck everyone else. Might work, might not.
+
 ## Running
 
 1. Download `delphinium-x64.zip` from [Releases](../../releases) and unzip it.
