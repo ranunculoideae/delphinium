@@ -1,5 +1,5 @@
-//! Host copies of memory the GPU owns
-//! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! Host copies of title memory and their hashes
+//! placed in heaps shared by many (`crate::shadow`).
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
@@ -239,23 +239,31 @@ fn place_in<H: Clone>(
     out
 }
 
-static SLABS: [Mutex<Slabs<ID3D12Heap>>; 2] = [
-    Mutex::new(Slabs { counts: &COUNTS, now: None, creating: false }),
-    Mutex::new(Slabs { counts: &COUNTS, now: None, creating: false }),
-];
-static READY: [Condvar; 2] = [const { Condvar::new() }; 2];
+/// Keep long-lived mirrors and hashes separate from both classes of GPU-owned copies.
+#[derive(Clone, Copy)]
+pub(crate) enum Class {
+    Alias,
+    Taken,
+    Copy,
+}
+
+pub(crate) type CopyBuffer = (ID3D12Resource, Option<Placed>);
+
+static SLABS: [Mutex<Slabs<ID3D12Heap>>; 3] =
+    [const { Mutex::new(Slabs { counts: &COUNTS, now: None, creating: false }) }; 3];
+static READY: [Condvar; 3] = [const { Condvar::new() }; 3];
 
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
-pub(crate) fn place(size: u64, taken: bool) -> Option<(ID3D12Heap, u64, Placed)> {
-    let class = usize::from(taken);
-    place_in(&SLABS[class], &READY[class], size, make, |old| {
+pub(crate) fn place(size: u64, class: Class) -> Option<(ID3D12Heap, u64, Placed)> {
+    let index = class as usize;
+    place_in(&SLABS[index], &READY[index], size, || make(class), |old| {
         crate::host::reap_now(0, old);
     })
 }
 
-fn make() -> Option<ID3D12Heap> {
+fn make(class: Class) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
@@ -276,8 +284,11 @@ fn make() -> Option<ID3D12Heap> {
         });
         return None;
     };
+    if matches!(class, Class::Copy) {
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+    }
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::host::name(&heap, || "host copies of title memory".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,

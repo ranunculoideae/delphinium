@@ -962,7 +962,6 @@ mod created;
 pub(crate) use created::{GraphicsStates, ListedShaders, visit_listed};
 pub(crate) mod host;
 mod make;
-pub(crate) use make::dispositions;
 mod manifest;
 pub(crate) mod samplers;
 

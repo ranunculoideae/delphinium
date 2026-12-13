@@ -194,7 +194,7 @@ struct Card {
     /// started, in the card's memory too: made once when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: std::sync::OnceLock<ID3D12Resource>,
+    before: std::sync::OnceLock<crate::ownedslab::CopyBuffer>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<memmap::uploads::ReportedWrites>,
@@ -337,7 +337,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy. Managed buffer objects may be smaller than [`CARD_LEAST`].
 /// The size stays below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64, managed: bool) -> Option<ID3D12Resource> {
+fn card_for(size: u64, managed: bool) -> Option<crate::ownedslab::CopyBuffer> {
     if (size < CARD_LEAST && !managed) || size >= 1 << 30 {
         return None;
     }
@@ -360,7 +360,7 @@ fn card_for(size: u64, managed: bool) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
+    let buffer = host.copy_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -2002,7 +2002,9 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
-        let pooled = crate::ownedslab::place(size, taken).and_then(|(heap, offset, placed)| {
+        use crate::ownedslab::Class;
+        let class = if taken { Class::Taken } else { Class::Alias };
+        let pooled = crate::ownedslab::place(size, class).and_then(|(heap, offset, placed)| {
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::ownedslab::hold(buffer, &heap))?;
@@ -2175,13 +2177,14 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let (buffer, slab) = host()?.copy_buffer(size)?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -3131,7 +3134,7 @@ impl Shadow {
     /// made yet, and their size.
     pub(crate) fn card_state(&self) -> Option<(Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        Some((card.before.get(), card.size))
+        Some((card.before.get().map(|b| &b.0), card.size))
     }
 
     /// Choose the upload source at submission. A scoped writer can protect
@@ -3165,7 +3168,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<crate::ownedslab::CopyBuffer>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -4755,7 +4758,7 @@ fn mirror_with_section(start: u64, len: u64, section: Option<SectionUpload>) -> 
         s.span.importable(&h.device)
     });
     let mut private = if direct { None } else { Some(make_private()?) };
-    let (buffer, data, card) = if let Some(on_card) = card_for(size, section.is_some()) {
+    let (buffer, data, card, slab) = if let Some((on_card, slab)) = card_for(size, section.is_some()) {
         crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
         let staging = std::sync::OnceLock::new();
         let mut data = std::ptr::null_mut();
@@ -4774,11 +4777,11 @@ fn mirror_with_section(start: u64, len: u64, section: Option<SectionUpload>) -> 
             sent: Mutex::default(),
             size,
         };
-        (on_card, data, Some(card))
+        (on_card, data, Some(card), slab)
     } else {
         let (buffer, data) = private.or_else(make_private)?;
         crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-        (buffer, data, None)
+        (buffer, data, None, None)
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4792,6 +4795,7 @@ fn mirror_with_section(start: u64, len: u64, section: Option<SectionUpload>) -> 
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
+    shadow.slab = slab;
     shadow.card = card;
     Some(shadow)
 }

@@ -1199,7 +1199,6 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
-            crate::hostmem::trace::start(&host);
             Some(host)
         }
         Err(e) => {
@@ -7724,8 +7723,8 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in back.iter().filter(|(s, _)| s.carded()) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
-                name(&before, || "title buffer on the card, hashes of its pieces".into());
+                let before = self.copy_buffer(crate::shadow::card_hash_bytes(size))?;
+                name(&before.0, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
                 whole.push(shadow.clone());
@@ -12822,7 +12821,6 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
-        crate::hostmem::trace::mark(when, own[1], shared[1]);
         tracing::debug!(
             "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be \
              reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be \
@@ -13071,19 +13069,8 @@ impl Host {
         }
     }
 
-    /// A device-local buffer shaders may write (unordered access) and indirect
-    /// execution may read, starting in the common state, counted in `pool`
-    /// (`crate::hostmem`).
-    #[track_caller]
-    pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
-        crate::made::at("card buffer", size);
-        MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
+    fn uav_desc(size: u64) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
             Height: 1,
@@ -13096,7 +13083,44 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
+        }
+    }
+
+    /// Small committed buffers can cost 256 KiB each. Use fresh, zeroed ranges
+    /// and preserve the COMMON initial state used by the copy and hash passes.
+    pub(crate) fn copy_buffer(&self, size: u64) -> Option<crate::ownedslab::CopyBuffer> {
+        use crate::ownedslab::{self, Class};
+        if !size.is_multiple_of(256 << 10)
+            && let Some((heap, offset, placed)) = ownedslab::place(size, Class::Copy)
+        {
+            let mut buffer = None;
+            // SAFETY: this aligned range has never been used. The resource holds
+            // its heap even if a command list keeps it longer than the shadow.
+            let result = unsafe {
+                self.device.CreatePlacedResource(
+                    &heap, offset, &Self::uav_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer,
+                )
+            };
+            if result.is_ok() && let Some(b) = buffer.filter(|b| ownedslab::hold(b, &heap)) {
+                return Some((b, Some(placed)));
+            }
+        }
+        self.uav_buffer(Pool::Copies, size).map(|b| (b, None))
+    }
+
+    /// A device-local buffer shaders may write (unordered access) and indirect
+    /// execution may read, starting in the common state, counted in `pool`
+    /// (`crate::hostmem`).
+    #[track_caller]
+    pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
         };
+        let desc = Self::uav_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {

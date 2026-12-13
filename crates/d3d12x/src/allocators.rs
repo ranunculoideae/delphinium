@@ -293,11 +293,6 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
-
-pub(crate) fn alive() -> u64 {
-    COUNTS[ALIVE].load(Relaxed)
-}
-
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
