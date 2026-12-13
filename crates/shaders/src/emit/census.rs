@@ -696,13 +696,16 @@ mod lowered_tests {
         assert_eq!(legacy, plain + 5);
     }
 
-    /// A legacy product is guarded for its factors alone: one whose destination held a
-    /// reciprocal (an old value the IR reads, kept where EXEC is off) is the plain product.
+    /// A legacy product of two factors that are finite whatever the program reads (here
+    /// converted integers) is the plain product, whatever its destination held (a
+    /// reciprocal, an old value the IR reads, kept where EXEC is off).
     #[test]
-    fn a_legacy_product_is_guarded_for_its_factors_alone() {
-        // v_rcp_f32 v0, v1; v_mul_legacy_f32 v0, v2, v3 (or v_mul_f32)
+    fn a_legacy_product_of_finite_factors_is_the_plain_product() {
+        // v_rcp_f32 v0, v1; v_cvt_f32_u32 v2, v2; v_cvt_f32_u32 v3, v3;
+        // v_mul_legacy_f32 v0, v2, v3 (or v_mul_f32)
         let rcp = 0x7E00_0000 | 0x2A << 9 | (256 + 1);
-        let [legacy, plain] = [0x07, 0x08].map(|op| lowered(&[rcp, op << 25 | 3 << 9 | (256 + 2)], [64, 1, 1]).instructions);
+        let convert = |r: u32| 0x7E00_0000 | r << 17 | 0x06 << 9 | (256 + r);
+        let [legacy, plain] = [0x07, 0x08].map(|op| lowered(&[rcp, convert(2), convert(3), op << 25 | 3 << 9 | (256 + 2)], [64, 1, 1]).instructions);
         assert_eq!(legacy, plain);
     }
 
@@ -717,19 +720,38 @@ mod lowered_tests {
         assert_eq!(legacy, plain);
     }
 
-    /// A reciprocal of `max(x, k)`, `k` a positive constant, is no infinity by its making:
-    /// a legacy product of it is the plain product.
+    /// A reciprocal of `max(x, k)`, `k` a positive constant, is finite whatever `x` is (a
+    /// NaN gives `k`, an infinity 0): of a legacy product of it and a float read as it is,
+    /// only it is tested for zero, one compare and a select.
     #[test]
-    fn a_legacy_product_of_a_floored_reciprocal_is_the_plain_product() {
+    fn a_legacy_product_of_a_floored_reciprocal_tests_it_alone() {
         // v_max_f32 v1, 1.0, v0; v_rcp_f32 v2, v1; v_mul_legacy_f32 v0, v2, v3 (or v_mul_f32)
         let (max, rcp) = (0x10 << 25 | 1 << 17 | 242, 0x7E00_0000 | 2 << 17 | 0x2A << 9 | (256 + 1));
         let [legacy, plain] = [0x07, 0x08].map(|op| lowered(&[max, rcp, op << 25 | 3 << 9 | (256 + 2)], [64, 1, 1]).instructions);
+        assert_eq!(legacy, plain + 2);
+    }
+
+    /// A reciprocal root of the square of a converted integer plus one is a finite number
+    /// away from zero whatever the program reads: a legacy product of it is the plain
+    /// product. Of a float read as it is (a NaN or an infinity may come in), the rule stays.
+    #[test]
+    fn a_legacy_product_of_a_root_away_from_zero_is_the_plain_product() {
+        // [v_cvt_f32_u32 v0, v0]; v_mul_f32 v1, v0, v0; v_add_f32 v1, 1.0, v1;
+        // v_rsq_f32 v2, v1; v_mul_legacy_f32 v0, v2, v3 (or v_mul_f32)
+        let convert = 0x7E00_0000 | 0x06 << 9 | 256;
+        let rest = [0x08 << 25 | 1 << 17 | 256, 0x03 << 25 | 1 << 17 | 1 << 9 | 242, 0x7E00_0000 | 2 << 17 | 0x2E << 9 | (256 + 1)];
+        let product = |body: &[u32]| {
+            [0x07, 0x08].map(|op| lowered(&[body, &rest, &[op << 25 | 3 << 9 | (256 + 2)]].concat(), [64, 1, 1]).instructions)
+        };
+        let [legacy, plain] = product(&[convert]);
         assert_eq!(legacy, plain);
+        let [legacy, plain] = product(&[]);
+        assert!(legacy > plain);
     }
 
     /// A legacy product by a normal constant, an inline float or a literal (a gamma's 1/2.2
     /// beside a logarithm), is the plain product: they differ only in a zero's sign. By a
-    /// zero or a denormal constant the rule stays.
+    /// denormal constant the rule stays; by zero the product is +0 whatever the other is.
     #[test]
     fn a_legacy_product_by_a_normal_constant_is_the_plain_product() {
         // v_log_f32 v5, v0; v_mul_legacy_f32 v0, <src0>, v5 (or v_mul_f32), a literal after
@@ -740,9 +762,9 @@ mod lowered_tests {
         // 0.5 inline, then 1/2.2
         assert_eq!(product(0x07, 240, &[]), product(0x08, 240, &[]));
         assert_eq!(product(0x07, 255, &[0x3EE8_BA2F]), product(0x08, 255, &[0x3EE8_BA2F]));
-        for k in [0, 1] {
-            assert!(product(0x07, 255, &[k]) > product(0x08, 255, &[k]));
-        }
+        // by a denormal the rule stays; by zero the product is +0
+        assert!(product(0x07, 255, &[1]) > product(0x08, 255, &[1]));
+        assert!(product(0x07, 255, &[0]) < product(0x08, 255, &[0]));
     }
 
     /// A table entry at a constant place past those user data holds (48 entries before it,

@@ -6,13 +6,6 @@
 // a pixel is not monotonic (the signs of its two steps sum to 0) the pixel becomes (2c + l + r) / 4.
 // The console's sign sums are integers converted to float and compared with 1e-6: the same as == 0.
 
-// The including file includes ../replace/view_heap_layout.hlsli first (the build looks for that line in it).
-
-uint slot(uint word) { return min(word, NULL_SLOT); }
-// A CBV-kind constant view: placed in the heap view when its top bit is set, at w << 4, else slot w at 0.
-uint cbv_slot(uint w) { return min(select((w >> 31) != 0, HEAP_VIEW_SLOT, w), NULL_SLOT); }
-uint cbv_base(uint w) { return select((w >> 31) != 0, w << 4, 0u); }
-
 static const uint SIDE = 20;
 groupshared float tile[SIDE * SIDE];
 

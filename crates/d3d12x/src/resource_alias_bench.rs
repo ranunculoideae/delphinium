@@ -54,7 +54,7 @@ fn make_texture(w: u32, h: u32, format: u32, flags: u32) -> Box<Resource> {
     if flags != 0 {
         return obj;
     }
-    let (native, _) = host_texture(&desc, common, std::ptr::null(), &[], 0).unwrap();
+    let (native, _) = host_texture(&desc, common, std::ptr::null(), &[]).unwrap();
     assert_eq!(unsafe { native.GetDesc() }.Format.0 as u32, format);
     let _ = obj
         .host
@@ -207,7 +207,6 @@ fn bench(host: &Host, timer: &mut Timer, w: u32, h: u32) {
         crate::barriers::LAYOUT_COMMON,
         std::ptr::null(),
         &[],
-        0,
     )
     .unwrap();
     println!(

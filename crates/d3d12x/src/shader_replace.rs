@@ -808,11 +808,6 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
 }
 
-/// The first of the dwords a `.user` file names that the translation's user data does not have.
-fn unmet<'a>(user: &'a str, data: &[shaders::emit::UserData]) -> Option<&'a str> {
-    user.split_whitespace().find(|w| !data.iter().any(|u| u.word() == *w))
-}
-
 /// The root signature dwords a stage with interface `host` takes alone
 /// (`crate::pipeline::host::root_dwords`), when past the 64 a root signature has.
 fn past_root(host: &HostShader) -> Option<u32> {
@@ -1032,7 +1027,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, container: &[u8]) -
         );
         return None;
     }
-    if let Some(word) = file.user.as_deref().and_then(|u| unmet(u, &with.user_data)) {
+    if let Some(word) = file.user.as_deref().and_then(|u| shaders::emit::unmet(u, &with.user_data)) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -1350,8 +1345,8 @@ mod tests {
     fn a_file_naming_user_data_the_translation_places_elsewhere_is_refused() {
         let word = |index, dword| shaders::emit::UserData { index, slot: 1, root: shaders::RootType::Other(0x10a), dword };
         let data = [word(8, 16), word(9, 0)];
-        assert_eq!(super::unmet("8:1/Other(266)/16 9:1/Other(266)/0", &data), None);
-        assert_eq!(super::unmet("8:1/Other(266)/0 9:1/Other(266)/16", &data), Some("8:1/Other(266)/0"));
+        assert_eq!(shaders::emit::unmet("8:1/Other(266)/16 9:1/Other(266)/0", &data), None);
+        assert_eq!(shaders::emit::unmet("8:1/Other(266)/0 9:1/Other(266)/16", &data), Some("8:1/Other(266)/0"));
     }
 
     #[test]

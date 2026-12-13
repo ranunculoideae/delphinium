@@ -29,6 +29,15 @@ pub type Sampler = Box<dyn FnMut(&interp::Sample, &[u8]) -> Result<Vec<[f32; 4]>
 /// again and again).
 static SAMPLER: Mutex<Option<(Sampler, u64, HashMap<[u8; 32], Vec<[f32; 4]>>)>> = Mutex::new(None);
 
+/// When the process's sampler stops answering what it has not answered before ([`until`]).
+static UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Makes the process's sampler refuse, from `t` on, what it has not answered before (the
+/// fuzz's time, which a copy's samples would pass by hours in a loop of them); `None`: never.
+pub fn until(t: Option<std::time::Instant>) {
+    *UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = t;
+}
+
 /// Makes `sampler` the process's, or with `None` takes it away.
 pub fn set(sampler: Option<Sampler>) {
     *SAMPLER.lock().unwrap_or_else(|e| e.into_inner()) = sampler.map(|s| (s, 0, HashMap::new()));
@@ -58,6 +67,9 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
     let key = *h.finalize().as_bytes();
     if let Some(v) = known.get(&key) {
         return Some(Ok(v.clone()));
+    }
+    if UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() >= t) {
+        return Some(Err("the sampler's time is up".to_owned()));
     }
     let v = sampler(s, image);
     if let Ok(v) = &v {
@@ -141,4 +153,27 @@ pub fn on(warp: bool) -> Sampler {
         let float = |b: &[u8]| f32::from_le_bytes(b.try_into().expect("4 bytes"));
         Ok(out[2].chunks(16).take(s.lanes.len()).map(|c| [0, 1, 2, 3].map(|k| float(&c[4 * k..4 * k + 4]))).collect())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past [`until`]'s time the sampler refuses what it has not answered before, but
+    /// what it has it answers still; with `None`, it answers.
+    #[test]
+    fn past_its_time_the_sampler_refuses_new_samples_only() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set(Some(Box::new(|s: &interp::Sample, _: &[u8]| Ok(s.lanes.iter().map(|l| [l.at[0]; 4]).collect()))));
+        let ask = |x: f32| sample(&interp::Sample { lanes: vec![interp::SampleLane { at: [x; 3], ..Default::default() }], ..Default::default() }, &[]);
+        assert_eq!(ask(1.0), Some(Ok(vec![[1.0; 4]])));
+        until(Some(std::time::Instant::now()));
+        let (old, new) = (ask(1.0), ask(2.0));
+        until(None);
+        let again = ask(2.0);
+        set(None);
+        assert_eq!(old, Some(Ok(vec![[1.0; 4]])));
+        assert!(matches!(new, Some(Err(_))), "{new:?}");
+        assert_eq!(again, Some(Ok(vec![[2.0; 4]])));
+    }
 }

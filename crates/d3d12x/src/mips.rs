@@ -519,9 +519,9 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 /// Fast-path flag for [`OPS`]: set under `OPS` when ops are queued and cleared
 /// under `OPS` when drained by [`take`].
 static HAS_OPS: AtomicBool = AtomicBool::new(false);
-/// Fast-path flags for [`submission`]: `HAS_KEPT` tracks whether `Store::kept`
-/// is non-empty, and `TRIMMED_FRAME` tracks the last frame `Store::trim` ran.
-static HAS_KEPT: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirrors for [`kept_bytes`] and [`submission`]: `KEPT_BYTES` mirrors
+/// `Store::kept_bytes`, and `TRIMMED_FRAME` tracks the last frame `Store::trim` ran.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
@@ -723,6 +723,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -756,8 +758,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false },
@@ -1260,7 +1260,8 @@ fn detile(
         };
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
-        total += n;
+        // detile_into forms a slice including the last row’s pitch padding.
+        total += n.max(u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
     if parts.is_empty() {
@@ -1401,13 +1402,17 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
+                #[cfg(feature = "diagnostics")]
                 let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                             }
                             _ => lacking += 1,
                         }
@@ -1418,6 +1423,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 add(CARD_COPIES, subresources.len() as u64);
+                #[cfg(feature = "diagnostics")]
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
                     crate::texevents::precreate(&hosted);
@@ -1553,10 +1559,8 @@ impl Store {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
-            if self.kept.is_empty() {
-                HAS_KEPT.store(false, Relaxed);
-            }
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, Ordering::Release);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1577,10 +1581,8 @@ impl Store {
                 return false;
             }
             self.kept.remove(&s.since);
-            if self.kept.is_empty() {
-                HAS_KEPT.store(false, Relaxed);
-            }
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, Ordering::Release);
             add(SUPERSEDED, 1);
         }
         if let Some(prev) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0 }) {
@@ -1607,8 +1609,8 @@ impl Store {
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
-        HAS_KEPT.store(true, Ordering::Release);
         self.kept_bytes += bytes;
+        KEPT_BYTES.store(self.kept_bytes, Ordering::Release);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1667,11 +1669,9 @@ impl Store {
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        if self.kept.is_empty() {
-            HAS_KEPT.store(false, Relaxed);
-        }
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        KEPT_BYTES.store(self.kept_bytes, Ordering::Release);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         self.evicted.push(s.hosted);
         add(DROPPED, 1);
@@ -1742,21 +1742,15 @@ mod kept_limit_tests {
     }
 }
 
-/// The bytes of the kept textures (`crate::hostmem`'s line), under the
-/// handles' lock.
+/// The bytes of the kept textures (lock-free mirror of `Store::kept_bytes`).
 pub(crate) fn kept_bytes() -> u64 {
-    with_mips(|m| m.store.kept_bytes)
-}
-
-/// Sample the cache without making the overlay wait for a streaming job.
-pub(crate) fn try_kept_bytes() -> Option<u64> {
-    Some(MIPS.try_lock().ok()?.as_ref().map_or(0, |m| m.store.kept_bytes))
+    KEPT_BYTES.load(Ordering::Acquire)
 }
 
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    if !HAS_KEPT.load(Ordering::Acquire) {
+    if KEPT_BYTES.load(Ordering::Acquire) == 0 {
         return;
     }
     let frame = crate::frame::current();
@@ -1765,9 +1759,6 @@ pub(crate) fn submission() {
     }
     with_mips(|m| {
         m.store.trim();
-        if m.store.kept.is_empty() {
-            HAS_KEPT.store(false, Relaxed);
-        }
         if m.store.looked == Some(frame) {
             TRIMMED_FRAME.store(frame, Ordering::Release);
         }
@@ -2565,6 +2556,7 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
+#[cfg(feature = "diagnostics")]
 const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;

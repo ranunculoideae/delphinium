@@ -25,7 +25,6 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
-mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -35,6 +34,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod mip_sim;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;

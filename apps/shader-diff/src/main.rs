@@ -232,9 +232,10 @@ struct Options {
     /// Judge, in place of each pixel program, the program exporting a VGPR to target 0
     /// after the instruction at each of these byte offsets of its code (hex, `,`-separated)
     /// and ending there ([`probed`]): `OFFSET` the instruction's first VGPR result,
-    /// `OFFSET:vN` VGPR N. A verdict a probe, keyed `<key>@<offset>`: where the translation
-    /// first parts from the reference, along the instructions that feed a result that
-    /// differs.
+    /// `OFFSET:vN` VGPR N. Of another program, `OFFSET:vN` a store, which then stores VGPR N
+    /// from there in place of its data. A verdict a probe, keyed `<key>@<offset>`: where the
+    /// translation first parts from the reference, along the instructions that feed a
+    /// result that differs.
     #[arg(long, value_name = "OFFSETS")]
     probe: Option<String>,
     /// With `--probe`: compare only this pixel (its index in the stream), bit for bit, and
@@ -248,61 +249,16 @@ struct Options {
 /// if `None`) to each channel of target 0, the program's only target
 /// ([`shaders::emit::container`]'s signature in place of its own), by the lanes on there.
 /// Every instruction stays, so the program takes the same views, and its worlds are the
-/// program's: what a lane holds in `reg` past `at` is what its pixel shows. A program of
-/// more exports than one has no probe.
+/// program's: what a lane holds in `reg` past `at` is what its pixel shows. Each of the
+/// program's exports is then of no target. Of another program, the store at `at` storing
+/// VGPR `reg` (and those after it, as many as it stores) in place of its data.
 fn probed(bytes: &[u8], at: usize, reg: Option<u8>) -> Result<Vec<u8>, String> {
     use shaders::emit::container::{self, SigElement};
     let c = shaders::Container::parse(bytes).map_err(|e| e.to_string())?;
     let native = shaders::emit::translated_program(&c).map_err(|e| e.to_string())?;
-    if native.stage != shaders::HwStage::Ps {
-        return Err("a probe of a program not a pixel program".to_owned());
-    }
+    let pixel = native.stage == shaders::HwStage::Ps;
     let dxil = c.part(shaders::FourCC::DXIL).ok_or("no DXIL part")?;
-    let insts = shaders::gfx10::decode(&native.code).map_err(|e| format!("{e:?}"))?;
-    let exports: Vec<_> = insts.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("exp"))).collect();
-    let [last] = exports[..] else {
-        return Err(format!("a probe of a program of {} exports", exports.len()));
-    };
-    let k = insts.iter().position(|i| i.offset == at).ok_or_else(|| format!("no instruction at {at:#x}"))?;
-    let reg = match reg {
-        Some(r) => r,
-        // The first operand, where it is a VGPR (`v12`, `v[2:5]`).
-        None => {
-            let text = insts[k].text(native.wave64);
-            let first = text.split_whitespace().nth(1).unwrap_or("");
-            let digits: String = first.strip_prefix("v[").or_else(|| first.strip_prefix('v')).unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
-            digits.parse().map_err(|_| format!("no VGPR result at {at:#x}: {text}"))?
-        }
-    };
-    let next = &insts[k + 1];
-    if next.name().is_some_and(|n| n.contains("branch") || n.starts_with("s_getpc") || n.starts_with("s_setpc") || n.starts_with("s_swappc")) {
-        return Err(format!("a probe before a jump at {:#x}", next.offset));
-    }
-    // Past the program's end, where the code has room: a wave with a lane on exports there
-    // and ends, else runs `next` and goes back (the program as it was, so the worlds are
-    // its own) to the program's export, now of no target: a lane off at the probe shows
-    // nothing.
-    let (n, room) = (next.words.len(), native.code.len());
-    let t = insts.iter().find(|i| i.offset > last.offset && i.name() == Some("s_endpgm")).ok_or("no s_endpgm after the export")?.offset + 4;
-    if t + 4 * (n + 5) > room {
-        return Err(format!("no room past the program's end ({} bytes)", room - t));
-    }
-    let sopp = |from: usize, to: usize, op: u32| 0xBF80_0000 | op << 16 | ((to as i64 - from as i64 - 4) / 4) as u32 & 0xFFFF;
-    let (vm, back) = (last.words[0] & 1 << 12, t + 16);
-    let mut code = native.code.clone();
-    code[last.offset..last.offset + 8].copy_from_slice(&[0xF800_0000 | 9 << 4 | 1 << 11 | vm, 0].map(u32::to_le_bytes).concat());
-    code.copy_within(next.offset..next.offset + 4 * n, back);
-    let mut put = |offset: usize, word: u32| code[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
-    put(next.offset, sopp(next.offset, t, 2));
-    for d in 1..n {
-        put(next.offset + 4 * d, 0xBF80_0000);
-    }
-    put(t, sopp(t, back, 8)); // s_cbranch_execz
-    // exp mrt0 vR, vR, vR, vR done, the valid mask bit as the program's; s_endpgm.
-    put(t + 4, 0xF800_0000 | 0xF | 1 << 11 | vm);
-    put(t + 8, u32::from_le_bytes([reg; 4]));
-    put(t + 12, 0xBF81_0000);
-    put(back + 4 * n, sopp(back + 4 * n, next.offset + 4 * n, 2));
+    let code = if pixel { probe_code(&native, at, reg)? } else { store_probe(&native, at, reg.ok_or("a probe of a store names its VGPR")?)? };
     // The part with the native blob that holds the code in its place, packed anew (stored,
     // uncompressed) after the part's end, its XDAT entry (`shaders::native`) moved there.
     let word = |at: usize| u32::from_le_bytes(dxil.data[at..at + 4].try_into().expect("4")) as usize;
@@ -343,11 +299,75 @@ fn probed(bytes: &[u8], at: usize, reg: Option<u8>) -> Result<Vec<u8>, String> {
         .iter()
         .map(|p| match &p.fourcc.0 {
             b"DXIL" => (&p.fourcc.0, &data[..]),
-            b"OSG1" => (&p.fourcc.0, &osg1[..]),
+            b"OSG1" if pixel => (&p.fourcc.0, &osg1[..]),
             _ => (&p.fourcc.0, p.data),
         })
         .collect();
     Ok(container::build(&parts))
+}
+
+/// [`probed`]'s code of `native`, not a pixel program's: the buffer or global store at `at`
+/// storing from VGPR `reg` on (its data field, bits 8-15 of its second word).
+fn store_probe(native: &shaders::NativeProgram, at: usize, reg: u8) -> Result<Vec<u8>, String> {
+    let insts = shaders::gfx10::decode(&native.code).map_err(|e| format!("{e:?}"))?;
+    let store = insts.iter().find(|i| i.offset == at).ok_or_else(|| format!("no instruction at {at:#x}"))?;
+    use shaders::gfx10::Encoding;
+    if !matches!(store.encoding, Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global) || !store.name().is_some_and(|n| n.contains("_store_")) {
+        return Err(format!("a probe of {}, not a store", store.text(native.wave64)));
+    }
+    let mut code = native.code.clone();
+    code[at + 5] = reg;
+    Ok(code)
+}
+
+/// [`probed`]'s pixel code of `native`.
+fn probe_code(native: &shaders::NativeProgram, at: usize, reg: Option<u8>) -> Result<Vec<u8>, String> {
+    let insts = shaders::gfx10::decode(&native.code).map_err(|e| format!("{e:?}"))?;
+    let exports: Vec<_> = insts.iter().filter(|i| i.name().is_some_and(|n| n.starts_with("exp"))).collect();
+    let last = exports.last().ok_or("a probe of a program of no export")?;
+    let k = insts.iter().position(|i| i.offset == at).ok_or_else(|| format!("no instruction at {at:#x}"))?;
+    let reg = match reg {
+        Some(r) => r,
+        // The first operand, where it is a VGPR (`v12`, `v[2:5]`).
+        None => {
+            let text = insts[k].text(native.wave64);
+            let first = text.split_whitespace().nth(1).unwrap_or("");
+            let digits: String = first.strip_prefix("v[").or_else(|| first.strip_prefix('v')).unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().map_err(|_| format!("no VGPR result at {at:#x}: {text}"))?
+        }
+    };
+    let next = &insts[k + 1];
+    if next.name().is_some_and(|n| n.contains("branch") || n.starts_with("s_getpc") || n.starts_with("s_setpc") || n.starts_with("s_swappc")) {
+        return Err(format!("a probe before a jump at {:#x}", next.offset));
+    }
+    // Past the program's end, where the code has room: a wave with a lane on exports there
+    // and ends, else runs `next` and goes back (the program as it was, so the worlds are
+    // its own) to the program's export, now of no target: a lane off at the probe shows
+    // nothing.
+    let (n, room) = (next.words.len(), native.code.len());
+    let t = insts.iter().find(|i| i.offset > last.offset && i.name() == Some("s_endpgm")).ok_or("no s_endpgm after the export")?.offset + 4;
+    if t + 4 * (n + 5) > room {
+        return Err(format!("no room past the program's end ({} bytes)", room - t));
+    }
+    let sopp = |from: usize, to: usize, op: u32| 0xBF80_0000 | op << 16 | ((to as i64 - from as i64 - 4) / 4) as u32 & 0xFFFF;
+    let (vm, back) = (last.words[0] & 1 << 12, t + 16);
+    let mut code = native.code.clone();
+    for e in &exports {
+        code[e.offset..e.offset + 8].copy_from_slice(&[0xF800_0000 | 9 << 4 | e.words[0] & 3 << 11, 0].map(u32::to_le_bytes).concat());
+    }
+    code.copy_within(next.offset..next.offset + 4 * n, back);
+    let mut put = |offset: usize, word: u32| code[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    put(next.offset, sopp(next.offset, t, 2));
+    for d in 1..n {
+        put(next.offset + 4 * d, 0xBF80_0000);
+    }
+    put(t, sopp(t, back, 8)); // s_cbranch_execz
+    // exp mrt0 vR, vR, vR, vR done, the valid mask bit as the program's; s_endpgm.
+    put(t + 4, 0xF800_0000 | 0xF | 1 << 11 | vm);
+    put(t + 8, u32::from_le_bytes([reg; 4]));
+    put(t + 12, 0xBF81_0000);
+    put(back + 4 * n, sopp(back + 4 * n, next.offset + 4 * n, 2));
+    Ok(code)
 }
 
 /// `--fuzz`, for the runs of this process.
@@ -393,6 +413,9 @@ fn verdict(mut p: diff::Prepared, hosts: &[Host]) -> Verdict {
     };
     let user = std::fs::read_to_string(path.with_extension("user")).ok();
     as_the_layer_runs(&p.native, &mut p.shader, user.as_deref());
+    if let Some(word) = user.as_deref().and_then(|u| shaders::emit::unmet(u, &p.shader.user_data)) {
+        return Verdict::HostFailed(format!("the replacement reads user data {word}, which the translation does not place there (the layer refuses it)"));
+    }
     if *versus {
         let draw = p.shape.draw.as_ref();
         let translated = match diff::host::pipeline(&hosts[0], &p.shader, draw) {
@@ -466,6 +489,7 @@ impl Outcome {
                 | "equal-but-append-order"
                 | "no-coverage"
                 | "differs"
+                | "loop-cut"
                 | "unfused"
                 | "legacy-products"
                 | "narrowed"
@@ -1040,11 +1064,11 @@ fn summary(all: &[(String, String, Outcome)], resumed: usize) {
     }
     println!("\n{} programs ({resumed} from the results file before this run):", all.len());
     for kind in
-        ["equal", "equal-within-approximations", "equal-but-zero-signs", "equal-but-append-order", "no-coverage", "unfused", "legacy-products", "narrowed", "nan-pick", "regrouped", "fusion-sensitive", "differs", "host-nondeterministic", "failed", "host-failed", "hangs-on-warp", "hangs-on-card", "unsupported", "skipped"]
+        ["equal", "equal-within-approximations", "equal-but-zero-signs", "equal-but-append-order", "no-coverage", "unfused", "legacy-products", "narrowed", "nan-pick", "regrouped", "fusion-sensitive", "differs", "loop-cut", "host-nondeterministic", "failed", "host-failed", "hangs-on-warp", "hangs-on-card", "unsupported", "skipped"]
     {
         println!("  {:>6} {kind}", counts.get(kind).copied().unwrap_or(0));
     }
-    for kind in ["differs", "fusion-sensitive", "host-nondeterministic", "failed", "host-failed", "hangs-on-warp", "hangs-on-card"] {
+    for kind in ["differs", "loop-cut", "fusion-sensitive", "host-nondeterministic", "failed", "host-failed", "hangs-on-warp", "hangs-on-card"] {
         for (key, name, o) in all.iter().filter(|a| a.2.kind == kind) {
             println!("  {kind}: {name} #{key}: {}", o.detail);
         }
@@ -1074,6 +1098,42 @@ mod tests {
         assert_eq!(outcome(&equal(0)).kind, "equal");
         assert_eq!(outcome(&equal(1)).kind, "equal-within-approximations");
         assert!(outcome(&equal(1)).ran());
+    }
+
+    /// A probe of a program of two exports (mrt0, then mrt1 done) after its `v_mov_b32 v1, v0`:
+    /// both its exports then of no target, keeping their done and valid mask bits, and the
+    /// probe's export of v1 to target 0 past its end.
+    #[test]
+    fn a_probe_of_a_program_of_two_exports_exports_its_register_alone() {
+        use shaders::native::{NativeProgram, StageIo};
+        let exp = |target: u32, done: u32, srcs: u32| [0xF800_0000 | 0xF | target << 4 | done * (3 << 11), srcs];
+        let mut words = vec![0x7E02_0300]; // v_mov_b32 v1, v0
+        words.extend(exp(0, 0, 0x0302_0100));
+        words.extend(exp(1, 1, 0x0101_0101));
+        words.extend([0xBF81_0000; 1].into_iter().chain([0xBF80_0000; 8])); // s_endpgm, s_nop
+        let io = StageIo::Ps { inputs: Vec::new(), input_addr: 0, db_shader_control: 0, patches: Vec::new() };
+        let native = NativeProgram { stage: shaders::HwStage::Ps, wave64: false, vgprs: 8, layout: Vec::new(), used: Vec::new(), io, code: words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let code = probe_code(&native, 0, None).expect("a probe");
+        let word = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().expect("4"));
+        // The second export in its place; past the end (at 24) the probe's, then the first,
+        // the instruction after the probe, moved there.
+        let exports: Vec<_> = (0..code.len()).step_by(4).filter(|&at| word(at) >> 26 == 0x3E).map(|at| (at, word(at), word(at + 4))).collect();
+        assert_eq!(exports, [(12, 0xF800_1890, 0), (28, 0xF800_180F, 0x0101_0101), (40, 0xF800_0090, 0)]);
+    }
+
+    /// A probe of a compute program's `buffer_store_dword v1` stores v5 in its place; of
+    /// another instruction, or without a VGPR, none.
+    #[test]
+    fn a_probe_of_a_store_stores_its_register_in_place_of_the_data() {
+        use shaders::emit::buffer_tests::gpu::{S_ENDPGM, buffer_store_dword};
+        use shaders::native::{NativeProgram, StageIo};
+        let words: Vec<u32> = [0x7E02_0300].into_iter().chain(buffer_store_dword(1, 8, 0)).chain([S_ENDPGM]).collect();
+        let io = StageIo::Cs(shaders::native::ComputeIo { rsrc2: 0, threads: [1, 1, 1] });
+        let native = NativeProgram { stage: shaders::HwStage::Cs, wave64: false, vgprs: 8, layout: Vec::new(), used: Vec::new(), io, code: words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let code = store_probe(&native, 4, 5).expect("a probe");
+        let decoded = shaders::gfx10::decode(&code).expect("code");
+        assert_eq!(decoded[1].text(false), shaders::gfx10::decode(&native.code).expect("code")[1].text(false).replacen("v1,", "v5,", 1));
+        assert!(store_probe(&native, 0, 5).is_err());
     }
 
     /// A container with only a `PSV0` part, its waves pinned to `lanes` (0: not pinned).

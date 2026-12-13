@@ -191,10 +191,10 @@ struct Card {
     /// At least one dirty range still resides in a scoped producer's RAM.
     direct_pending: AtomicBool,
     /// The card side's bytes as they were when the submission's shaders
-    /// started, in the card's memory too: made when shader writes are
+    /// started, in the card's memory too: made once when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: std::sync::OnceLock<ID3D12Resource>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<memmap::uploads::ReportedWrites>,
@@ -480,7 +480,27 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+static CARD_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_card_dirty() -> bool {
+    CARD_DIRTY.load(Ordering::Acquire)
+}
+
+pub(crate) fn dirty_card_keys(out: &mut Vec<usize>) {
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    for weak in carded.iter() {
+        if let Some(shadow) = weak.upgrade()
+            && shadow.card.as_ref().is_some_and(|c| c.has_dirty.load(Ordering::Acquire))
+        {
+            out.push(Arc::as_ptr(&shadow) as usize);
+        }
+    }
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_DIRTY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -1429,7 +1449,7 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if card.before.get().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
@@ -1751,6 +1771,7 @@ impl Shadow {
     /// a private preimage. Seed it before the first such command is submitted.
     fn needs_merge_baseline(&self) {
         if let Some(card) = &self.card
+            && !card.gpu_writable.load(Ordering::Acquire)
             && !card.gpu_writable.swap(true, Ordering::AcqRel)
             && let Some(section) = &card.section
         {
@@ -1920,7 +1941,7 @@ impl Shadow {
             pending: Mutex::default(),
             has_pending: AtomicBool::new(false),
             flights: Mutex::default(),
-            before: Mutex::default(),
+            before: Mutex::new(None),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
@@ -1984,7 +2005,7 @@ impl Shadow {
         let pooled = crate::ownedslab::place(size, taken).and_then(|(heap, offset, placed)| {
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                .filter(|buffer| crate::ownedslab::hold(buffer, &heap))?;
             slab = Some(placed);
             Some(buffer)
         });
@@ -2579,8 +2600,9 @@ impl Shadow {
             MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        let busy = if busy.len() > 1 { joined(busy) } else { busy };
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        let mut title = Vec::new();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -2600,6 +2622,12 @@ impl Shadow {
                     .map(|(page, _)| page)
                     .collect()
             };
+            if stale.is_empty() {
+                continue;
+            }
+            if title.is_empty() {
+                title.resize(PAGE, 0);
+            }
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -2896,6 +2924,7 @@ impl Shadow {
                     let copied = refresh.copy(from - start, to - start, true, |a, b| uploads.record(a, b, self.len as usize));
                     if copied > 0 {
                         card.has_dirty.store(true, Ordering::Release);
+                        CARD_DIRTY.store(true, Ordering::Release);
                     }
                     return copied;
                 }
@@ -3095,14 +3124,14 @@ impl Shadow {
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         dirty.record(from, to, self.len as usize);
         card.has_dirty.store(true, Ordering::Release);
+        CARD_DIRTY.store(true, Ordering::Release);
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_state(&self) -> Option<(Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the card side's bytes from before if
+    /// made yet, and their size.
+    pub(crate) fn card_state(&self) -> Option<(Option<&ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
-        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((before, card.size))
+        Some((card.before.get(), card.size))
     }
 
     /// Choose the upload source at submission. A scoped writer can protect
@@ -3140,15 +3169,17 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
-        let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
-        if before.is_some() {
+        if card.before.get().is_some() {
             return false;
         }
-        *before = make(card.size);
-        if before.is_some() {
+        let Some(buf) = make(card.size) else {
+            return false;
+        };
+        if card.before.set(buf).is_ok() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            return true;
         }
-        before.is_some()
+        false
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -3555,8 +3586,8 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // other change is: no find sees the new map with the old count.
         crate::descriptor::stage::changed(start, told);
     }
-    for shadow in stale {
-        crate::host::retire(shadow);
+    if !stale.is_empty() {
+        crate::host::retire_release(0, stale);
     }
     if take.is_some() {
         let windows = {
@@ -3591,8 +3622,8 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             })
             .collect()
     };
-    for shadow in gone {
-        crate::host::retire(shadow);
+    if !gone.is_empty() {
+        crate::host::retire_release(0, gone);
     }
 }
 
@@ -3714,8 +3745,9 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+    let gone: Vec<Arc<Shadow>> = gone.into_iter().flatten().collect();
+    if !gone.is_empty() {
+        crate::host::retire_release(0, gone);
     }
     any
 }
@@ -3775,6 +3807,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+        crate::host::reap_now(0, released);
     }
 }
 
@@ -4635,7 +4668,7 @@ fn lookup_span(address: u64, len: u64, end: u64) -> Option<(Arc<Shadow>, u64, u6
                 no_upload(&copy);
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
@@ -4727,7 +4760,7 @@ fn mirror_with_section(start: u64, len: u64, section: Option<SectionUpload>) -> 
             staging,
             section,
             direct_pending: AtomicBool::new(false),
-            before: Mutex::default(),
+            before: std::sync::OnceLock::new(),
             dirty: Mutex::default(),
             has_dirty: AtomicBool::new(false),
             gpu_writable: AtomicBool::new(false),

@@ -1065,7 +1065,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 .iter()
                 .zip(&read.says)
                 .map(|(texture, &(at, says, invalidates))| {
-                    (&read.copies[at], texture.sub, texture.layout[1], says, invalidates)
+                    let reset = texture.sub == WHOLE && (texture.layout[0] == LAYOUT_UNDEFINED || texture.flags & 1 != 0);
+                    (&read.copies[at], texture.sub, texture.layout[1], says, invalidates, reset)
                 }),
         );
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {

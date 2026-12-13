@@ -1122,6 +1122,37 @@ pub mod gpu {
         assert!(fused.is_empty(), "{}", fused.join("\n"));
     }
 
+    /// The card's sine and cosine of turns (`v_sin_f32`, `v_cos_f32`) are within 2^-23 of
+    /// the exact ones over 4000 turns of every size from 2^-8 to a half, both signs, as its
+    /// hardware gives them of the console's turns: the translation hands the host's sine
+    /// the turns over the f32 nearest 1/(2π), which the AMD compiler folds with its own
+    /// product by it. Turned to radians by a product by 2π, 1 in 6 came back a unit off,
+    /// twice that from the sine (vs_stars `6e750a37`). WARP's own sine is coarser.
+    #[test]
+    fn the_cards_sine_takes_the_consoles_turns() {
+        let mut x = 0x1234_5678u64;
+        let cases: Vec<[u32; 4]> = (0..4000u32)
+            .map(|k| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                [(x as u32 & 0x7F_FFFF) | (119 + (x >> 50) as u32 % 7) << 23 | (k & 1) << 31, 0, 0, 0]
+            })
+            .collect();
+        for (name, op) in [("v_sin_f32", 0x35u16), ("v_cos_f32", 0x36)] {
+            let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+            let mut far = Vec::new();
+            run_cases(&shader, &cases, |backend, [a, ..], got| {
+                let turns = f64::from(f32::from_bits(a)) * std::f64::consts::TAU;
+                let exact = if op == 0x35 { turns.sin() } else { turns.cos() };
+                if backend != "warp" && (f64::from(f32::from_bits(got)) - exact).abs() > 2f64.powi(-23) {
+                    far.push(format!("{backend}: {name} of {a:#010x} gives {got:#010x}, the exact {exact}"));
+                }
+            });
+            assert!(far.is_empty(), "{} far:\n{}", far.len(), far[..far.len().min(8)].join("\n"));
+        }
+    }
+
     /// Three compares of root constants with 0 (`v_cmp_le_f32 0, v1..v3`, in the
     /// translation three `fcmp oge` of loaded floats) joined by `s_and_b32` (`and i1`):
     /// 1 only where all three are 0 or more, as an ordered compare gives; a NaN among
@@ -2183,12 +2214,18 @@ pub mod gpu {
     /// `native` as `emit` translates it, on a host of 64-lane waves.
     #[cfg(test)]
     fn translated_for_wave64(native: &NativeProgram) -> HostShader {
+        translated_on(native, false)
+    }
+
+    /// `native` as `emit` translates it, on a host of 32-lane waves (`wave32`) or 64-lane ones.
+    #[cfg(test)]
+    fn translated_on(native: &NativeProgram, wave32: bool) -> HostShader {
         let p = crate::spill::build(native).expect("build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let io = io::raise(&p, native).expect("io::raise");
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
-        let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+        let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
         let shader = crate::emit::emit(&c, native, &p, &st, &io, &res);
         lower::TEST_HOST_WAVE32.set(was);
         let shader = shader.expect("emit");
@@ -2333,6 +2370,80 @@ pub mod gpu {
         });
     }
 
+    /// A wave64 program in a group of 40 threads, on a host of 32-lane waves: each lane stores
+    /// its quad neighbour's number (`v_mov_b32_dpp quad_perm:[1,0,3,2]`, which splits the
+    /// console wave into two host waves) at byte `4 * (lane + 1)`. Every lane stores: the host
+    /// wave of 8 lanes holds console threads 32 to 39 whichever wave takes its threads first
+    /// (it took 0 to 7 on the 2070 and WARP, threads 24 to 31 storing nothing).
+    #[cfg(windows)]
+    #[test]
+    fn a_groups_last_short_wave_holds_its_last_threads_on_the_gpu() {
+        // v_mov_b32_dpp v5, v0 quad_perm:[1,0,3,2] bound_ctrl:1; v_lshlrev_b32 v6, 2, v0;
+        // v_add_nc_u32 v6, 4, v6; buffer_store_dword v5, v6, s[8:11], 0 offen; v_mov_b32 v0, 0
+        let mut body = vec![vop1(0x001, 5, 0xFA), 0xFF08_B100];
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 5 << 8 | 6]);
+        body.push(vop1(0x001, 0, 128));
+        let shader = translated_on(&console_cs(&body, false, [40, 1, 1], true, None, 0), true);
+        let want: Vec<u32> = std::iter::once(0).chain((0..64).map(|l| if l < 40 { l ^ 1 } else { 0 })).collect();
+        d3d12_cases::run_dwords_cases(&shader, &[[0; 4]], 65, |backend, _, got| assert_eq!(got, &want[..], "{backend}"));
+    }
+
+    /// A wave64 group of 64 threads on a host of 32-lane waves: each lane adds 1 to an LDS
+    /// dword it zeroed (`ds_write_b32`, `ds_add_rtn_u32`) and stores the old value at byte
+    /// `4 * (lane + 1)`. The console adds lane by lane, so lanes 0..31 get 0..31 and the high
+    /// half's base is 32: the low half's host wave adds first, whichever wave the GPU runs first.
+    #[cfg(windows)]
+    #[test]
+    fn a_split_waves_low_half_takes_its_lds_atomic_first_on_the_gpu() {
+        // v_mov_b32 v5, 0; v_mov_b32 v6, 0; v_mov_b32 v7, 1; ds_write_b32 v6, v5;
+        // ds_add_rtn_u32 v5, v6, v7
+        let mut body = vec![vop1(0x001, 5, 128), vop1(0x001, 6, 128), vop1(0x001, 7, 129)];
+        body.extend([0x36 << 26 | 0x0D << 18, 5 << 8 | 6, 0x36 << 26 | 0x20 << 18, 5 << 24 | 7 << 8 | 6]);
+        // v_lshlrev_b32 v6, 2, v0; v_add_nc_u32 v6, 4, v6; buffer_store_dword v5, v6, s[8:11], 0
+        // offen; v_mov_b32 v0, 0
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 5 << 8 | 6]);
+        body.push(vop1(0x001, 0, 128));
+        let mut native = console_cs(&body, false, [64, 1, 1], true, None, 0);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [64, 1, 1] });
+        let shader = translated_on(&native, true);
+        d3d12_cases::run_dwords_cases(&shader, &[[0; 4]; 16], 65, |backend, i, got| {
+            let mut sorted = got[1..].to_vec();
+            sorted.sort_unstable();
+            let low = got[1..].iter().enumerate().all(|(l, &x)| (x < 32) == (l < 32));
+            assert!(low && sorted == (0..64).collect::<Vec<u32>>(), "{backend}, run {i}: {got:?}");
+        });
+    }
+
+    /// [`a_split_waves_low_half_takes_its_lds_atomic_first_on_the_gpu`]'s atomic in a loop each
+    /// lane leaves on its own (lane `l` goes round `l % 4 + 1` times), in a group of two console
+    /// waves: no form takes the loop wave-wide ([`super::super::widen`] refuses such a group), so
+    /// the halves take it unordered as before, a split wave (it meets), not one of 64 lanes,
+    /// which the host refuses.
+    #[test]
+    fn a_returning_lds_atomic_no_form_brings_both_halves_to_stays_split() {
+        // (v_mov_b32_dpp v7, v0 quad_perm:[1,0,3,2]: code within a half, which splits the wave)
+        let mut body = vec![vop1(0x001, 7, 0xFA), 0xFF08_B100];
+        body.extend([vop1(0x001, 5, 128), vop1(0x001, 6, 128), vop1(0x001, 7, 129)]);
+        body.extend([0x36 << 26 | 0x0D << 18, 5 << 8 | 6]);
+        // v_and_b32 v9, 3, v0; v_add_nc_u32 v9, 1, v9; s_mov_b64 s[20:21], exec
+        body.extend([vop2(0x1B, 9, 131, 0), vop2(0x25, 9, 129, 9), 0xBE80_0000 | 20 << 16 | 0x04 << 8 | EXEC_LO]);
+        // loop: ds_add_rtn_u32 v5, v6, v7; v_add_nc_u32 v9, -1, v9; v_cmp_ne_u32 vcc, 0, v9;
+        // s_and_b64 exec, exec, vcc; s_cbranch_execnz loop; s_mov_b64 exec, s[20:21]
+        body.extend([0x36 << 26 | 0x20 << 18, 5 << 24 | 7 << 8 | 6, vop2(0x25, 9, 193, 9)]);
+        body.extend([0x7C00_0000 | 0xC5 << 17 | 9 << 9 | 128, 0x8000_0000 | 0x0F << 23 | EXEC_LO << 16 | VCC_LO << 8 | EXEC_LO]);
+        body.extend([0xBF80_0000 | 9 << 16 | 0xFFFA, s_mov_exec64(20)]);
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 5 << 8 | 6]);
+        body.push(vop1(0x001, 0, 128));
+        let mut native = console_cs(&body, false, [128, 1, 1], true, None, 0);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [128, 1, 1] });
+        native.vgprs = 16;
+        let shader = translated_on(&native, true);
+        assert!(shader.lds_meetings[0] > 0, "{:?}", shader.lds_meetings);
+    }
+
     /// [`parked_mask_loop`] on the host GPU, as worked out by hand ([`parked_mask_want`]).
     #[cfg(windows)]
     #[test]
@@ -2431,6 +2542,70 @@ pub mod gpu {
             sums = sums.chunks(2).map(|p| narrow(wide(p[0]) + wide(p[1]))).collect();
         }
         std::iter::once(0).chain((0..64).map(|l| if runs(l) { sums[0] } else { 0 })).collect()
+    }
+
+    /// A wave64 program of `threads` threads (a wave's lanes from there up do not run) that takes
+    /// the maximum of a float over the wave as the
+    /// console compiler writes `WaveActiveMax` (`s_or_saveexec_b64 -1`, each lane's term or
+    /// -inf outside the saved EXEC, the `v_max_f32` tree over DPP and `v_permlanex16_b32`, the
+    /// two halves through `v_readlane_b32`): lane 0's term is root constant 0, lane 1's root
+    /// constant 1, every other lane's root constant 2. Every lane stores the maximum at byte
+    /// `4 * (lane + 1)`; byte 0 gets 0.
+    pub fn wave_max(threads: u32) -> NativeProgram {
+        let v_max_f32 = |src0: u16, vsrc1: u32| 0x10 << 25 | 1 << 17 | vsrc1 << 9 | u32::from(src0);
+        let dpp8 = |sel: [u32; 8]| sel.iter().enumerate().fold(1, |w, (i, &l)| w | l << (8 + 3 * i));
+        let vopc = |op: u32, src0: u32, vsrc1: u32| 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0;
+        // v_mov_b32 v8, s2; for lane 1 then 0: v_mov_b32 v9, s1 (s0); v_cmp_eq_u32 vcc, 1 (0), v0;
+        // v_cndmask_b32 v8, v8, v9
+        let mut body = vec![vop1(0x001, 8, sgpr(2))];
+        for (lane, k) in [(129, 1), (128, 0)] {
+            body.extend([vop1(0x001, 9, sgpr(k)), vopc(0xC2, lane, 0), vop2(0x01, 8, vgpr(8), 9)]);
+        }
+        // s_or_saveexec_b64 s[14:15], -1; v_mov_b32 v3, -inf; v_cndmask_b32 v1, v3, v8, s[14:15]
+        body.extend([0xBE8E_25C1, vop1(0x001, 3, 255), 0xFF80_0000]);
+        body.extend(vop3(0x101, 1, vgpr(3), vgpr(8), 14));
+        // v_max_f32 v1, v1, v1 with dpp8 [1,0,3,2,5,4,7,6], [2,2,0,0,6,6,4,4], [4,4,4,4,0,0,0,0];
+        // v_max_f32 v1, v1, v1 row_mirror bound_ctrl:1
+        for sel in [[1, 0, 3, 2, 5, 4, 7, 6], [2, 2, 0, 0, 6, 6, 4, 4], [4, 4, 4, 4, 0, 0, 0, 0]] {
+            body.extend([v_max_f32(0xE9, 1), dpp8(sel)]);
+        }
+        body.extend([v_max_f32(0xFA, 1), 0xFF09_4001]);
+        // v_permlanex16_b32 v2, v1, 0, 0; v_max_f32 v1, v2, v1; v_readlane_b32 s16, v1, 32;
+        // v_max_f32 v1, s16, v1; v_readlane_b32 s16, v1, 0
+        body.extend(vop3(0x378, 2, vgpr(1), 128, 128));
+        body.push(v_max_f32(vgpr(2), 1));
+        body.extend(vop3(0x360, 16, vgpr(1), 160, 0));
+        body.push(v_max_f32(sgpr(16), 1));
+        body.extend(vop3(0x360, 16, vgpr(1), 128, 0));
+        // s_mov_b64 exec, s[14:15]; v_mov_b32 v5, s16; v_lshlrev_b32 v6, 2, v0;
+        // v_add_nc_u32 v6, 4, v6; buffer_store_dword v5, v6, s[8:11], 0 offen; v_mov_b32 v0, 0
+        body.extend([0xBEFE_040E, vop1(0x001, 5, sgpr(16))]);
+        body.extend([vop2(0x1A, 6, 130, 0), 0x25 << 25 | 6 << 17 | 6 << 9 | 132]);
+        body.extend([0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 5 << 8 | 6]);
+        body.push(vop1(0x001, 0, 128));
+        let mut native = console_cs(&body, false, [threads, 1, 1], true, None, 0);
+        native.vgprs = 16;
+        native
+    }
+
+    /// Root constants of the runs of [`wave_max`]: lane 0's, lane 1's and the other lanes'
+    /// terms, NaNs (quiet and signalling) among them.
+    pub const WAVE_MAX_CASES: [[u32; 4]; 6] = [
+        [0x7FC0_0000, 0x7F80_0000, 0xBF80_0000, 0],
+        [0xBF80_0000, 0x7FC0_0000, 0x4000_0000, 0],
+        [0x7F80_0001, 0x3F80_0000, 0x3F00_0000, 0],
+        [0xFFC0_0000, 0xFF80_0000, 0x7FC0_0000, 0],
+        [0x3F80_0000, 0x7F80_0000, 0x7FC0_0000, 0],
+        [0x7FC0_0000, 0x7FC0_0000, 0x7FC0_0000, 0],
+    ];
+
+    /// What [`wave_max`] of `threads` stores for root constants `case`: the greatest term, a
+    /// lane that does not run -inf, a NaN losing to any number (`v_max_f32`), so a NaN only
+    /// where every lane runs and its term is one.
+    pub fn wave_max_want(threads: u32, case: [u32; 4]) -> Vec<u32> {
+        let terms = (0..64).map(|l| if l < threads { f32::from_bits(case[l.min(2) as usize]) } else { f32::NEG_INFINITY });
+        let max = terms.reduce(|a, b| if a.is_nan() || b > a { b } else { a }).unwrap();
+        std::iter::once(0).chain((0..64).map(|l| if l < threads { max.to_bits() } else { 0 })).collect()
     }
 
     /// A wave64 program of 64 threads whose lanes from root constant 0 up leave EXEC
@@ -2642,6 +2817,32 @@ pub mod gpu {
             let case = SPARSE_HALF_SUM_CASES[i];
             assert_eq!(got, &sparse_half_sum_want(case)[..], "{backend}: case {case:x?}");
         });
+    }
+
+    /// [`wave_max`] translates on hosts of either wave size, with every lane or some off.
+    #[test]
+    fn a_wave_maximum_translates() {
+        for (wave32, threads) in [(true, 64), (true, 32), (false, 64), (false, 40)] {
+            translated_on(&wave_max(threads), wave32);
+        }
+    }
+
+    /// [`wave_max`] on the host GPU: a NaN lane loses to the others' numbers, as on the console,
+    /// where the host's wave maximum may give the NaN (it gave 1e30 for an inf beside a NaN in
+    /// `alphaResolve:CS_AlphaTransmissionDepthTileGenerationMip1` on NVIDIA).
+    #[cfg(windows)]
+    #[test]
+    fn a_wave_maximum_drops_a_nan_on_the_gpu() {
+        for (wave32, threads) in [(true, 64), (true, 32), (false, 64), (false, 40)] {
+            let shader = translated_on(&wave_max(threads), wave32);
+            d3d12_cases::run_dwords_cases(&shader, &WAVE_MAX_CASES, 65, |backend, i, got| {
+                // Any NaN for a NaN: which one the console gives is not followed.
+                let nan = |d: &[u32]| d.iter().map(|&x| if f32::from_bits(x).is_nan() { u32::MAX } else { x }).collect::<Vec<_>>();
+                let case = WAVE_MAX_CASES[i];
+                let want = wave_max_want(threads, case);
+                assert_eq!(nan(got), nan(&want), "{backend}, wave32 {wave32}, {threads} threads: case {case:x?}");
+            });
+        }
     }
 
     /// A wave of 32 lanes that looks up each lane's record twice, as the skinning pass of

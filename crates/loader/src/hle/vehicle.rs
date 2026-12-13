@@ -86,6 +86,17 @@ const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
+/// The vehicles' component table (stride, map, pools); component `0x0d`
+/// holds the vehicle's tags, a bitset at `+0x680` whose bits index the tag
+/// manager's hashes. The title's vehicle input checks `joaat("wheelchair")`
+/// there and keeps the on-foot controls.
+const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
+const VEH_COMP_MAP: usize = 0x0abb_dff0;
+const VEH_COMP_POOLS: usize = 0x0abb_e000;
+const VEH_COMP_TAGS: usize = 0x0d;
+const VEH_TAGS_BITSET_OFF: u64 = 0x680;
+const VEH_TAG_MGR: usize = 0x0856_6280;
+const VEH_TAG_WHEELCHAIR: u32 = 0xb9c8_d333;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -174,6 +185,16 @@ pub enum Seat {
     Driver,
     AircraftPilot,
     Passenger,
+    /// In a wheelchair: the vehicle's camera, but the on-foot controls (aim
+    /// and shoot on the triggers), so no driving keys.
+    Wheelchair,
+}
+
+impl Seat {
+    /// On foot, or in a wheelchair: the on-foot controls.
+    pub fn on_foot_controls(self) -> bool {
+        matches!(self, Seat::None | Seat::Wheelchair)
+    }
 }
 
 fn ptr_ok(at: u64) -> bool {
@@ -373,6 +394,7 @@ pub fn seat() -> Seat {
                 let handle = ((player + 0x9c) as *const u32).read_unaligned();
                 match vehicle_ped_is_in(base, player, handle) {
                     None => Seat::None,
+                    Some(veh) if is_wheelchair(base, veh) => Seat::Wheelchair,
                     Some(veh) if is_driver_of(base, veh, player) => {
                         if is_aircraft(veh) {
                             Seat::AircraftPilot
@@ -629,6 +651,55 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 }
 
 /// # Safety
+/// `base` is the 1.0.2.1 image; `veh` a checked vehicle.
+unsafe fn is_wheelchair(base: usize, veh: u64) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { veh_has_tag(base, ((veh + 0x9c) as *const u32).read_unaligned(), VEH_TAG_WHEELCHAIR) }
+}
+
+/// Whether the vehicle `veh_handle` has tag `tag_hash` set.
+///
+/// # Safety
+/// `base` is the 1.0.2.1 image.
+unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return false;
+    }
+    // SAFETY: `.data` globals of the image, then the tables they point at,
+    // each pointer and bound checked.
+    unsafe {
+        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+        let Some((comp, elem_size)) = ecs_slot_ptr_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS) else {
+            return false;
+        };
+        let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
+        if !ptr_ok(mgr) {
+            return false;
+        }
+        let table = ((mgr + 0x10) as *const u64).read_unaligned();
+        let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
+        if !ptr_ok(table) || limit <= 0 {
+            return false;
+        }
+        let count = ((table + 0x14) as *const u32).read_unaligned();
+        let hashes = ((table + 0x18) as *const u64).read_unaligned();
+        if count == 0 || count > 8192 || !ptr_ok(hashes) {
+            return false;
+        }
+        let Some(bit) = (0..count.min(limit as u32).min(4096))
+            .find(|&i| ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash)
+        else {
+            return false;
+        };
+        let word = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+        word + 4 <= elem_size && ((comp + word) as *const u32).read_unaligned() >> (bit & 31) & 1 != 0
+    }
+}
+
+/// # Safety
 /// `veh` may be any value.
 unsafe fn is_aircraft(veh: u64) -> bool {
     let veh = veh & !0x0f;
@@ -705,6 +776,47 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    #[test]
+    fn a_wheelchair_is_the_vehicle_tag_bit_of_its_hash() {
+        let mut arena = vec![0u8; VEH_COMP_POOLS + 16];
+        let base = arena.as_ptr() as usize;
+        let (stride, ent_idx, slot, elem_size) = (0x10usize, 3usize, 2u16, 0x700u64);
+        let mut comp_map = vec![0xffffu16; (ent_idx + 1) * stride];
+        comp_map[ent_idx * stride + VEH_COMP_TAGS] = slot;
+        let mut pool = vec![0u64; (usize::from(slot) + 1) * elem_size as usize / 8];
+        let mut pools = vec![0u64; stride * 2];
+        pools[VEH_COMP_TAGS * 2] = pool.as_ptr() as u64;
+        pools[VEH_COMP_TAGS * 2 + 1] = elem_size;
+        let mut hashes = vec![0x1111_1111u32; 40];
+        hashes[37] = VEH_TAG_WHEELCHAIR; // word 1, bit 5
+        // A `u64` buffer: the title's tables are 4-aligned.
+        let mut table = vec![0u64; 4];
+        table[2] = u64::from(hashes.len() as u32) << 32; // +0x14
+        table[3] = hashes.as_ptr() as u64; // +0x18
+        let mut mgr = vec![0u64; 8];
+        let mgr_at = mgr.as_mut_ptr() as usize;
+        let set_limit = |limit: u32| unsafe { ((mgr_at + 0x3c) as *mut u32).write_unaligned(limit) };
+        unsafe { ((mgr_at + 0x10) as *mut u64).write_unaligned(table.as_ptr() as u64) };
+        set_limit(64);
+        write_u32(&mut arena, VEH_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, VEH_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, VEH_COMP_POOLS, pools.as_ptr() as u64);
+        write_u64(&mut arena, VEH_TAG_MGR, mgr_at as u64);
+
+        let veh = 0x0004_0000 | ent_idx as u32;
+        let chair = || unsafe { veh_has_tag(base, veh, VEH_TAG_WHEELCHAIR) };
+        assert!(!chair(), "bit clear");
+        assert!(!unsafe { veh_has_tag(base, 0x0006_0000 | ent_idx as u32, VEH_TAG_WHEELCHAIR) }, "a ped's handle");
+        let word = (usize::from(slot) * elem_size as usize + VEH_TAGS_BITSET_OFF as usize) / 8;
+        pool[word] = 1 << (32 + 5);
+        assert!(chair());
+        set_limit(37);
+        assert!(!chair(), "past the manager's tags");
+        set_limit(64);
+        pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
+        assert!(!chair(), "past the component's end");
     }
 
     #[test]

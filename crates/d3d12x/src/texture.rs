@@ -30,6 +30,7 @@ macro_rules! once {
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 pub(crate) struct Through {
+    pub(crate) bytes: u64,
     // A view may be rebound to a different source at the same title address.
     source: std::sync::Weak<crate::resource::HostTexture>,
     buffer: ID3D12Resource,
@@ -81,7 +82,7 @@ impl Through {
         tracing::debug!(bytes, parts = from.len(), written_as = from[0].Footprint.Format.0,
             read_as = to[0].Footprint.Format.0, "alias copies: created scratch for a placed format view");
         let copy = Arc::new(Self {
-            source: Arc::downgrade(src), buffer, parts: from.into_iter().zip(to).collect(),
+            source: Arc::downgrade(src), buffer, bytes, parts: from.into_iter().zip(to).collect(),
         });
         *cache = Some(copy.clone());
         Some(copy)

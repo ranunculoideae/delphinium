@@ -606,9 +606,11 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
+fn retire_inner<T>(
+    object: T,
+    push_pending: impl FnOnce(&mut SubmitWindow, u64, T),
+    push_retired: impl FnOnce(u64, T) -> Option<T>,
+) {
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
@@ -621,7 +623,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_retired.push((last_token, Retired(Box::new(object))));
+            push_pending(&mut win, last_token, object);
             return;
         }
         STARTED.load(Ordering::SeqCst)
@@ -631,21 +633,30 @@ pub(crate) fn retire<T: 'static>(object: T) {
         drop(object);
         return;
     }
-    let drop_now = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if started <= FINISHED.load(Ordering::SeqCst) {
-            Some(object)
-        } else {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
-            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
-            None
-        }
-    };
-    if let Some(object) = drop_now {
+    if let Some(object) = push_retired(started, object) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
     }
+}
+
+/// Drops `object` once every submission running now has finished: at once
+/// if none is.
+pub(crate) fn retire<T: 'static>(object: T) {
+    retire_inner(
+        object,
+        |win, token, object| win.pending_retired.push((token, Retired(Box::new(object)))),
+        |started, object| {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            if started <= FINISHED.load(Ordering::SeqCst) {
+                Some(object)
+            } else {
+                RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+                retired.push((started, Retired(Box::new(object))));
+                RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        },
+    );
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -654,48 +665,27 @@ pub(crate) fn retire<T: 'static>(object: T) {
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `delphinium-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// would push retained memory over `REAPER_BYTE_BUDGET` (when already non-empty)
+/// drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    #[cfg(test)]
-    run_retire_entry_hook();
-    if let Some(_gate) = try_enter_idle_retire_gate() {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    let started = {
-        let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
-        if last_token > win.retired_contiguous {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
-            return;
-        }
-        STARTED.load(Ordering::SeqCst)
-    };
-    if started <= FINISHED.load(Ordering::SeqCst) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    let drop_now = {
-        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if started <= FINISHED.load(Ordering::SeqCst) {
-            Some(object)
-        } else {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, bytes, Box::new(object)));
-            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
-            None
-        }
-    };
-    if let Some(object) = drop_now {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-    }
+    retire_inner(
+        object,
+        |win, token, object| win.pending_release.push((token, bytes, Box::new(object))),
+        |started, object| {
+            let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+            if started <= FINISHED.load(Ordering::SeqCst) {
+                Some(object)
+            } else {
+                RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+                retired.push((started, bytes, Box::new(object)));
+                RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        },
+    );
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -726,11 +716,44 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
+/// Sends `batch` to `delphinium-reaper` when within `REAPER_BYTE_BUDGET`
+/// (always for unbudgeted `bytes == 0`), returning `Err(batch)` to drop inline
+/// otherwise.
+fn send_to_reaper(bytes: usize, batch: Vec<ReleaseEntry>) -> Result<(), Vec<ReleaseEntry>> {
+    if bytes > REAPER_BYTE_BUDGET {
+        return Err(batch);
+    }
+    let Some(tx) = reaper_tx() else {
+        return Err(batch);
+    };
+    let prev = if bytes == 0 {
+        0
+    } else {
+        REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed)
+    };
+    if bytes == 0 || prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
+        match tx.try_send((bytes, batch)) {
+            Ok(()) => return Ok(()),
+            Err(
+                std::sync::mpsc::TrySendError::Full((b, batch))
+                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
+            ) => {
+                if b != 0 {
+                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
+                }
+                return Err(batch);
+            }
+        }
+    }
+    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    Err(batch)
+}
+
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `delphinium-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// uploads/shadows) is handed to the bounded `delphinium-reaper` worker when
+/// within `REAPER_BYTE_BUDGET` (or idle), falling back to inline drop otherwise.
 pub(super) fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -755,67 +778,22 @@ pub(super) fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if let Some(tx) = reaper_tx() {
-        if batch_bytes <= REAPER_BYTE_BUDGET {
-            let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-            if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-                if let Err(
-                    std::sync::mpsc::TrySendError::Full((bytes, batch))
-                    | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-                ) = tx.try_send((batch_bytes, release_done))
-                {
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
-                    drop(batch);
-                }
-                return;
-            }
-            REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
-        }
+    if let Err(release_done) = send_to_reaper(batch_bytes, release_done) {
         // Budgeted upload bytes exceeded REAPER_BYTE_BUDGET: still offload
-        // unbudgeted COM drops (placed textures, host textures, descriptor
-        // views) so `relay_worker` never stalls in `NtGdiDdDDIDestroyAllocation2`.
+        // unbudgeted COM drops so `relay_worker` never stalls in `DestroyAllocation2`.
         let (unbudgeted, budgeted): (Vec<_>, Vec<_>) =
             release_done.into_iter().partition(|(_, b, _)| *b == 0);
-        if !unbudgeted.is_empty()
-            && let Err(
-                std::sync::mpsc::TrySendError::Full((_, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((_, batch)),
-            ) = tx.try_send((0, unbudgeted))
-        {
-            drop(batch);
+        if !unbudgeted.is_empty() {
+            let _ = send_to_reaper(0, unbudgeted);
         }
         drop(budgeted);
-        return;
     }
-    drop(release_done);
 }
 
 /// Immediately offloads an already-settled release-only object to `delphinium-reaper`
-/// when the reaper has capacity, falling back to an inline drop.
+/// when the reaper has capacity (or is idle), falling back to an inline drop.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-    }
-    drop(object);
+    let _ = send_to_reaper(bytes, vec![(0, bytes, Box::new(object))]);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

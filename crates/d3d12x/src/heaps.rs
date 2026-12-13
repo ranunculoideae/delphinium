@@ -62,6 +62,16 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Empty heaps retained per pool before releasing extras: one for scarce card
+/// VRAM (trimmed further after 120 idle frames under pressure), three for
+/// plentiful PC/shared memory so upload/readback bursts do not thrash 128 MiB
+/// `CreateHeap` calls every few seconds.
+const CARD_SPARES: usize = 1;
+const PC_SPARES: usize = 3;
+
+fn max_spares(kind: usize) -> usize {
+    if kind == Kind::Card as usize { CARD_SPARES } else { PC_SPARES }
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -241,7 +251,7 @@ fn carve<H: Clone>(pool: &mut Pool<H>, len: u64) -> Option<(H, usize, u64)> {
     Some((h.heap.clone(), i, at))
 }
 
-fn put_back_from<H>(pool: &mut Pool<H>, heap: usize, mut at: u64, mut len: u64) -> Option<Heap<H>> {
+fn put_back_from<H>(pool: &mut Pool<H>, heap: usize, mut at: u64, mut len: u64, spares: usize) -> Option<Heap<H>> {
     let Some(Some(h)) = pool.heaps.get_mut(heap) else { return None };
     h.free_bytes += len;
     if h.empty() {
@@ -259,12 +269,13 @@ fn put_back_from<H>(pool: &mut Pool<H>, heap: usize, mut at: u64, mut len: u64) 
         len += n;
     }
     h.free.insert(at, len);
-    let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-    if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-        pool.heaps[heap].take()
-    } else {
-        None
+    if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+        let empty = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+        if empty > spares {
+            return pool.heaps[heap].take();
+        }
     }
+    None
 }
 
 #[track_caller]
@@ -317,7 +328,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pool = pool_of(kind);
-        put_back_from(&mut pool, heap, at, len)
+        put_back_from(&mut pool, heap, at, len, max_spares(kind))
     };
     release(kind, released);
 }
@@ -561,7 +572,7 @@ mod tests {
         let (_, i, at) = take_from(&pool, &Condvar::new(), STEP, || Some(7)).unwrap();
         let mut p = pool.lock().unwrap();
         assert!(idle_spare(&mut p, u64::MAX).is_none());
-        assert!(put_back_from(&mut p, i, at, STEP).is_none());
+        assert!(put_back_from(&mut p, i, at, STEP, CARD_SPARES).is_none());
         let start = p.heaps[i].as_ref().unwrap().empty_since;
         assert!(idle_spare(&mut p, start + 119).is_none());
         assert_eq!(idle_spare(&mut p, start + 120).unwrap().heap, 7);
@@ -595,12 +606,54 @@ mod tests {
         {
             let mut g = pool.lock().unwrap();
             for (_, heap_idx, at) in pieces {
-                if put_back_from(&mut g, heap_idx, at, 1 << 20).is_some() {
+                if put_back_from(&mut g, heap_idx, at, 1 << 20, CARD_SPARES).is_some() {
                     destroyed += 1;
                 }
             }
         }
         assert_eq!(heaps_created, 1, "16 concurrent 1 MiB takes should create only 1 heap");
         assert_eq!(destroyed, 0, "single spare heap should stay alive, not thrash destroy");
+    }
+
+    #[test]
+    fn pc_pool_keeps_three_spares_and_avoids_burst_recreation() {
+        let pool = Mutex::new(Pool::<usize>::default());
+        let ready = Condvar::new();
+        let created = AtomicUsize::new(0);
+        let take_whole = || {
+            take_from(&pool, &ready, HEAP, || Some(created.fetch_add(1, Ordering::Relaxed) + 1)).unwrap()
+        };
+
+        // Allocate 4 full PC heaps, then return all 4: 1 excess is released, 3 spares stay.
+        let held = [take_whole(), take_whole(), take_whole(), take_whole()];
+        assert_eq!(created.load(Ordering::Relaxed), 4);
+        let mut released = 0usize;
+        {
+            let mut p = pool.lock().unwrap();
+            for (_, idx, at) in held {
+                if put_back_from(&mut p, idx, at, HEAP, max_spares(Kind::Upload as usize)).is_some() {
+                    released += 1;
+                }
+            }
+            assert_eq!(p.heaps.iter().flatten().count(), PC_SPARES);
+        }
+        assert_eq!(released, 1, "only empty heaps beyond PC_SPARES should be released");
+
+        // A follow-up 3-heap burst reuses the 3 kept spares with zero new CreateHeap calls.
+        let burst = [take_whole(), take_whole(), take_whole()];
+        assert_eq!(created.load(Ordering::Relaxed), 4, "3-heap burst should not recreate heaps");
+
+        // Card pools still keep only 1 spare to preserve scarce VRAM.
+        let mut released_card = 0usize;
+        {
+            let mut p = pool.lock().unwrap();
+            for (_, idx, at) in burst {
+                if put_back_from(&mut p, idx, at, HEAP, max_spares(Kind::Card as usize)).is_some() {
+                    released_card += 1;
+                }
+            }
+            assert_eq!(p.heaps.iter().flatten().count(), CARD_SPARES);
+        }
+        assert_eq!(released_card, 2);
     }
 }

@@ -1364,6 +1364,17 @@ impl Taken {
         }
     }
 
+    pub(crate) fn observe_mip(&self) {
+        if let Shows::Kept(k) = &self.shows
+            && let k = live_ref(*k)
+            && k.is_texture
+            && matches!(k.view, View::Placed(false, ..))
+            && let Some(texture) = &k.staged.resource
+        {
+            crate::mip_sim::bound(texture);
+        }
+    }
+
     /// Whether this staged view is a texture view (precomputed at creation).
     #[inline]
     pub(crate) fn is_texture(&self) -> bool {

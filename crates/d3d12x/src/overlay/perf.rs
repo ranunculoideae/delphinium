@@ -205,6 +205,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
+    use crate::resource::survey;
     use super::{AtomicU64, BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
     /// The panel's width in characters with English labels: its values are
@@ -257,12 +258,16 @@ mod sampler {
             let _ = std::thread::Builder::new()
                 .name("perf-overlay".to_owned())
                 .spawn(move || {
+                    let mut textures: Option<(u32, Instant, survey::Report)> = None;
                     while let Ok(snap) = rx.recv() {
                         let t = TOGGLES.load(Ordering::Acquire);
                         if Size::of(t) != Size::Medium || session(t) != snap.session {
                             continue;
                         }
-                        let panel = snap.panel().fit(snap.columns);
+                        if textures.is_none_or(|(id, time, _)| id != snap.session || time.elapsed().as_secs() >= 5) {
+                            textures = survey::sample().map(|r| (snap.session, Instant::now(), r));
+                        }
+                        let panel = snap.panel(textures.map(|(_, _, r)| r)).fit(snap.columns);
                         let cols = panel.columns;
                         {
                             let mut held = lock();
@@ -398,7 +403,6 @@ mod sampler {
             Pool::Upload => [168, 196, 92],
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],
-            Pool::AliasPool => [226, 232, 120],
         }
     }
 
@@ -460,12 +464,12 @@ mod sampler {
         let texture = a.streamed_free;
         let buffer = a.free[Place::Card as usize].saturating_sub(texture);
         let gap = crate::heaps::largest_card_gap();
-        let cached = crate::mips::try_kept_bytes();
+        let cached = crate::mips::kept_bytes();
         let slabs = crate::ownedslab::unused_bytes();
         let sample = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), size);
         rows.push(line("Free tex / buf", format!("{} / {} MB", texture >> 20, buffer >> 20), Tone::Value));
         rows.push(line("Largest buffer gap", sample(gap), Tone::Value));
-        rows.push(line("Cached mips", sample(cached), Tone::Value));
+        rows.push(line("Cached mips", size(cached), Tone::Value));
         rows.push(line("Unused in slabs", size(slabs), Tone::Value));
 
         // The pool scan stays on its 30-second timer. Log large changes between scans
@@ -473,15 +477,15 @@ mod sampler {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         static LAST: AtomicU64 = AtomicU64::new(0);
         static LAST_USED: AtomicU64 = AtomicU64::new(0);
-        static MATCHED: AtomicU64 = AtomicU64::new(u64::MAX);
+        static DUPLICATE: AtomicU64 = AtomicU64::new(u64::MAX);
         let now = crate::host::now_ms();
         let periodic = now >= NEXT.load(Ordering::Relaxed);
         if periodic {
             NEXT.store(now + 30_000, Ordering::Relaxed);
-            let matched = crate::regions::matching_pool_bytes();
-            MATCHED.store(matched.map_or(u64::MAX, |n| n as u64), Ordering::Relaxed);
+            let duplicate = crate::regions::duplicate_pool_tile_bytes();
+            DUPLICATE.store(duplicate.map_or(u64::MAX, |n| n as u64), Ordering::Relaxed);
         }
-        let matched = MATCHED.load(Ordering::Relaxed);
+        let duplicate = DUPLICATE.load(Ordering::Relaxed);
         if periodic || LAST.load(Ordering::Relaxed).abs_diff(unnamed) >= 64 << 20
             || LAST_USED.load(Ordering::Relaxed).abs_diff(used) >= 256 << 20
         {
@@ -495,12 +499,45 @@ mod sampler {
                 frame = crate::frame::current(), pipelines = made + loaded,
                 lists = crate::host::ALIVE[0].load(Ordering::Relaxed),
                 texture_free = texture >> 20, buffer_free = buffer >> 20,
-                largest_buffer_gap = ?gap.map(|n| n >> 20), cached_mips = ?cached.map(|n| n >> 20),
-                unused_in_slabs = slabs >> 20, matching_buffers = ?(matched != u64::MAX).then_some(matched >> 20),
+                largest_buffer_gap = ?gap.map(|n| n >> 20), cached_mips = cached >> 20,
+                unused_in_slabs = slabs >> 20, duplicate_buffer_tiles = ?(duplicate != u64::MAX).then_some(duplicate >> 20),
                 "F9 GPU memory (MiB)"
             );
         }
-        rows.push(line("Pool matches (30s)", sample((matched != u64::MAX).then_some(matched)), Tone::Value));
+        rows.push(line("Dup buffer tiles (30s)", sample((duplicate != u64::MAX).then_some(duplicate)), Tone::Value));
+    }
+
+    // These overlap the texture total. Estimates use one completed title frame.
+    fn texture_rows(rows: &mut Vec<Row>, report: survey::Report) {
+        let [depth, rt, uav, other] = report.kinds;
+        let pair = |a, b| format!("{} / {} MB", a >> 20, b >> 20);
+        rows.push(line("RT / depth", pair(rt, depth), Tone::Value));
+        rows.push(line("UAV only / other", pair(uav, other), Tone::Value));
+        rows.push(line("Twins / scratch", pair(report.twins, report.scratch), Tone::Value));
+        rows.push(line("In alias pool", size(report.pool), Tone::Value));
+        let [a, b, c] = report.largest_mib;
+        rows.push(line("Largest 3", format!("{a}/{b}/{c} MB"), Tone::Value));
+        let idle = report.idle.map(|v| v.map_or_else(|| "-".to_owned(), |n| (n >> 20).to_string()));
+        rows.push(line("Idle 1/30/300f", format!("{} MB", idle.join("/")), Tone::Value));
+        if let Some([reset, reuse]) = report.transient {
+            rows.push(line("Reset / est. reuse", pair(reset, reuse), Tone::Value));
+        }
+    }
+
+    #[test]
+    fn texture_rows_show_estimates_separately() {
+        let mut rows = Vec::new();
+        texture_rows(&mut rows, survey::Report {
+            kinds: [90 << 20, 2500 << 20, 0, 0],
+            idle: [Some(60 << 20), Some(0), None],
+            transient: Some([200 << 20, 45 << 20]),
+            ..Default::default()
+        });
+        let panel = Panel { columns: COLUMNS, rows }.fit(COLUMNS);
+        assert_eq!(panel.rows[0].spans[1].text, "2500 / 90 MB");
+        assert_eq!(panel.rows[5].spans[1].text, "60/0/- MB");
+        assert_eq!(panel.rows[6].spans[1].text, "200 / 45 MB");
+        assert!(panel.rows.iter().all(|r| r.band == Band::Plain));
     }
 
     #[test]
@@ -518,7 +555,7 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&self) -> Panel {
+        fn panel(&self, textures: Option<survey::Report>) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -621,6 +658,9 @@ mod sampler {
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1], crate::hostmem::now());
+                if let Some(report) = textures {
+                    texture_rows(&mut rows, report);
+                }
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
                         "shared",

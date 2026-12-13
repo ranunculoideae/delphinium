@@ -249,6 +249,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { loader::hle::vehicle::install(&hash, image.base()) };
+    // The title's own PC controls (wheel weapon cycling, headlights, drive-by
+    // aim) and its right-stick minigames (build 1.0.2.1 only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { loader::hle::native_actions::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

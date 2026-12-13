@@ -43,7 +43,8 @@ pub struct Fuzzed {
 /// instruction, a step from one to the next or a compare's other way (so that it may
 /// meet a second that gates a branch with the first), writes within a buffer or image by a store
 /// that had not, or reads a buffer that no world before did (a texel of an image, say, that
-/// it read out of before), and reads no dword of the view heap the world it copies did not
+/// it read out of before), and reads no dword of the view heap, a table or the sampler heap
+/// the world it copies did not
 /// (so that it picks only views the world made, as they are read). A copy's seed is 1000
 /// and its place.
 pub fn fuzzed(native: &shaders::NativeProgram, shape: &Shape, start: Vec<World>, kept: &(dyn Fn(&World) -> Vec<usize> + Sync)) -> Fuzzed {
@@ -69,6 +70,8 @@ pub(crate) fn steered(
     let steps = pool.iter().map(|p| 4 * p.1.length).max().unwrap_or(0).clamp(COPY_STEPS, crate::interp::STEP_BUDGET);
     let (mut rng, began, mut out, first) = (diff::Rng::new(0), Instant::now(), start, pool.len());
     let (budget, mut spent, mut copies, mut cut) = (STEPS.with(std::cell::Cell::get), 0, 0, false);
+    // (and a copy still running then refused, past its samples' time)
+    crate::oracle::until(Some(began + FUZZ_TIME));
     while copies < FUZZ && !pool.is_empty() && spent < budget {
         if began.elapsed() > FUZZ_TIME {
             cut = true;
@@ -101,6 +104,7 @@ pub(crate) fn steered(
             }
         }
     }
+    crate::oracle::until(None);
     Fuzzed { worlds: out, copies, cut }
 }
 

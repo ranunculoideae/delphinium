@@ -164,6 +164,10 @@ pub trait Memory {
     /// on). For memory that tells apart what lanes store.
     fn storing(&mut self, _lane: Option<u64>) {}
 
+    /// The reads that follow are the plain buffer loads of the lane numbered `lane` in
+    /// the dispatch (`None`: of no lane, from then on).
+    fn loading(&mut self, _lane: Option<u64>) {}
+
     /// Each byte of a group's LDS as the group starts: what a program reads
     /// there before a lane writes it is not said (the hardware's is what an
     /// earlier group left). The default is 0.
@@ -228,9 +232,10 @@ pub trait Memory {
 
     /// Whether the legacy products (`v_mul_legacy_f32`, `v_fma_legacy_f32`,
     /// `v_fmac_legacy_f32`) the translation takes plain
-    /// ([`shaders::emit::plain_products`]) are taken so, 0 times an infinity
-    /// or a NaN a NaN: not the console's result, but what a host makes of
-    /// them. The default is no.
+    /// ([`shaders::emit::plain_products`]) are taken so where their factors
+    /// are finite (a zero's sign): not the console's result, but what a host
+    /// makes of them. Where a zero meets an infinity or a NaN, the console's
+    /// 0 still, and [`met`] says where. The default is no.
     fn plain(&self) -> bool {
         false
     }
@@ -301,8 +306,9 @@ pub trait Memory {
     }
 
     /// The accesses that follow are those of a typed buffer instruction
-    /// (`buffer_load_format*`, `buffer_store_format*`, `tbuffer_*`), or with
-    /// `false` of any other again. For memory that tells apart how its
+    /// (`buffer_load_format*`, `buffer_store_format*`: the descriptor's format;
+    /// not `tbuffer_*`, of a format of its own, which a host reads raw and converts),
+    /// or with `false` of any other again. For memory that tells apart how its
     /// buffers are read.
     fn typed(&mut self, _typed: bool) {}
 
@@ -419,8 +425,15 @@ pub enum Error {
     Unsupported { offset: u32, what: String },
     Fault { offset: u32, fault: Fault },
     /// Ran more than [`Memory::budget`] wave instructions (a hang on the
-    /// console, or a runaway).
-    Budget,
+    /// console, or a runaway); `looping`, the place of a loop in which the
+    /// wave then came back to a state it was in, every register the same
+    /// (a walk that revisits a node): one that does not end.
+    Budget { looping: Option<u32> },
+    /// A loop (at its first instruction) a wave went back to `passes` times since it last
+    /// came to it from before, at least the `limit` the translation lets a lane
+    /// ([`shaders::emit::LOOP_LIMIT`]): the host's lanes may leave it there (a pixel's
+    /// discarded), not the console's. The most passes of any loop, the run otherwise finished.
+    Cut { offset: u32, limit: u32, passes: u32 },
 }
 
 impl std::fmt::Display for Error {
@@ -434,7 +447,11 @@ impl std::fmt::Display for Error {
                 fault.len,
                 fault.addr
             ),
-            Error::Budget => write!(f, "ran past the step budget"),
+            Error::Budget { looping: None } => write!(f, "ran past the step budget"),
+            Error::Budget { looping: Some(at) } => write!(f, "ran past the step budget in a loop at {at:#x} that came back to a state it was in"),
+            Error::Cut { offset, limit, passes } => {
+                write!(f, "went back to the loop at {offset:#x} {passes} times, where the translation leaves it at {limit}")
+            }
         }
     }
 }
@@ -560,7 +577,7 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
                         while w.state == State::Ready {
                             stats.instructions += 1;
                             if stats.instructions > mem.inner.budget() {
-                                return Err(Error::Budget);
+                                return Err(m.runaway(w, &mut lds, &mut mem));
                             }
                             let pc = w.pc as u32;
                             m.step(w, &mut lds, &mut mem)?;
@@ -583,7 +600,7 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
             }
         }
     }
-    Ok(stats)
+    m.finish(Ok(stats))
 }
 
 /// The registers a wave starts with ([`run_wave`]); the others are 0.
@@ -623,9 +640,10 @@ pub fn plain(name: &str) -> &str {
 
 /// What the reference computes for VALU opcode `name` with
 /// [`Memory::unfused`]: a fused multiply-add's unfused form, else `name`.
+/// (A mixed-precision one's the VOP3P path unfuses itself.)
 pub fn unfused(name: &str) -> &str {
     match name {
-        "v_fma_f32" | "v_fmac_f32" | "v_fmamk_f32" | "v_fmaak_f32" => "unfused",
+        "v_fma_f32" | "v_fmac_f32" | "v_fmamk_f32" | "v_fmaak_f32" | "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => "unfused",
         "v_fma_legacy_f32" | "v_fmac_legacy_f32" => "unfused legacy",
         name => name,
     }
@@ -832,7 +850,7 @@ pub fn run_group(program: &NativeProgram, starts: &[Start], lds: &mut [u8], mem:
             while w.state == State::Ready {
                 steps += 1;
                 if steps > mem.inner.budget() {
-                    return Err(Error::Budget);
+                    return Err(m.runaway(w, lds, &mut mem));
                 }
                 m.step(w, lds, &mut mem)?;
             }
@@ -842,7 +860,7 @@ pub fn run_group(program: &NativeProgram, starts: &[Start], lds: &mut [u8], mem:
             w.state = State::Ready;
         }
     }
-    Ok(waves.into_iter().map(|w| w.ran).collect())
+    m.finish(Ok(waves.into_iter().map(|w| w.ran).collect()))
 }
 
 /// What of `inst` the interpreter does not model, if anything: its name,
@@ -870,6 +888,8 @@ pub fn unmodelled(inst: &Instruction, wave64: bool) -> Option<String> {
         ranks: vec![0],
         decoded: vec![Default::default()],
         names: vec![inst.name().unwrap_or("")],
+        limit: u32::MAX,
+        cut: Default::default(),
     };
     let mut w = Wave::new(m.lanes);
     w.set_exec(u64::MAX, m.lanes);
@@ -936,6 +956,11 @@ impl Mem<'_> {
     /// See [`Memory::storing`]: lane `lane` of `w`, or none.
     fn storing(&mut self, w: &Wave, lane: Option<usize>) {
         self.inner.storing(lane.map(|l| w.first_lane + l as u64));
+    }
+
+    /// See [`Memory::loading`]: lane `lane` of `w`, or none.
+    fn loading(&mut self, w: &Wave, lane: Option<usize>) {
+        self.inner.loading(lane.map(|l| w.first_lane + l as u64));
     }
 
     fn read_u32(&mut self, addr: u64) -> Result<u32, Fault> {
@@ -1057,12 +1082,15 @@ struct Wave {
     written: Vec<(u64, u64)>,
     /// [`Machine::valu`]'s source columns, kept between steps.
     cols: Vec<[u64; 64]>,
+    /// Each loop's first instruction the wave branched back to, and how many times since it
+    /// last came to it from before ([`Error::Cut`]).
+    passes: Vec<(usize, u32)>,
 }
 
 impl Wave {
     fn new(_lanes: usize) -> Self {
         let written = vec![(0, 0); 256];
-        Wave { s: [0; 128], scc: false, v: vec![0; 256 * 64], pc: 0, mode: DEFAULT_MODE, state: State::Ready, first_lane: 0, ran: Ran::default(), routine: None, attributes: Vec::new(), steps: 0, written, cols: Vec::new() }
+        Wave { s: [0; 128], scc: false, v: vec![0; 256 * 64], pc: 0, mode: DEFAULT_MODE, state: State::Ready, first_lane: 0, ran: Ran::default(), routine: None, attributes: Vec::new(), steps: 0, written, cols: Vec::new(), passes: Vec::new() }
     }
 
     fn mask(&self, at: usize, lanes: usize) -> u64 {
@@ -1171,6 +1199,10 @@ struct Machine {
     decoded: Vec<std::cell::OnceCell<R<Decoded>>>,
     /// Each instruction's name ("" if it has none).
     names: Vec<&'static str>,
+    /// The passes of a loop the translation lets a lane make, and the loop a wave passed
+    /// most past them and how often ([`Error::Cut`]).
+    limit: u32,
+    cut: std::cell::Cell<Option<(u32, u32)>>,
 }
 
 impl Machine {
@@ -1190,13 +1222,19 @@ impl Machine {
             })
             .collect();
         let (decoded, names) = insts.iter().map(|i| (Default::default(), i.name().unwrap_or(""))).collect();
-        Ok(Machine { code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, probe, nudge: 0, flip: None, only: None, unfused: false, plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, ranks, decoded, names })
+        Ok(Machine { code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, probe, nudge: 0, flip: None, only: None, unfused: false, plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, ranks, decoded, names, limit: u32::MAX, cut: Default::default() })
     }
 
     /// The modes `mem` runs `program` in.
     fn modes(&mut self, program: &NativeProgram, mem: &dyn Memory) {
         (self.nudge, self.flip, self.only, self.unfused, self.zeroed) = (mem.nudge(), mem.nudge_flip(), mem.nudge_only(), mem.unfused(), mem.zeroed());
         self.plain = if mem.plain() { shaders::emit::plain_products(program) } else { Vec::new() };
+        use shaders::HwStage::{Cs, Ps};
+        self.limit = shaders::emit::LOOP_LIMIT[match program.stage {
+            Ps => 0,
+            Cs => 2,
+            _ => 1,
+        }];
         self.regroup = match mem.regroup() {
             0 => (0, Vec::new()),
             n => (n, regroupable(program)),
@@ -1215,6 +1253,30 @@ impl Machine {
             (Some(mask), Some(k), None) if self.ranks[k] & mask != 0 => -self.nudge,
             _ => self.nudge,
         }
+    }
+
+    /// `r`, the end of a run, or [`Error::Cut`] if it ended and a loop's passes reached the
+    /// limit.
+    fn finish<T>(&self, r: Result<T, Error>) -> Result<T, Error> {
+        match (self.cut.get(), r) {
+            (Some((offset, passes)), Ok(_)) => Err(Error::Cut { offset, limit: self.limit, passes }),
+            (_, r) => r,
+        }
+    }
+
+    /// [`Error::Budget`] of wave `w`, past its budget: run on, at most 2^16
+    /// instructions, to see whether it comes back to the state it is in.
+    fn runaway(&self, w: &mut Wave, lds: &mut [u8], mem: &mut Mem) -> Error {
+        let (pc, s, scc, v) = (w.pc, w.s, w.scc, w.v.clone());
+        for _ in 0..1 << 16 {
+            if w.state != State::Ready || self.step(w, lds, mem).is_err() {
+                break;
+            }
+            if w.pc == pc && w.s == s && w.scc == scc && w.v == v {
+                return Error::Budget { looping: Some(pc as u32) };
+            }
+        }
+        Error::Budget { looping: None }
     }
 
     fn step(&self, w: &mut Wave, lds: &mut [u8], mem: &mut Mem) -> Result<(), Error> {
@@ -1246,6 +1308,7 @@ impl Machine {
             };
             mem.inner.compared(offset, a as u32, b as u32, so);
         }
+        let back = inst.encoding == Encoding::Sopp && matches!(r, Ok(Next::Jump(t)) if t <= inst.offset);
         match r {
             Ok(Next::Step) => w.pc = next,
             Ok(Next::Jump(t)) => {
@@ -1261,6 +1324,23 @@ impl Machine {
             Ok(Next::End) => w.state = State::Done,
             Err(Stop::Unsupported(what) | Stop::Undecided(what)) => return Err(Error::Unsupported { offset, what }),
             Err(Stop::Fault(fault)) => return Err(Error::Fault { offset, fault }),
+        }
+        // A branch back is a pass of the loop it goes to; come to from before, its passes
+        // start anew ([`Error::Cut`]).
+        match (back, w.passes.iter().position(|p| p.0 == w.pc)) {
+            (false, Some(k)) => w.passes[k].1 = 0,
+            (false, None) => {}
+            (true, k) => {
+                let k = k.unwrap_or_else(|| {
+                    w.passes.push((w.pc, 0));
+                    w.passes.len() - 1
+                });
+                w.passes[k].1 += 1;
+                let n = w.passes[k].1;
+                if n >= self.limit && self.cut.get().is_none_or(|c| n > c.1) {
+                    self.cut.set(Some((w.pc as u32, n)));
+                }
+            }
         }
         mem.inner.step(offset, w.pc as u32, on);
         Ok(())
@@ -1280,7 +1360,7 @@ impl Machine {
             }
             Encoding::Ds => self.ds(w, name, f, lds).map(|()| Next::Step),
             Encoding::Mubuf | Encoding::Mtbuf => {
-                mem.inner.typed(name.contains("_format"));
+                mem.inner.typed(inst.encoding == Encoding::Mubuf && name.contains("_format"));
                 let r = self.buffer(w, name, f, mem).map(|()| Next::Step);
                 mem.inner.typed(false);
                 r
@@ -2134,6 +2214,8 @@ thread_local! {
     /// NaN sources since [`picks`] last said.
     static PICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PICKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The first legacy product taken plain where a zero met an infinity or a NaN ([`met`]).
+    static MET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Whether the VALU instruction running on this thread rounds 16-bit results toward
     /// zero (`MODE`), which [`f16_from_f64`] does then.
     static ROUND16: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2143,6 +2225,33 @@ thread_local! {
 /// one that [`Memory::picked`] moves.
 pub fn picks() -> bool {
     PICKS.replace(false)
+}
+
+/// Where a run on this thread with [`Memory::plain`] first met a zero and an infinity or a NaN
+/// in a legacy product the translation takes plain, since this last said.
+pub fn met() -> Option<u32> {
+    MET.take()
+}
+
+/// The [`Alu`] of a legacy product at `pc` taken plain: `plain`'s lanes where the factors are
+/// finite, `legacy`'s (the console's) where a zero meets an infinity or a NaN ([`met`], but
+/// not a clamped one: the host's saturate makes the plain product's NaN the console's 0).
+fn where_finite(plain: Alu, legacy: Alu, pc: u32) -> Alu {
+    Box::new(move |cols, on, clamp, t, out, bits| {
+        let mut console = *out;
+        legacy(cols, on, clamp, t, &mut console, &mut bits.clone())?;
+        plain(cols, on, clamp, t, out, bits)?;
+        for lane in (0..64).filter(|l| on >> l & 1 == 1) {
+            let [x, y] = [0, 1].map(|k| f32::from_bits(cols[k][lane] as u32));
+            if (x == 0.0 || y == 0.0) && !(x.is_finite() && y.is_finite()) {
+                out[lane] = console[lane];
+                if !clamp {
+                    MET.set(MET.get().or(Some(pc)));
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// `x` to f16 where [`narrows`] says the translation narrows: to nearest
@@ -2573,9 +2682,13 @@ impl Machine {
         let nudge = if self.nudge != 0 && approximate(name) && !turned { self.nudge_at(pc) } else { 0 };
         let host = if self.plain.binary_search(&pc).is_ok() { plain(name) } else { name };
         let op = if self.unfused { unfused(host) } else { host };
+        let alu = match alu(op) {
+            Ok(plain) if host != name => alu(name).map(|legacy| where_finite(plain, legacy, pc as u32)),
+            alu => alu,
+        };
         let regroup = self.regroup.0 != 0 && self.regroup.1.binary_search(&pc).is_ok();
         let neg = v.neg ^ if name.starts_with("v_subrev_f") { 1 } else if name.starts_with("v_sub_f") { 2 } else { 0 };
-        Ok(Decoded { dt, srcs, neg, compare, mask_src, flush, turned, nudge, regroup, alu: alu(op) })
+        Ok(Decoded { dt, srcs, neg, compare, mask_src, flush, turned, nudge, regroup, alu })
     }
 
     fn valu(&self, w: &mut Wave, inst: &Instruction, name: &str, v: &Valu, mem: &mut Mem) -> R<()> {
@@ -2716,8 +2829,15 @@ impl Machine {
         for lane in (0..lanes).filter(|&l| on >> l & 1 != 0 && (float_dst || nudge != 0 || regroup)) {
             let typed = [(cols[0][lane], tys[0]), (cols[1][lane], tys[1]), (cols[2][lane], tys[2])];
             out[lane] = match out[lane] {
-                // A normal result of an approximate instruction, off by `nudge`.
-                r if nudge != 0 && matches!(class(r, dt), 3 | 8) && !exact(op, typed[0], (r, dt)) => float_out(r.wrapping_add_signed(nudge.into()), dt, v, &typed[..n]),
+                // A normal result of an approximate instruction, off by `nudge`: a 32-bit sine's or
+                // cosine's by as many units as make 2^-22. The card's sine of the console's turns is
+                // within 2^-23 of the exact one, but in a vertex shader the AMD compiler takes the
+                // radians back to turns rounded, a unit of the turns off for 1 in 6 (vs_stars
+                // `6e750a37`: 1.75 × 2^-23).
+                r if nudge != 0 && matches!(class(r, dt), 3 | 8) && !exact(op, typed[0], (r, dt)) => {
+                    let units = if matches!(op, "v_sin" | "v_cos") && dt == Ty::F32 { 128u64.saturating_sub(r >> 23 & 0xFF).min(23) } else { 0 };
+                    float_out(r.wrapping_add_signed(i64::from(nudge) << units), dt, v, &typed[..n])
+                }
                 // A normal product a host may regroup, off by `regroup`.
                 r if regroup && matches!(class(r, dt), 3 | 8) => float_out(r.wrapping_add_signed(self.regroup.0.into()), dt, v, &typed[..n]),
                 r if float_dst => float_out(r, dt, v, &typed[..n]),
@@ -2889,13 +3009,14 @@ impl Machine {
                     a[i] = if half { f16_to_f64(b as u16) } else { f64::from(f32::from_bits(b)) };
                     typed[i] = (u64::from(b), t);
                 }
+                // The host's f32 multiply-add (its `FMad`, which it may not fuse).
+                let f32_mad = if self.unfused { (a[0] as f32 * a[1] as f32) + a[2] as f32 } else { (a[0] as f32).mul_add(a[1] as f32, a[2] as f32) };
                 let r = if kind == "_f32" {
-                    let r = (a[0] as f32).mul_add(a[1] as f32, a[2] as f32);
-                    float_out(u64::from(r.to_bits()), Ty::F32, v, &typed)
+                    float_out(u64::from(f32_mad.to_bits()), Ty::F32, v, &typed)
                 } else {
-                    // Narrowed: the host's f32 multiply-add, toward zero.
-                    let h = if NARROWED.get() {
-                        f16_narrowed(f64::from((a[0] as f32).mul_add(a[1] as f32, a[2] as f32)))
+                    // Narrowed or unfused: that f32, toward zero or to nearest.
+                    let h = if NARROWED.get() || self.unfused {
+                        f16_narrowed(f64::from(f32_mad))
                     } else {
                         fma_f16(a[0], a[1], a[2])
                     };
@@ -3995,7 +4116,9 @@ impl Machine {
                 let mut values = [0u32; 4];
                 if let Some(at) = at {
                     let mut buf = [0u8; 16];
+                    mem.loading(w, Some(lane));
                     mem.read(at, &mut buf[..bytes])?;
+                    mem.loading(w, None);
                     let element = u128::from_le_bytes(buf);
                     for (k, v) in values.iter_mut().enumerate().take(channels) {
                         let sel = match dst_sel {
@@ -4102,6 +4225,7 @@ impl Machine {
                 if exec >> lane & 1 == 0 {
                     continue;
                 }
+                mem.loading(w, Some(lane));
                 if size >= 4 {
                     for j in 0..size / 4 {
                         let v = match locate(lane, 4 * j, 4) {
@@ -4129,6 +4253,7 @@ impl Machine {
                     Some(true) => old & 0xFFFF | v << 16,
                 });
             }
+            mem.loading(w, None);
             return Ok(());
         }
         if let Some(ty) = op.strip_prefix("store_") {
@@ -4617,6 +4742,34 @@ pub mod tests {
         assert_eq!(got, [0xF, 6, 1, 0, 0, 0, 0xF, 9]);
     }
 
+    /// A loop a wave branches back to as many times as the translation lets a compute lane
+    /// pass it ([`shaders::emit::LOOP_LIMIT`]) or more is cut, its passes all told; one it
+    /// comes to anew between passes (an inner loop, three quarters of that each time the
+    /// outer one passes) is not.
+    #[test]
+    fn a_loop_passed_as_often_as_the_translation_lets_a_lane_is_cut() {
+        let limit = shaders::emit::LOOP_LIMIT[2];
+        // (at byte 4) s12 = 0; outer: s10 = 0; inner: s10 += 1, back while s10 < n; s12 += 1, back while s12 < outer.
+        let looped = |n: u32, outer: u32| {
+            let b = [
+                sop1("s_mov_b32", 12, k(0)),
+                sop1("s_mov_b32", 10, k(0)),
+                sop2("s_add_u32", 10, 10, k(1)),
+                sopc("s_cmp_lt_u32", 10, LIT),
+                n,
+                sopp("s_cbranch_scc1", -4),
+                sop2("s_add_u32", 12, 12, k(1)),
+                sopc("s_cmp_lt_u32", 12, LIT),
+                outer,
+                sopp("s_cbranch_scc1", -9),
+            ];
+            run_in(&b, false, 1, &[], &mut Ranges::default())
+        };
+        assert!(looped(limit / 4 * 3, 2).is_ok());
+        // (every pass counted, the loop run to its end)
+        assert!(matches!(looped(limit + 2, 1), Err(Error::Cut { offset: 12, limit: l, passes }) if l == limit && passes == limit + 1), "{:?}", looped(limit + 2, 1));
+    }
+
     #[test]
     fn scalar_branches_loop_and_far_jumps_land_where_the_isa_says() {
         let body = vec![
@@ -4903,6 +5056,20 @@ pub mod tests {
             vop1("v_mov_b32", 6, k(1)),
             vop2("v_cndmask_b32", 5, k(2), 6),
         ]
+    }
+
+    /// A loop past the budget: one whose wave comes back to a state it was in (s0 & 0 each
+    /// pass, a walk back to its node), at its place; one that counts (s0 + 1), not.
+    #[test]
+    fn a_loop_past_the_budget_that_comes_back_to_a_state_is_one_that_does_not_end() {
+        // (the body at byte 4: s0 = s0 op k, then a branch back to it)
+        for (op, k, ends) in [("s_and_b32", 0, false), ("s_add_u32", 1, true)] {
+            let b = [sop2(op, 0, 0, 128 + k), sopp("s_branch", -2)];
+            match run_in(&b, false, 1, &[], &mut Ranges::default()) {
+                Err(Error::Budget { looping }) => assert!(if ends { looping.is_none() } else { matches!(looping, Some(4 | 8)) }, "{op}: {looping:?}"),
+                other => panic!("{op}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -5307,15 +5474,22 @@ pub mod tests {
             let ran = run_wave(&three, &start, &mut [], &mut Taken(Ranges::default(), 0, false, false)).unwrap();
             assert_eq!(ran.exports[0].lanes[0].1[0], Some(once), "{a:#x} * {b:#x} + {c:#x}");
         }
-        // A legacy product of 0 and an infinity is 0, a plain one a NaN.
-        let legacy = [vop2("v_mul_legacy_f32", 1, 128, 0), 0xF800_00C1, 0x0000_0001, ENDPGM];
-        let legacy = NativeProgram { code: legacy.iter().flat_map(|w| w.to_le_bytes()).collect(), ..program.clone() };
-        let ran = |plain| {
-            let start = Start { vgprs: vec![(0, vec![f32::INFINITY.to_bits()])], exec: 1, ..Start::default() };
+        // A legacy product of 0 and an infinity is 0, in a plain run too where the translation
+        // tests the zero (a factor it does not show finite), meeting nothing [`met`] says.
+        let run_legacy = |code: &[u32], plain, x: u32| {
+            let legacy = NativeProgram { code: code.iter().flat_map(|w| w.to_le_bytes()).collect(), ..program.clone() };
+            let start = Start { vgprs: vec![(0, vec![x])], exec: 1, ..Start::default() };
             run_wave(&legacy, &start, &mut [], &mut Taken(Ranges::default(), 0, false, plain)).unwrap().exports[0].lanes[0].1[0]
         };
-        assert_eq!(ran(false), Some(0));
-        assert!(ran(true).is_some_and(|x| f32::from_bits(x).is_nan()));
+        let tested = [vop2("v_mul_legacy_f32", 1, 128, 0), 0xF800_00C1, 0x0000_0001, ENDPGM];
+        for plain in [false, true] {
+            assert_eq!((run_legacy(&tested, plain, f32::INFINITY.to_bits()), met()), (Some(0), None));
+        }
+        // Of finite factors (0 and a converted integer) the translation takes the product plain:
+        // a plain run's has the zero's sign.
+        let plain = [vop1("v_cvt_f32_i32", 1, v(0)), vop2("v_mul_legacy_f32", 1, 128, 1), 0xF800_00C1, 0x0000_0001, ENDPGM];
+        let minus5 = (-5i32) as u32;
+        assert_eq!((run_legacy(&plain, false, minus5), run_legacy(&plain, true, minus5), met()), (Some(0), Some(0x8000_0000), None));
         // A call of the caller's routine loads its registers and goes on;
         // one of any other address outside the program is refused.
         let calls = [sop1("s_swappc_b64", 6, 6), vop2("v_mul_f32", 2, v(0), 0), 0xF800_00C3, 0x0000_0200, ENDPGM];

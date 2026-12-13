@@ -5431,6 +5431,9 @@ impl State {
         let is_uav = kind == ResourceType::Uav;
         let stores = STORES.get();
         let maybe_touch = taken.deferred_touch(is_uav, stores)?;
+        if !is_uav && crate::mip_sim::active() {
+            taken.observe_mip();
+        }
         if let Some(touch) = maybe_touch {
             self.push_deferred_touch(touch);
         }
@@ -6714,6 +6717,12 @@ fn readable(
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
+    if kind != ResourceType::Uav && crate::mip_sim::active() {
+        match staged {
+            Some(taken) => taken.observe_mip(),
+            None => crate::texevents::observe_mip(view),
+        }
+    }
     #[cfg(feature = "diagnostics")]
     crate::texevents::picked(view);
     #[cfg(feature = "diagnostics")]

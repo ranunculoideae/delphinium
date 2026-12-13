@@ -28,10 +28,13 @@
 //! Writers lock the staging lanes for the pages they touch. A multi-page
 //! update takes those locks in lane order and queues one contiguous copy.
 //!
+use std::cell::RefCell;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
@@ -230,16 +233,17 @@ fn with_thread_slot<R>(f: impl FnOnce(&Slot) -> R) -> R {
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let slots: Vec<Arc<Slot>> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut released = Vec::new();
     for slot in &slots {
         let Ok(mut feed) = slot.feed.try_lock() else { continue };
-        let released = feed.state.staging.trim(finished, now);
-        drop(feed);
-        if !released.is_empty() {
-            tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
-        }
+        released.extend(feed.state.staging.trim(finished, now));
     }
     if let Ok(mut staging) = RECORDS.try_lock() {
-        staging.trim(finished, now);
+        released.extend(staging.trim(finished, now));
+    }
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        crate::host::reap_now(0, released);
     }
 }
 
@@ -319,36 +323,6 @@ fn can_coalesce_span(
     }
 }
 
-/// Whether an incoming write `(epoch, at, len)` can extend the most recent
-/// queued copy in-place via [`Staging::extend_last`], returning
-/// `(arena, expected_end, merged_len)`.
-#[cfg(test)]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn can_extend_span(
-    prev_bulk: bool,
-    prev_epoch: u64,
-    prev_arena: Option<usize>,
-    prev_offset: u64,
-    prev_at: u64,
-    prev_len: u64,
-    epoch: u64,
-    at: u64,
-    len: u64,
-) -> Option<(usize, u64, u64)> {
-    if !prev_bulk
-        && prev_epoch == epoch
-        && prev_at.checked_add(prev_len) == Some(at)
-        && let Some(arena) = prev_arena
-        && let Some(expected_end) = prev_offset.checked_add(prev_len)
-        && let Some(merged_len) = prev_len.checked_add(len)
-    {
-        Some((arena, expected_end, merged_len))
-    } else {
-        None
-    }
-}
-
 impl FeedState {
     /// Appends a queued copy, coalescing with the previous entry when no other
     /// thread has published since it and both come from the same staging arena
@@ -363,7 +337,7 @@ impl FeedState {
         let cur_seq = SEQ.load(Ordering::Acquire);
         if let Some(prev) = self.queued.last_mut()
             && prev.seq == cur_seq
-            && prev.buffer == buffer
+            && prev.buffer.as_raw() == buffer.as_raw()
             && let Some(merged_len) = can_coalesce_span(
                 prev.arena,
                 prev.offset,
@@ -895,70 +869,106 @@ const WINDOW: u32 = 1024;
 /// Upload memory of the scatter's piece records and windows.
 static RECORDS: Mutex<Staging> = Mutex::new(Staging::new("upload memory of the fed graphics heap's scatter records", uploads_made));
 
-/// A bit a byte of the heap, clear between batches ([`pieces`]).
-static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Raw COM pointer key for comparing `ID3D12Resource`s without `QueryInterface`.
+#[derive(Clone, Copy)]
+struct BufPtr<'a>(&'a ID3D12Resource);
 
-/// Calls `run` with each stretch `(heap offset, bytes)` of `[at, at + len)` not set in `seen` (a
-/// bit a heap byte), in order (one stretch may come as several, one after the other), and sets
-/// them all.
-fn uncovered(seen: &mut Vec<u64>, at: u64, len: u64, mut run: impl FnMut(u64, u64)) {
-    let end = at + len;
-    if (seen.len() as u64) < end.div_ceil(64) {
-        seen.resize(end.div_ceil(64) as usize, 0);
+impl PartialEq for BufPtr<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_raw() == other.0.as_raw()
     }
-    let mut a = at;
-    while a < end {
-        let (w, last) = ((a / 64) as usize, (end / 64) as usize);
-        if a % 64 == 0 && w < last && seen[w] == 0 {
-            // Whole words none of which is set, at once.
-            let n = seen[w..last].iter().position(|&x| x != 0).unwrap_or(last - w);
-            seen[w..w + n].fill(u64::MAX);
-            run(a, n as u64 * 64);
-            a += n as u64 * 64;
-            continue;
-        }
-        let (lo, hi) = (a % 64, (end - (a & !63)).min(64));
-        let mask = (u64::MAX >> (64 - (hi - lo))) << lo;
-        let mut free = !seen[w] & mask;
-        seen[w] |= mask;
-        while free != 0 {
-            let (s, n) = (free.trailing_zeros() as u64, (!(free >> free.trailing_zeros())).trailing_zeros() as u64);
-            run((a & !63) + s, n);
-            free &= !((u64::MAX >> (64 - n)) << s);
-        }
-        a = (a & !63) + hi;
-    }
+}
+
+impl Eq for BufPtr<'_> {}
+
+#[derive(Default)]
+struct ScatterScratch {
+    events: Vec<(u64, u32)>,
+    ended: Vec<bool>,
+    heap: BinaryHeap<u32>,
+    records: Vec<u32>,
+}
+
+thread_local! {
+    static SCATTER_SCRATCH: RefCell<ScatterScratch> = RefCell::new(ScatterScratch::default());
 }
 
 /// What a batch of copies `(upload buffer, upload offset, heap offset, bytes)`, in order of
 /// publication, writes: of each copy, what no later one writes; as pieces `[upload offset,
-/// heap offset, bytes]` by upload buffer, each buffer's in order of publication. `seen` (a bit a
-/// heap byte) is clear before and after.
-fn pieces<B: PartialEq + Copy>(
-    batch: impl DoubleEndedIterator<Item = (B, u64, u64, u64)> + Clone,
-    seen: &mut Vec<u64>,
+/// heap offset, bytes]` by upload buffer, each buffer's in upload order.
+fn pieces<'a, C, B: PartialEq + Copy>(
+    batch: &'a [C],
+    mut get: impl FnMut(&'a C) -> (B, u64, u64, u64),
+    scratch: &mut ScatterScratch,
 ) -> Vec<(B, Vec<[u32; 3]>)> {
     let mut out: Vec<(B, Vec<[u32; 3]>)> = Vec::new();
-    for (buffer, offset, at, len) in batch.clone().rev() {
+    if batch.is_empty() {
+        return out;
+    }
+    scratch.events.clear();
+    scratch.events.reserve(batch.len() * 2);
+    scratch.ended.clear();
+    scratch.ended.resize(batch.len(), false);
+    scratch.heap.clear();
+    const START_BIT: u32 = 1 << 31;
+    for (idx, item) in batch.iter().enumerate() {
+        let (_, _, at, len) = get(item);
+        if len == 0 {
+            continue;
+        }
+        let i = idx as u32;
+        scratch.events.push((at, START_BIT | i));
+        scratch.events.push((at + len, i));
+    }
+    scratch.events.sort_unstable();
+    let mut top: Option<u32> = None;
+    let mut run_start = 0u64;
+    let mut emit = |idx: u32, a: u64, n: u64| {
+        let (buffer, offset, at, _) = get(&batch[idx as usize]);
         let i = out.iter().position(|o| o.0 == buffer).unwrap_or_else(|| {
             out.push((buffer, Vec::new()));
             out.len() - 1
         });
-        let v = &mut out[i].1;
-        let first = v.len();
-        uncovered(seen, at, len, |a, n| match v[first..].last_mut() {
-            Some(p) if u64::from(p[1] + p[2]) == a => p[2] += n as u32,
-            _ => v.push([(offset + a - at) as u32, a as u32, n as u32]),
-        });
-        v[first..].reverse();
+        out[i].1.push([(offset + a - at) as u32, a as u32, n as u32]);
+    };
+    for &(pos, tag) in &scratch.events {
+        let i = tag & !START_BIT;
+        if tag & START_BIT != 0 {
+            match top {
+                None => {
+                    top = Some(i);
+                    run_start = pos;
+                }
+                Some(t) if i > t => {
+                    if pos > run_start {
+                        emit(t, run_start, pos - run_start);
+                    }
+                    scratch.heap.push(t);
+                    top = Some(i);
+                    run_start = pos;
+                }
+                Some(_) => scratch.heap.push(i),
+            }
+        } else {
+            scratch.ended[i as usize] = true;
+            if top == Some(i) {
+                if pos > run_start {
+                    emit(i, run_start, pos - run_start);
+                }
+                top = loop {
+                    match scratch.heap.pop() {
+                        Some(x) if scratch.ended[x as usize] => continue,
+                        other => break other,
+                    }
+                };
+                run_start = pos;
+            }
+        }
     }
-    for (_, _, at, len) in batch.filter(|c| c.3 > 0) {
-        seen[(at / 64) as usize..=((at + len - 1) / 64) as usize].fill(0);
+    for (_, v) in &mut out {
+        v.sort_unstable_by_key(|p| p[0]);
     }
-    out.retain_mut(|(_, v)| {
-        v.reverse();
-        !v.is_empty()
-    });
     out
 }
 
@@ -981,61 +991,80 @@ pub(crate) fn record_scatter(
     let Some(pass) = PASS.get_or_init(|| crate::rt::pass(&crate::host::host()?.device, "scatter", CODE, &shape)) else {
         crate::host::fail(format_args!("the fed graphics heap's scatter has no pipeline"));
     };
-    let pieces = pieces(batch.iter().map(|q| (&q.buffer, q.offset, q.at, q.len)), &mut SEEN.lock().unwrap_or_else(|e| e.into_inner()));
-    let n = pieces.iter().map(|(_, v)| v.len()).sum::<usize>();
-    count(n as u64, pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum());
-    // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
-    // piece ending past its start, then the count: the dispatch's t1 and t2.
-    let mut records: Vec<u32> = Vec::with_capacity(3 * n);
-    let mut dispatches = Vec::with_capacity(pieces.len());
-    for (buffer, v) in &pieces {
-        let (base, end) = (v[0][0] & !3, v[v.len() - 1][0] + v[v.len() - 1][2]);
-        let groups = (end - base).div_ceil(WINDOW);
-        let at = records.len() as u64 * 4;
-        records.extend(v.iter().flatten());
-        let mut i = 0;
-        for w in 0..groups {
-            while v[i][0] + v[i][2] <= base + w * WINDOW {
-                i += 1;
-            }
-            records.push(i as u32);
+    SCATTER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let pieces = pieces(batch, |q| (BufPtr(&q.buffer), q.offset, q.at, q.len), &mut scratch);
+        if pieces.is_empty() {
+            count(0, 0);
+            return None;
         }
-        records.push(v.len() as u32);
-        dispatches.push((buffer, [base, end, v.len() as u32], at, groups));
-    }
-    let mut made = None;
-    let cut = loop {
-        match RECORDS.lock().unwrap_or_else(|e| e.into_inner()).cut_from(records.len() as u64 * 4, &mut made) {
-            Ok(cut) => break cut,
-            Err(want) => match want.make() {
-                Some(m) => made = Some(m),
-                None => {
-                    no_upload_memory();
-                    return None;
+        let n = pieces.iter().map(|(_, v)| v.len()).sum::<usize>();
+        let total_groups: usize = pieces
+            .iter()
+            .map(|(_, v)| ((v[v.len() - 1][0] + v[v.len() - 1][2]) - (v[0][0] & !3)).div_ceil(WINDOW) as usize)
+            .sum();
+        count(n as u64, pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum());
+        // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
+        // piece ending past its start, then the count: the dispatch's t1 and t2.
+        let records = &mut scratch.records;
+        records.clear();
+        records.reserve(3 * n + total_groups + pieces.len());
+        let mut dispatches = Vec::with_capacity(pieces.len());
+        for (buffer, v) in &pieces {
+            let (base, end) = (v[0][0] & !3, v[v.len() - 1][0] + v[v.len() - 1][2]);
+            let groups = (end - base).div_ceil(WINDOW);
+            let at = records.len() as u64 * 4;
+            records.extend(v.iter().flatten());
+            let mut i = 0;
+            for w in 0..groups {
+                while v[i][0] + v[i][2] <= base + w * WINDOW {
+                    i += 1;
                 }
-            },
+                records.push(i as u32);
+            }
+            records.push(v.len() as u32);
+            dispatches.push((buffer.0, [base, end, v.len() as u32], at, groups));
         }
-    };
-    // SAFETY: the cut is mapped upload memory of as many bytes, ours alone; the list is open; the
-    // pass is static; the upload buffers and the card buffer stay live until `number` has
-    // finished (the batch's and the records' are held to it).
-    unsafe {
-        std::ptr::copy_nonoverlapping(records.as_ptr(), cut.data.cast(), records.len());
-        list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pso);
-        list.SetComputeRootUnorderedAccessView(4, heap.GetGPUVirtualAddress());
-        let address = cut.buffer.GetGPUVirtualAddress() + cut.offset;
-        for (buffer, shape, at, groups) in dispatches {
-            list.SetComputeRoot32BitConstants(0, 3, shape.as_ptr().cast(), 0);
-            list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
-            list.SetComputeRootShaderResourceView(2, address + at);
-            list.SetComputeRootShaderResourceView(3, address + at + u64::from(shape[2]) * 12);
-            list.Dispatch(groups, 1, 1);
+        let mut made = None;
+        let cut = loop {
+            let mut staging = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+            match staging.cut_from(records.len() as u64 * 4, &mut made) {
+                Ok(cut) => {
+                    staging.taken(cut.arena, number);
+                    break cut;
+                }
+                Err(want) => {
+                    drop(staging);
+                    match want.make() {
+                        Some(m) => made = Some(m),
+                        None => {
+                            no_upload_memory();
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
+        // SAFETY: the cut is mapped upload memory of as many bytes, ours alone; the list is open; the
+        // pass is static; the upload buffers and the card buffer stay live until `number` has
+        // finished (the batch's and the records' are held to it).
+        unsafe {
+            std::ptr::copy_nonoverlapping(records.as_ptr(), cut.data.cast(), records.len());
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootUnorderedAccessView(4, heap.GetGPUVirtualAddress());
+            let address = cut.buffer.GetGPUVirtualAddress() + cut.offset;
+            for (buffer, shape, at, groups) in dispatches {
+                list.SetComputeRoot32BitConstants(0, 3, shape.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, address + at);
+                list.SetComputeRootShaderResourceView(3, address + at + u64::from(shape[2]) * 12);
+                list.Dispatch(groups, 1, 1);
+            }
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         }
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
-    }
-    RECORDS.lock().unwrap_or_else(|e| e.into_inner()).taken(cut.arena, number);
-    cut.arena.is_none().then_some(cut.buffer)
+        cut.arena.is_none().then_some(cut.buffer)
+    })
 }
 
 #[cfg(test)]
@@ -1087,7 +1116,7 @@ mod tests {
         // A byte stands for (source, byte of it): the pieces, in any order, write what the copies
         // write one after the other, no byte twice, each source's in its order.
         const HEAP: u64 = 1 << 16;
-        let mut seen = Vec::new();
+        let mut scratch = ScatterScratch::default();
         for seed in 1..200u64 {
             let copies = random_copies(seed, 1 + seed as usize % 60, HEAP, 3, 1 << 20);
             let mut want = vec![u64::MAX; HEAP as usize];
@@ -1097,7 +1126,7 @@ mod tests {
                 }
             }
             let mut got = vec![u64::MAX; HEAP as usize];
-            for (s, v) in pieces(copies.iter().copied(), &mut seen) {
+            for (s, v) in pieces(&copies, |&c| c, &mut scratch) {
                 assert!(v.is_sorted_by_key(|p| p[0]), "seed {seed}: out of upload order");
                 for [offset, at, len] in v {
                     for k in 0..len {
@@ -1108,8 +1137,12 @@ mod tests {
                 }
             }
             assert_eq!(got, want, "seed {seed}");
-            assert!(seen.iter().all(|&w| w == 0), "seed {seed}: seen left set");
         }
+        // Edge cases: empty, zero-length, touching, identical bounds, and full overwrite.
+        assert!(pieces(&[] as &[(usize, u64, u64, u64)], |&c| c, &mut scratch).is_empty());
+        let edge = [(0usize, 0u64, 10u64, 20u64), (1, 0, 10, 20), (0, 20, 30, 0), (0, 32, 30, 10)];
+        let got = pieces(&edge, |&c| c, &mut scratch);
+        assert_eq!(got, vec![(1, vec![[0, 10, 20]]), (0, vec![[32, 30, 10]])]);
     }
 
     #[test]
@@ -1338,113 +1371,6 @@ mod tests {
         }
         assert!(q.len() < 40, "expected substantial coalescing, got {} entries from 200 cuts", q.len());
         assert_eq!(q.iter().map(|e| e.len).sum::<u64>(), total_bytes);
-    }
-
-    #[test]
-    fn adjacent_non_16b_writes_coalesce_into_single_copy() {
-        const COUNT: usize = 100;
-        const REC_LEN: usize = 92;
-        const TOTAL: usize = COUNT * REC_LEN;
-        const BASE_AT: u64 = 0x1000;
-
-        // Negative cases for `can_extend_span`.
-        assert_eq!(can_extend_span(true, 1, Some(0), 0, BASE_AT, 92, 1, BASE_AT + 92, 92), None);
-        assert_eq!(can_extend_span(false, 1, Some(0), 0, BASE_AT, 92, 2, BASE_AT + 92, 92), None);
-        assert_eq!(can_extend_span(false, 1, None, 0, BASE_AT, 92, 1, BASE_AT + 92, 92), None);
-        assert_eq!(can_extend_span(false, 1, Some(0), 0, BASE_AT, 92, 1, BASE_AT + 96, 92), None);
-        assert_eq!(can_extend_span(false, 1, Some(0), 0, BASE_AT, 1, 1, BASE_AT + 1, u64::MAX), None);
-
-        struct MockArena {
-            buf: Vec<u8>,
-            used: u64,
-            last_end: usize,
-            waiting: u32,
-        }
-        impl MockArena {
-            fn cut(&mut self, len: usize) -> (u64, &mut [u8]) {
-                let at = self.used as usize;
-                self.used += (len as u64).max(1).next_multiple_of(16);
-                self.last_end = at + len;
-                self.waiting += 1;
-                (at as u64, &mut self.buf[at..at + len])
-            }
-            fn extend_last(&mut self, expected_end: u64, add_len: usize) -> Option<&mut [u8]> {
-                if add_len == 0 || self.waiting == 0 || self.last_end as u64 != expected_end {
-                    return None;
-                }
-                let new_end = self.last_end.checked_add(add_len)?;
-                if new_end > self.buf.len() {
-                    return None;
-                }
-                let start = self.last_end;
-                self.last_end = new_end;
-                self.used = (new_end as u64).next_multiple_of(16).min(self.buf.len() as u64);
-                Some(&mut self.buf[start..new_end])
-            }
-        }
-        struct FakeQueued {
-            arena: Option<usize>,
-            offset: u64,
-            at: u64,
-            len: u64,
-            epoch: u64,
-            bulk: bool,
-        }
-
-        let src: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(37).wrapping_add(13) & 0xff) as u8).collect();
-        let mut arena = MockArena { buf: vec![0u8; 64 * 1024], used: 0, last_end: 0, waiting: 0 };
-        let mut queued: Vec<FakeQueued> = Vec::new();
-        let epoch = 7u64;
-
-        for i in 0..COUNT {
-            let at = BASE_AT + (i * REC_LEN) as u64;
-            let chunk = &src[i * REC_LEN..(i + 1) * REC_LEN];
-            if let Some(prev) = queued.last_mut()
-                && let Some((_a, expected_end, merged_len)) = can_extend_span(
-                    prev.bulk,
-                    prev.epoch,
-                    prev.arena,
-                    prev.offset,
-                    prev.at,
-                    prev.len,
-                    epoch,
-                    at,
-                    REC_LEN as u64,
-                )
-                && let Some(dst) = arena.extend_last(expected_end, REC_LEN)
-            {
-                dst.copy_from_slice(chunk);
-                prev.len = merged_len;
-            } else {
-                let (offset, dst) = arena.cut(REC_LEN);
-                dst.copy_from_slice(chunk);
-                queued.push(FakeQueued { arena: Some(0), offset, at, len: REC_LEN as u64, epoch, bulk: false });
-            }
-        }
-
-        assert_eq!(queued.len(), 1, "100 adjacent 92-byte writes must coalesce into 1 Queued copy");
-        assert_eq!(queued[0].offset, 0);
-        assert_eq!(queued[0].at, BASE_AT);
-        assert_eq!(queued[0].len, TOTAL as u64);
-        assert_eq!(arena.waiting, 1, "extend_last must not bump arena waiting count");
-        assert_eq!(arena.last_end, TOTAL);
-        assert_eq!(arena.used, (TOTAL as u64).next_multiple_of(16));
-        assert_eq!(&arena.buf[..TOTAL], &src[..], "exact byte contents must be preserved");
-
-        // A non-adjacent write after an unaligned extended span (3 * 92 = 276) starts at 16-byte aligned 288.
-        let mut arena2 = MockArena { buf: vec![0u8; 4096], used: 0, last_end: 0, waiting: 0 };
-        let (off0, dst0) = arena2.cut(REC_LEN);
-        dst0.copy_from_slice(&src[0..REC_LEN]);
-        arena2.extend_last(REC_LEN as u64, REC_LEN).unwrap().copy_from_slice(&src[REC_LEN..2 * REC_LEN]);
-        arena2.extend_last((2 * REC_LEN) as u64, REC_LEN).unwrap().copy_from_slice(&src[2 * REC_LEN..3 * REC_LEN]);
-        assert_eq!(off0, 0);
-        assert_eq!(arena2.last_end, 276);
-        assert_eq!(arena2.used, 288);
-        let (off1, dst1) = arena2.cut(REC_LEN);
-        dst1.copy_from_slice(&src[3 * REC_LEN..4 * REC_LEN]);
-        assert_eq!(off1, 288);
-        assert_eq!(&arena2.buf[0..276], &src[0..276]);
-        assert_eq!(&arena2.buf[288..288 + REC_LEN], &src[3 * REC_LEN..4 * REC_LEN]);
     }
 
     #[test]

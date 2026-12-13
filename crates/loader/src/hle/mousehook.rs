@@ -280,14 +280,19 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
-pub fn is_radial_wheel_active() -> bool {
+/// Whether the title is in play: a player, and no frontend, pause or shop menu.
+pub fn in_play() -> bool {
     let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return false;
-    }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `BASE` is set only for the known build.
+    base != 0 && unsafe { in_play_at(base) }
+}
+
+/// [`in_play`] for the image at `base`.
+///
+/// # Safety
+/// `base` is the known build's image; the RVAs lie in its `.data`.
+unsafe fn in_play_at(base: usize) -> bool {
+    // SAFETY: the caller's promise.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -297,16 +302,24 @@ pub fn is_radial_wheel_active() -> bool {
         {
             return false;
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
-        }
+        hud_table(base).is_none_or(|(entries, count)| {
+            !hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                && !hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+        })
     }
-    false
+}
+
+/// Whether the title shows its weapon / equipment / radio wheel
+/// (`hud_quick_select`), in play.
+pub fn is_radial_wheel_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for the known build.
+    base != 0
+        && unsafe {
+            in_play_at(base)
+                && hud_table(base)
+                    .is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_QUICK_SELECT))
+        }
 }
 
 /// Places the look hook when mouse and keyboard are on and the image is

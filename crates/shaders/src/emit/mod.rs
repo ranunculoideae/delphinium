@@ -140,7 +140,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use container::SigElement;
 pub use sampler::StaticSampler;
-pub use lower::{half_outputs, host_uses_wave32, input_half, integer_image_loads, packed_half, set_host_max_wave};
+pub use lower::{LOOP_LIMIT, half_outputs, host_uses_wave32, input_half, integer_image_loads, packed_half, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_VIEWS, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -288,6 +288,13 @@ pub fn as_replaced(host: &mut HostShader, layout: &[RootParam], first: u32, user
     let read = |u: &UserData| user.is_some_and(|line| line.split_whitespace().any(|w| u.word() == w));
     user_data.retain(|u| !slot_word(u) || read(u));
     user_data.sort_by_key(|u| u.index);
+}
+
+/// The first of the dwords a replacement's `.user` line names that the translation's user data
+/// `data` does not have: one written for another translation, which the layer refuses (and
+/// shader-diff's `--hand` with it).
+pub fn unmet<'a>(user: &'a str, data: &[UserData]) -> Option<&'a str> {
+    user.split_whitespace().find(|w| !data.iter().any(|u| u.word() == *w))
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -552,6 +559,10 @@ fn emit_forms(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // (the forms without the stall guard, below, leave theirs for this one's last resort)
+    if !ir::stall_guard_off() {
+        lower::take_turns_apart();
+    }
     lower::take_live_quads();
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
@@ -760,6 +771,11 @@ fn emit_forms(
                     return again;
                 }
             }
+        }
+        // Still at 64 lanes for a returning LDS atomic no form brings both halves to each
+        // time: the halves take it unordered, as before they took it in turn.
+        if !ir::stall_guard_off() && lower::take_turns_apart() {
+            return lower::with_unordered_turns(|| emit_forms(c, rule, native, p, st, io, res));
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane

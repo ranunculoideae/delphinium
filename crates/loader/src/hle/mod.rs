@@ -37,6 +37,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod native_actions;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;

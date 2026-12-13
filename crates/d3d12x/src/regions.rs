@@ -942,31 +942,34 @@ pub fn mapped_pages_from(pages: MappedPages) {
     let _ = MAPPED_PAGES.set(pages);
 }
 
-/// Potential savings for whole-page buffers with identical ordered backing.
-/// Matching pages alone say nothing about overlapping lifetimes or queue waits.
-fn matching_buffers(ranges: &[(usize, usize)], mapped: &[(usize, [usize; 2])]) -> usize {
+/// Upper bound for sharing 64 KiB tiles among whole-page buffer copies.
+/// A repeated page inside one buffer, padding or an incomplete mapping
+/// keeps that buffer private. This says nothing about queue synchronization.
+fn duplicate_tiles(ranges: &[(usize, usize)], mapped: &[(usize, [usize; 2])]) -> usize {
     const PAGE: usize = 64 << 10;
     let pages: std::collections::HashMap<_, _> = mapped.iter().copied().collect();
     let mut seen = std::collections::HashSet::new();
+    let mut local = std::collections::HashSet::new();
     let mut bytes = 0;
     for &(start, end) in ranges {
         if start >= end || start % PAGE != 0 || end % PAGE != 0 {
             continue;
         }
-        let key: Option<Vec<_>> = (start..end).step_by(PAGE).map(|a| pages.get(&a).copied()).collect();
-        if let Some(key) = key && !seen.insert(key) {
-            bytes += end - start;
+        local.clear();
+        if (start..end).step_by(PAGE).all(|a| pages.get(&a).is_some_and(|&id| local.insert(id))) {
+            bytes += local.drain().filter(|&id| !seen.insert(id)).count() * PAGE;
         }
     }
     bytes
 }
 
 /// Sample once per overlay report. Never use page matches to authorize aliasing.
-pub(crate) fn matching_pool_bytes() -> Option<usize> {
+pub(crate) fn duplicate_pool_tile_bytes() -> Option<usize> {
     let ask = MAPPED_PAGES.get()?;
     let mut mapped = Vec::new();
     let mut buffers = Vec::new();
-    for (from, to) in pool_ranges() {
+    let ranges = pool_ranges();
+    for &(from, to) in &ranges {
         for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64)? {
             if !window {
                 buffers.push((start as usize, (start + len) as usize));
@@ -976,7 +979,57 @@ pub(crate) fn matching_pool_bytes() -> Option<usize> {
             return None;
         }
     }
-    Some(matching_buffers(&buffers, &mapped))
+    if !ranges.is_empty()
+        && let Some(dir) = std::env::var_os("DELPHINIUM_ALIAS_TRACE").filter(|s| !s.is_empty())
+        && let Some(mut rows) = crate::resource::pool_textures(&ranges)
+    {
+        rows.extend(buffers.iter().map(|&(lo, hi)| (lo, hi - lo, (hi - lo).next_multiple_of(65536) as u64, 'B')));
+        // Skip a snapshot if a scene change moved the reservation or its pages.
+        let mut after = Vec::new();
+        if !rows.is_empty() && ranges == pool_ranges()
+            && ranges.iter().all(|&(lo, hi)| ask(lo, hi, &mut after)) && after == mapped
+        {
+            rows.sort_unstable();
+            let path = std::path::PathBuf::from(dir).join(format!("pool-{}-{}.txt", std::process::id(), crate::frame::current()));
+            let write = || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut out = std::io::BufWriter::new(std::fs::File::create_new(&path)?);
+                write_pool_trace(&mut out, &rows, &mapped)?;
+                out.flush()
+            };
+            match write() {
+                Ok(()) => tracing::info!(?path, resources = rows.len(), "F9 alias snapshot"),
+                Err(e) => tracing::warn!(?path, %e, "could not write F9 alias snapshot"),
+            }
+        }
+    }
+    Some(duplicate_tiles(&buffers, &mapped))
+}
+
+/// One anonymous snapshot for tools/alias-trial. IDs are local to the
+/// snapshot. Zero denotes a missing page, which forces private placement.
+fn write_pool_trace(
+    out: &mut impl std::io::Write,
+    rows: &[(usize, usize, u64, char)],
+    mapped: &[(usize, [usize; 2])],
+) -> std::io::Result<()> {
+    const PAGE: usize = 64 << 10;
+    let mut ids = std::collections::HashMap::new();
+    let pages: std::collections::HashMap<_, _> = mapped.iter().map(|&(at, key)| {
+        let next = ids.len() + 1;
+        (at, *ids.entry(key).or_insert(next))
+    }).collect();
+    writeln!(out, "alias-v1 {}", rows.len())?;
+    for &(start, len, size, kind) in rows {
+        write!(out, "{kind} {} {len} {size}", start % PAGE)?;
+        let end = start.checked_add(len).ok_or(std::io::ErrorKind::InvalidData)?;
+        let first = if len == 0 { end } else { start - start % PAGE };
+        for at in (first..end).step_by(PAGE) {
+            write!(out, " {}", pages.get(&at).copied().unwrap_or(0))?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 /// Logs what the alias pool's reservation holds on the card and in
@@ -1102,7 +1155,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
                     by_address[1],
                     by_address[2],
                     by_address[3],
-                    mib(matching_buffers(&buffer_ranges, &mapped) as u64),
+                    mib(duplicate_tiles(&buffer_ranges, &mapped) as u64),
                 )
             }
         }
@@ -1843,14 +1896,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_complete_ordered_page_matches_count() {
+    fn snapshot_uses_local_ids_and_marks_holes() {
+        let p = 65536;
+        let pages = [(p, [900, 1]), (2 * p, [901, 1]), (4 * p, [900, 1])];
+        let mut out = Vec::new();
+        write_pool_trace(&mut out, &[(p + 7, p, 131072, 'T'), (3 * p, 2 * p, 131072, 'B')], &pages).unwrap();
+        assert_eq!(out, b"alias-v1 2\nT 7 65536 131072 1 2\nB 0 131072 131072 0 1\n");
+    }
+
+    #[test]
+    fn only_complete_buffers_contribute_duplicate_tiles() {
         const P: usize = 64 << 10;
         let mapped = [1, 2, 2, 1, 1, 2, 1, 2].map(|i| [7, i]);
         let pages: Vec<_> = mapped.into_iter().enumerate().map(|(i, p)| (i * P, p)).collect();
         let ranges = [(0, 2 * P), (2 * P, 4 * P), (4 * P, 6 * P), (6 * P, 8 * P), (1, 2 * P)];
-        assert_eq!(matching_buffers(&ranges, &pages), 4 * P);
-        assert_eq!(matching_buffers(&ranges, &pages[..7]), 2 * P);
-        assert_eq!(matching_buffers(&ranges, &[]), 0);
+        assert_eq!(duplicate_tiles(&ranges, &pages), 6 * P);
+        // The second range contains page 2 twice. It contributes nothing.
+        assert_eq!(duplicate_tiles(&[(0, 2 * P), (P, 3 * P)], &pages), 0);
+        assert_eq!(duplicate_tiles(&[(0, 2 * P), (3 * P, 4 * P)], &pages), P);
+        assert_eq!(duplicate_tiles(&ranges, &pages[..7]), 4 * P);
+        assert_eq!(duplicate_tiles(&ranges, &[]), 0);
     }
 
     #[test]

@@ -370,7 +370,28 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (the title's own control on 1.0.2.1, else X, which also ducks if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "quick_throw",
+        aliases: &[],
+        label: "Quick throw / detonate",
+        about: "The title's own quick throw while aiming, and detonate (build 1.0.2.1). Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "switch_shoulder",
+        aliases: &[],
+        label: "Switch shoulder (aiming)",
+        about: "The title's own camera shoulder swap while aiming (build 1.0.2.1). Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "dive",
+        aliases: &[],
+        label: "Dive (swimming)",
+        about: "The title's own underwater dive while swimming (build 1.0.2.1). Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -536,8 +557,12 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses X). None by default.
+    /// Held while driving: headlights (the title's control, or X). None by default.
     headlights_vks: Vec<u8>,
+    /// The title's own PC controls (`crate::hle::native_actions`). None by default.
+    quick_throw_vks: Vec<u8>,
+    switch_shoulder_vks: Vec<u8>,
+    dive_vks: Vec<u8>,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -929,6 +954,9 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
         headlights_vks: optional_keys(&["headlights"]),
+        quick_throw_vks: optional_keys(&["quick_throw"]),
+        switch_shoulder_vks: optional_keys(&["switch_shoulder"]),
+        dive_vks: optional_keys(&["dive"]),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
         flight: FlightBinds {
@@ -1009,152 +1037,195 @@ fn sync_atomics(s: &LiveStore) {
 fn store() -> &'static Mutex<LiveStore> {
     static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
     STORE.get_or_init(|| {
-        let mut sens = std::env::var("DELPHINIUM_MOUSE_SENS")
-            .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.05)
-            .unwrap_or(1.0);
-        let mut invert_y = std::env::var("DELPHINIUM_MOUSE_INVERT_Y")
-            .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("DELPHINIUM_WHEEL_SCROLL_INVERT")
-            .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("DELPHINIUM_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .ok()
-            .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
-        let mut enabled = controls_mode() != ControlsMode::Pad;
-
-        let mut custom: HashMap<String, String> = HashMap::new();
-        let mut raw_text = String::new();
-        let mut loaded_path: Option<PathBuf> = None;
         let settings = crate::hle::runtime::title().settings_file();
-        match super::controls::read_controls_file(settings.parent()) {
+        let live = match super::controls::read_controls_file(settings.parent()) {
             Ok((path, bytes)) => {
                 let text = decode_controls(&bytes);
-                custom = parse_ini_text(&text);
-                raw_text = text;
-                tracing::info!(path = %path.display(), entries = custom.len(), "loaded custom controls.ini");
-                loaded_path = Some(path);
+                tracing::info!(path = %path.display(), "loaded custom controls.ini");
+                live_store(path, text)
             }
-            Err(tried) => tracing::debug!(
-                searched = ?tried,
-                "no controls.ini found (default keybinds in use; configure in F10 or set DELPHINIUM_CONTROLS_INI)"
-            ),
-        }
-
-        if let Some(v) = custom
-            .get("sensitivity")
-            .or_else(|| custom.get("mouse_sensitivity"))
-            .and_then(|s| s.parse::<f32>().ok())
-        {
-            if v.is_finite() && v >= 0.01 {
-                sens = v;
+            Err(tried) => {
+                tracing::debug!(
+                    searched = ?tried,
+                    "no controls.ini found (default keybinds in use; configure in F10 or set DELPHINIUM_CONTROLS_INI)"
+                );
+                live_store(default_controls_save_path(), String::new())
             }
-        }
-        if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        }
-        if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        }
-        if let Some(v) = custom.get("vehicle_auto_center")
-            && let Some(mode) = AutoCenterMode::parse(v)
-        {
-            auto_center = mode;
-        }
-        if controls_mode() == ControlsMode::Auto
-            && let Some(v) = custom.get("enabled")
-        {
-            enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
-        }
-        let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            on_off(v)
-        } else {
-            // Preserve the resolved option if the user later changes profile or rebinds a key.
-            let on = profile == Profile::Classic;
-            let value = if on { "1" } else { "0" };
-            custom.insert("keyboard_driving".to_owned(), value.to_owned());
-            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
-            on
-        };
-        let lmb_melee = custom.get("lmb_melee").is_some_and(|v| on_off(v));
-        let ads_sens = custom
-            .get("ads_sensitivity")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.1, 2.0);
-        let walk_scale = custom
-            .get("walk_scale")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(DEFAULT_WALK_SCALE)
-            .clamp(0.1, 0.95);
-        let flight_mouse = custom.get("flight_mouse").is_some_and(|v| on_off(v));
-        let drag_range = custom
-            .get("stick_drag_range")
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(DEFAULT_DRAG_RANGE)
-            .clamp(50.0, 5000.0);
-        FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
-        DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
-        LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
-        ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
-        WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
-
-        let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
-            tracing::info!(
-                lmb_melee,
-                ads_sensitivity = ads_sens,
-                walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
-                walk_scale,
-                "mouse & keyboard extras on"
-            );
-        }
-        if bindings.flight.any() || !bindings.left_drag_vks.is_empty() || !bindings.right_drag_vks.is_empty() {
-            let names = |vks: &[u8]| vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>();
-            tracing::info!(
-                left_stick_drag = ?names(&bindings.left_drag_vks),
-                right_stick_drag = ?names(&bindings.right_drag_vks),
-                stick_drag_range = drag_range,
-                flight_keys = bindings.flight.any(),
-                flight_mouse,
-                "mouse & keyboard: puzzle drag / pilot-seat flight keys"
-            );
-        }
-        tracing::info!(
-            sensitivity = sens,
-            invert_y,
-            wheel_invert = wheel_inv,
-            binds = bindings.buttons.len(),
-            profile = profile.as_str(),
-            "mouse & keyboard config ready"
-        );
-
-        let live = LiveStore {
-            path: loaded_path.unwrap_or_else(default_controls_save_path),
-            raw_text,
-            entries: custom,
-            bindings,
-            sens,
-            invert_y,
-            wheel_invert: wheel_inv,
-            vehicle_auto_center: auto_center,
-            keyboard_driving,
-            enabled,
-            profile,
         };
         sync_atomics(&live);
+        let path = live.path.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("controls-watch".into())
+            .spawn(move || watch_controls(&path))
+        {
+            tracing::warn!(%error, "could not watch controls.ini");
+        }
         Mutex::new(live)
     })
+}
+
+/// Reloads `controls.ini` when it is saved outside the game: a change is
+/// taken once two reads 300 ms apart agree (so a save in progress is not),
+/// unless the game saved it in between (`CONFIG_REV`).
+fn watch_controls(path: &Path) {
+    let read = || std::fs::read(path).ok().map(|bytes| decode_controls(&bytes));
+    let mut seen = (CONFIG_REV.load(Ordering::Acquire), read());
+    let mut pending = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let now = (CONFIG_REV.load(Ordering::Acquire), read());
+        if now != seen {
+            pending = now.1.is_some();
+            seen = now;
+            continue;
+        }
+        if !std::mem::take(&mut pending) {
+            continue;
+        }
+        let Some(text) = seen.1.clone() else { continue };
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        if CONFIG_REV.load(Ordering::Acquire) != seen.0 || text == guard.raw_text {
+            continue;
+        }
+        *guard = live_store(path.to_owned(), text);
+        sync_atomics(&guard);
+        // Not a save of the game's to look at again.
+        seen.0 = CONFIG_REV.load(Ordering::Acquire);
+        tracing::info!(path = %path.display(), "reloaded controls.ini");
+    }
+}
+
+/// The controls `text` (read from `path`, or empty) gives, over the
+/// environment's settings.
+fn live_store(path: PathBuf, text: String) -> LiveStore {
+    let mut sens = std::env::var("DELPHINIUM_MOUSE_SENS")
+        .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.05)
+        .unwrap_or(1.0);
+    let mut invert_y = std::env::var("DELPHINIUM_MOUSE_INVERT_Y")
+        .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
+        .is_ok_and(|v| v.trim() == "1");
+    let mut wheel_inv = std::env::var("DELPHINIUM_WHEEL_SCROLL_INVERT")
+        .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
+        .is_ok_and(|v| v.trim() == "1");
+    let mut auto_center = std::env::var("DELPHINIUM_VEHICLE_AUTO_CENTER")
+        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+        .ok()
+        .and_then(|v| AutoCenterMode::parse(&v))
+        .unwrap_or(AutoCenterMode::On);
+    let mut enabled = controls_mode() != ControlsMode::Pad;
+
+    let mut custom = parse_ini_text(&text);
+    let mut raw_text = text;
+
+    if let Some(v) = custom
+        .get("sensitivity")
+        .or_else(|| custom.get("mouse_sensitivity"))
+        .and_then(|s| s.parse::<f32>().ok())
+    {
+        if v.is_finite() && v >= 0.01 {
+            sens = v;
+        }
+    }
+    if let Some(v) = custom.get("invert_y") {
+        invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+    }
+    if let Some(v) = custom.get("wheel_invert") {
+        wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+    }
+    if let Some(v) = custom.get("vehicle_auto_center")
+        && let Some(mode) = AutoCenterMode::parse(v)
+    {
+        auto_center = mode;
+    }
+    if controls_mode() == ControlsMode::Auto
+        && let Some(v) = custom.get("enabled")
+    {
+        enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
+    }
+    let profile = load_profile(&mut raw_text, &mut custom);
+    let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+    let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
+        on_off(v)
+    } else {
+        // Preserve the resolved option if the user later changes profile or rebinds a key.
+        let on = profile == Profile::Classic;
+        let value = if on { "1" } else { "0" };
+        custom.insert("keyboard_driving".to_owned(), value.to_owned());
+        raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
+        on
+    };
+    let lmb_melee = custom.get("lmb_melee").is_some_and(|v| on_off(v));
+    let ads_sens = custom
+        .get("ads_sensitivity")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 2.0);
+    let walk_scale = custom
+        .get("walk_scale")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_WALK_SCALE)
+        .clamp(0.1, 0.95);
+    let flight_mouse = custom.get("flight_mouse").is_some_and(|v| on_off(v));
+    let drag_range = custom
+        .get("stick_drag_range")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_DRAG_RANGE)
+        .clamp(50.0, 5000.0);
+    FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+    DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
+    LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
+    ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+    WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+
+    let bindings = Arc::new(build_bindings(&custom));
+    if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        tracing::info!(
+            lmb_melee,
+            ads_sensitivity = ads_sens,
+            walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
+            walk_scale,
+            "mouse & keyboard extras on"
+        );
+    }
+    if bindings.flight.any() || !bindings.left_drag_vks.is_empty() || !bindings.right_drag_vks.is_empty() {
+        let names = |vks: &[u8]| vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>();
+        tracing::info!(
+            left_stick_drag = ?names(&bindings.left_drag_vks),
+            right_stick_drag = ?names(&bindings.right_drag_vks),
+            stick_drag_range = drag_range,
+            flight_keys = bindings.flight.any(),
+            flight_mouse,
+            "mouse & keyboard: puzzle drag / pilot-seat flight keys"
+        );
+    }
+    tracing::info!(
+        sensitivity = sens,
+        invert_y,
+        wheel_invert = wheel_inv,
+        binds = bindings.buttons.len(),
+        profile = profile.as_str(),
+        "mouse & keyboard config ready"
+    );
+
+    LiveStore {
+        path,
+        raw_text,
+        entries: custom,
+        bindings,
+        sens,
+        invert_y,
+        wheel_invert: wheel_inv,
+        vehicle_auto_center: auto_center,
+        keyboard_driving,
+        enabled,
+        profile,
+    }
 }
 
 /// Returns the active bindings snapshot (cached per thread via `CONFIG_REV` so
@@ -2435,6 +2506,50 @@ fn to_map(message: u32) -> bool {
     )
 }
 
+/// A click in the client area is bringing the window to the front
+/// (`WM_MOUSEACTIVATE`): the next button press is that click.
+static ACTIVATING: AtomicBool = AtomicBool::new(false);
+/// The buttons (`MB_*`) whose press brought the window to the front, until
+/// their button-up.
+static FOCUS_CLICK: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `message` belongs to a click that only brought the window to the
+/// front, so tabbing back in with the mouse presses nothing on the map.
+#[cfg(windows)]
+fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let bit = || match message {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP => MB_LEFT,
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP => MB_RIGHT,
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP => MB_MIDDLE,
+        _ if (wparam >> 16) as u16 == 2 => MB_X2,
+        _ => MB_X1,
+    };
+    match message {
+        wm::WM_MOUSEACTIVATE => {
+            // A click on a framed window's frame goes to the frame.
+            ACTIVATING.store((lparam & 0xffff) as u32 == wm::HTCLIENT, Ordering::Relaxed);
+            false
+        }
+        wm::WM_KILLFOCUS => {
+            ACTIVATING.store(false, Ordering::Relaxed);
+            FOCUS_CLICK.store(0, Ordering::Relaxed);
+            false
+        }
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN => {
+            let activating = ACTIVATING.swap(false, Ordering::Relaxed);
+            if activating {
+                FOCUS_CLICK.fetch_or(bit(), Ordering::Relaxed);
+            }
+            activating
+        }
+        wm::WM_LBUTTONUP | wm::WM_RBUTTONUP | wm::WM_MBUTTONUP | wm::WM_XBUTTONUP => {
+            FOCUS_CLICK.fetch_and(!bit(), Ordering::Relaxed) & bit() != 0
+        }
+        _ => false,
+    }
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2471,6 +2586,7 @@ pub fn handle_window_message(
         }
         return false;
     }
+    let focus_click = focus_click(message, wparam, lparam);
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
         && raw_input_hwnd() == 0
@@ -2511,7 +2627,9 @@ pub fn handle_window_message(
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
         if to_map(message) && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            crate::hle::mapmouse::on_message(hwnd, message, wparam, lparam);
+            if !focus_click {
+                crate::hle::mapmouse::on_message(hwnd, message, wparam, lparam);
+            }
             return false;
         }
         // One pointer on the map: its ring, not the Windows arrow with it.
@@ -2896,7 +3014,9 @@ fn eval_buttons(
         if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             buttons |= LEFT;
         }
-        if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
+        if any_bound_vk_held(keys, mb, &cfg.headlights_vks)
+            && !crate::hle::native_actions::feeds_headlights()
+        {
             buttons |= X;
         }
     }
@@ -2918,6 +3038,9 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.quick_throw_vks.contains(&vk)
+            || cfg.switch_shoulder_vks.contains(&vk)
+            || cfg.dive_vks.contains(&vk)
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -3165,9 +3288,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
+    // A minigame that has the right stick (lockpicking, hotwiring, fishing):
+    // the mouse places the stick, and W / S stay the left stick at the wheel.
+    let minigame = captured
+        && !map_open
+        && !wheel_open
+        && crate::hle::native_actions::right_stick_minigame(crate::hle::vehicle::seat)
+        && crate::hle::mousehook::in_play();
+
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::hle::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let seat = if !force_on_foot && !minigame && (crate::hle::vehicle::keyboard_driving() || cfg.flight.any()) {
         crate::hle::vehicle::seat()
     } else {
         crate::hle::vehicle::Seat::None
@@ -3186,10 +3317,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !key_held(keys, 0x0D) // don't collide with Alt+Enter
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
-    // mouse places that stick, and it stays where the mouse leaves it.
+    // mouse places that stick, and it stays where the mouse leaves it. The
+    // weapon wheel and a minigame's right stick are right-stick drags too, so
+    // the stick holds when the mouse stops.
     let drag_ok = captured && !map_open;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let right_drag_held =
+        drag_ok && (wheel_open || minigame || any_bound_vk_held(keys, mb, &cfg.right_drag_vks));
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -3204,10 +3338,32 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
+    // The title's own PC controls; RMB at the wheel aims a drive-by.
+    let in_world = captured && !map_open;
+    let held = [
+        (&cfg.headlights_vks, crate::hle::native_actions::HEADLIGHTS),
+        (&cfg.quick_throw_vks, crate::hle::native_actions::QUICK_THROW),
+        (&cfg.switch_shoulder_vks, crate::hle::native_actions::SWITCH_SHOULDER),
+        (&cfg.dive_vks, crate::hle::native_actions::DIVE),
+    ]
+    .into_iter()
+    .filter(|(vks, _)| any_bound_vk_held(keys, mb, vks))
+    .fold(0, |all, (_, bit)| all | bit);
+    let drive_by = driving && !cinematic && !wheel_open && mb & MB_RIGHT != 0;
+    crate::hle::native_actions::update(
+        in_world,
+        held | if drive_by { crate::hle::native_actions::VEHICLE_AIM } else { 0 },
+    );
+
+    // The wheel cycles weapons on foot and the weapon wheel's items (the
+    // title's controls), else presses D-pad Left / Right (the radio at the wheel).
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
+    let cycled = wheel != 0
+        && (wheel_open || crate::hle::vehicle::seat().on_foot_controls())
+        && crate::hle::native_actions::scroll(wheel, wheel_open);
+    if !cycled && wheel > 0 {
         buttons |= LEFT;
-    } else if wheel < 0 {
+    } else if !cycled && wheel < 0 {
         buttons |= RIGHT;
     }
 
@@ -3270,7 +3426,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
     let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
-    let on_foot = weapon_extras && crate::hle::vehicle::seat() == crate::hle::vehicle::Seat::None;
+    let on_foot = weapon_extras && crate::hle::vehicle::seat().on_foot_controls();
     let unarmed = if weapon_extras && on_foot { crate::hle::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
@@ -3291,7 +3447,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         )
     };
     // With the direct camera live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
+    // itself (`mousehook`), not the stick; in menus, the map, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
@@ -3679,6 +3835,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_click_that_brings_the_window_to_the_front_presses_nothing() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let activate = |hit: u32, down: u32| focus_click(wm::WM_MOUSEACTIVATE, 0, ((down << 16) | hit) as isize);
+        // The activating press and its release are the focus click's; the next click is a click.
+        assert!(!activate(wm::HTCLIENT, wm::WM_RBUTTONDOWN));
+        assert!(focus_click(wm::WM_RBUTTONDOWN, 0, 0));
+        assert!(!focus_click(wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!focus_click(wm::WM_LBUTTONUP, 0, 0));
+        assert!(focus_click(wm::WM_RBUTTONUP, 0, 0));
+        assert!(!focus_click(wm::WM_RBUTTONDOWN, 0, 0));
+        // X buttons by their high word.
+        activate(wm::HTCLIENT, wm::WM_XBUTTONDOWN);
+        assert!(focus_click(wm::WM_XBUTTONDOWN, 2 << 16, 0));
+        assert!(!focus_click(wm::WM_XBUTTONUP, 1 << 16, 0));
+        assert!(focus_click(wm::WM_XBUTTONUP, 2 << 16, 0));
+        // A click on the frame activates the window; the next click inside is a click.
+        activate(wm::HTCAPTION, wm::WM_LBUTTONDOWN);
+        assert!(!focus_click(wm::WM_LBUTTONDOWN, 0, 0));
+        // Focus lost before the release: forgotten.
+        activate(wm::HTCLIENT, wm::WM_LBUTTONDOWN);
+        assert!(focus_click(wm::WM_LBUTTONDOWN, 0, 0));
+        focus_click(wm::WM_KILLFOCUS, 0, 0);
+        assert!(!focus_click(wm::WM_LBUTTONUP, 0, 0));
+    }
+
+    #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
         let _guard = MOUSE_TEST_LOCK
             .lock()
@@ -3752,6 +3938,9 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            quick_throw_vks: Vec::new(),
+            switch_shoulder_vks: Vec::new(),
+            dive_vks: Vec::new(),
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),

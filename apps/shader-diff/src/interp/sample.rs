@@ -7,7 +7,8 @@
 //! tolerance (about 2^-8 of the spread of the texels blended); decisions
 //! its rounding could tip are refused instead (see [`EDGE`]). With a
 //! caller's sampler ([`Memory::sample`](super::Memory::sample)), an `_lz`
-//! result is the sampler's where it is this one's within 2^-7: the
+//! result is the sampler's where it is this one's within 2^-7 (of the largest
+//! texel blended, of a float format): the
 //! hardware's rounding, which a later decision may hang on; and at a
 //! coordinate not finite (whose texel no source says) or within [`EDGE`] of
 //! a rounding edge (where its rounding decides) the sampler's own.
@@ -98,7 +99,11 @@
 //!   S# goes to the sampler as it is. `image_sample_d` the same, with the
 //!   derivatives its address gives before the coordinates (Table 43: each
 //!   coordinate's across x, then across y, as Mesa's `ac_nir_to_llvm` packs
-//!   them); with `A16`, refused.
+//!   them); with `A16`, refused. `image_sample_b` the same, its quad's
+//!   derivatives times 2^bias (the address's first dword, clamped to
+//!   [-16, 15.99] as `SampleBias`'s): the level of detail is their log2, so
+//!   the bias adds to it (and to an anisotropic one's, whose ratio is
+//!   kept); a bias not finite, refused.
 //! - Cubes: s and t in [1, 2] on face c (the console's compiler adds 1.5 to
 //!   `v_cubesc`, `v_cubetc` over `|v_cubema|`, which is twice the major axis,
 //!   and takes `v_cubeid` for c, as Mesa's `ac_prepare_cube_coords`), as a
@@ -288,7 +293,7 @@ impl Machine {
             "image_sample_l" => (true, false, false),
             "image_sample_c_lz" => (false, true, false),
             "image_gather4_lz" => (false, false, true),
-            "image_sample" | "image_sample_d" if !offset => return self.implicit(w, name, f, mem),
+            "image_sample" | "image_sample_d" | "image_sample_b" if !offset => return self.implicit(w, name, f, mem),
             _ => return unsupported(name),
         };
         let n = dmask.count_ones();
@@ -490,8 +495,15 @@ impl Machine {
             // weights are fixed point, and a result that rounds a sample
             // coarser than an ulp still shows that it hangs on it.
             let by = if *d16 { 2 } else { 15 };
+            // (2^-7 of the largest texel blended, of a float format: its filter's fixed-point
+            // weights round by its texels' size, as 83d6b673 TAA's colors of 50 show)
+            let mut largest = 1.0f64;
+            for &e in texels.iter().filter(|_| fmt.f.num == Num::Float) {
+                (0..fmt.channels()).filter_map(|c| value(e, c).ok()).filter(|x| x.is_finite()).for_each(|x| largest = largest.max(x.abs()));
+            }
+            let within = largest / 128.0;
             let nudged = |(k, x): (usize, u32)| {
-                let x = hardware.get(k).copied().filter(|&h| !moved && (float(h) - float(x)).abs() <= 1.0 / 128.0).unwrap_or(x);
+                let x = hardware.get(k).copied().filter(|&h| !moved && (float(h) - float(x)).abs() <= within).unwrap_or(x);
                 self.nudged(x, *d16, by, w.pc)
             };
             let out: Vec<u32> = if fmt.integer() { out } else { out.into_iter().enumerate().map(nudged).collect() };
@@ -502,17 +514,19 @@ impl Machine {
 
     /// `image_sample`: asked of the caller's sampler, each lane with the
     /// derivatives of its quad (the module's notes), or `image_sample_d`'s
-    /// with its own. What the sampler answers is the hardware's own, so it
-    /// is not nudged.
+    /// with its own; `image_sample_b`'s times 2 to the power of its bias
+    /// (the address's first dword), which adds the bias to the level of
+    /// detail, their log2. What the sampler answers is the hardware's own,
+    /// so it is not nudged.
     fn implicit(&self, w: &mut Wave, name: &str, f: &Fields, mem: &mut Mem) -> R<()> {
-        let given = name == "image_sample_d";
-        let name = if given { name } else { "image_sample (implicit derivatives)" };
+        let (given, biased) = (name == "image_sample_d", name == "image_sample_b");
+        let name = if given || biased { name } else { "image_sample (implicit derivatives)" };
         let Fields::Image { rsrc, sampler: Some(sampler), dmask, dim, unorm, r128, a16, d16, .. } = f else { unreachable!() };
         let why = if *unorm {
             "unnormalized coordinates"
         } else if *dim == 3 {
             "a cube"
-        } else if given && *a16 {
+        } else if (given || biased) && *a16 {
             "a16"
         } else {
             ""
@@ -521,8 +535,9 @@ impl Machine {
             return unsupported(format!("{name} with {why}"));
         }
         let spatial = [1, 2, 3, 3, 1, 2][usize::from(*dim)];
-        let (regs, vdata, comps) = self.operands(name, f, if given { 2 * spatial } else { 0 }, [1, 2, 3, 3, 2, 3])?;
-        let (grads, regs) = regs.split_at(if given { 2 * spatial } else { 0 });
+        let before = if given { 2 * spatial } else { usize::from(biased) };
+        let (regs, vdata, comps) = self.operands(name, f, before, [1, 2, 3, 3, 2, 3])?;
+        let (grads, regs) = regs.split_at(before);
         // (no sampler, or the probe's memory: refused)
         if mem.inner.sample(&Sample::default()).is_none() {
             return unsupported(name);
@@ -558,12 +573,17 @@ impl Machine {
                 let [tl, tr, bl] = [0, 1, 2].map(|k| at(if own && behind(lane, lane & !3 | k) { lane } else { lane & !3 | k }));
                 let (mut dx, mut dy) = ([0f32; 3], [0f32; 3]);
                 let grad = |k| f32::from_bits(w.vgpr(grads[k], lane));
+                // (a bias clamped as the API's, to [-16, 15.99])
+                let scale = if biased { grad(0).clamp(-16.0, 15.99).exp2() } else { 1.0 };
                 for k in 0..spatial {
-                    (dx[k], dy[k]) = if given { (grad(k), grad(spatial + k)) } else { (tr[k] - tl[k], bl[k] - tl[k]) };
+                    (dx[k], dy[k]) = if given { (grad(k), grad(spatial + k)) } else { (scale * (tr[k] - tl[k]), scale * (bl[k] - tl[k])) };
                 }
                 SampleLane { at: at(lane), dx, dy }
             })
             .collect();
+        if biased && active.iter().any(|&lane| !f32::from_bits(w.vgpr(grads[0], lane)).is_finite()) {
+            return unsupported(format!("{name} with a bias not finite"));
+        }
         let values = match mem.inner.sample(&Sample { image: d, sampler: s, lanes }) {
             Some(Ok(v)) if v.len() == active.len() => v,
             Some(Ok(_)) => return unsupported(format!("{name}: the sampler answered for other lanes")),
@@ -1116,6 +1136,24 @@ mod tests {
     }
 
     #[test]
+    fn a_bias_scales_a_lanes_quad_derivatives_by_2_to_its_power() {
+        // v8: lane t's bias, t - 2; v9, v10: x = t^2 / 64, y = 0.5.
+        let mut b = ramp(8, 1.0, -2.0);
+        b.extend([vop1("v_cvt_f32_u32", 9, v(0)), vop2("v_mul_f32", 9, v(9), 9), vop2("v_mul_f32", 9, LIT, 9), (1.0f32 / 64.0).to_bits()]);
+        b.extend(ramp(10, 0.0, 0.5));
+        b.extend(sample("image_sample_b", 4, 8, 0xF, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        run_asking(&b, 8, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let x = |t: u32| (t * t) as f32 / 64.0;
+        for t in 0..8 {
+            let (q, scale) = (t & !3, (t as f32 - 2.0).exp2());
+            let got: Vec<f32> = (0..4).map(|slot| f32::from_bits(out(&mem.mem, slot, t))).collect();
+            assert_eq!(got, [x(t), scale * (x(q + 1) - x(q)), scale * (x(q + 2) - x(q)), 0.0], "thread {t}");
+        }
+    }
+
+    #[test]
     fn level_zero_samples_are_the_callers_sampler_where_it_is_the_model_within_2_to_the_minus_7() {
         // u = 0.5 + 2^-9 - t / 4 (the answer `Asking` gives in x) of a 2x2
         // image of 0.5s: within 2^-7 of the model's 0.5 for thread 0 alone.
@@ -1130,6 +1168,21 @@ mod tests {
         assert!(asked.lanes.iter().all(|l| l.at[1] == 0.3 && l.dx == [0.0; 3] && l.dy == [0.0; 3]), "{asked:?}");
         let got: Vec<f32> = (0..4).map(|t| f32::from_bits(out(&mem.mem, 0, t))).collect();
         assert_eq!(got, [0.5 + 1.0 / 512.0, 0.5, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn a_level_zero_sample_of_large_float_texels_is_the_callers_sampler_within_2_to_the_minus_7_of_them() {
+        // u = 64.25 - t (the answer `Asking` gives in x) of a 2x2 image of 64s: within 2^-7 of
+        // 64 times the model's 64 for thread 0 alone, not within 2^-7 of it.
+        let mut b = ramp(1, -1.0, 64.25);
+        b.extend(ramp(2, 0.0, 0.3));
+        b.extend(sample("image_sample_lz", 4, 1, 1, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[64.0; 4]]);
+        run_asking(&b, 4, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let got: Vec<f32> = (0..4).map(|t| f32::from_bits(out(&mem.mem, 0, t))).collect();
+        assert_eq!(got, [64.25, 64.0, 64.0, 64.0]);
     }
 
     #[test]

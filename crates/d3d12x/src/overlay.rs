@@ -1051,7 +1051,7 @@ mod copy {
             }
         };
         if let Some(old) = retired {
-            crate::host::retire(old);
+            crate::host::retire_release(0, old);
         }
     }
 
@@ -1154,7 +1154,7 @@ mod copy {
             }
         };
         if let Some(old) = retired {
-            crate::host::retire(old);
+            crate::host::retire_release(0, old);
         }
         if let Some(job) = job {
             enqueue(job);

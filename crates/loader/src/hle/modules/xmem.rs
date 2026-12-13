@@ -1049,7 +1049,7 @@ fn count_change(n: usize, map: bool) {
 }
 
 /// For the alias pool's layout on the host and its diagnostics line
-/// (`d3d12x::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
+/// (`d3d12x::regions::duplicate_pool_tile_bytes`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
 /// ([`Physical::assign_slice`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.

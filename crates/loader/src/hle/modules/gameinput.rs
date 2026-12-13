@@ -1051,7 +1051,12 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if mapped {
+            fallback(&keys)
+        } else {
+            crate::hle::native_actions::update(false, 0);
+            PadState::default()
+        };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {

@@ -17,7 +17,7 @@ use super::{
     HEAP_UPLOAD_BYTES, Host, HostList, MESH_GROUPS, ON_EVERY_REPORT, PREPARING, SCRATCH_ON_CARD,
     SNAPSHOT_QUEUE_BYTES, STAGED_SHADOW_BYTES, SUBMISSION_US, WHY_SYNC, busy_text,
     card_clock_line, card_memory_line, copy_line, host_if_initialized, late_line,
-    present_ahead, presents_ahead_line, prof, retire, settle_now, transition,
+    present_ahead, presents_ahead_line, prof, retire_release, settle_now, transition,
 };
 
 /// Host window lifecycle and display-chrome callbacks supplied by the frontend
@@ -282,6 +282,7 @@ impl Meter {
         crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
+        crate::mip_sim::frame(now);
         crate::overlay::perf::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -1136,7 +1137,7 @@ impl Host {
             p.ahead[slot].1 = flown;
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
-                retire(panel);
+                retire_release(0, panel);
             }
             {
                 let called = std::time::Instant::now();

@@ -1213,7 +1213,7 @@ fn end_at(at: u64) {
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+        crate::host::retire_release(0, old);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1436,7 +1436,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            crate::host::retire_release(0, b.resource);
         }
     }
 }
@@ -1632,7 +1632,7 @@ pub(crate) fn freed(at: u64) -> bool {
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
         // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse));
+        crate::host::retire_release(0, (block.resource, block.sparse));
         return false;
     }
     if !title {
@@ -1824,7 +1824,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
-        crate::host::retire(old);
+        crate::host::retire_release(0, old);
     }
     Some(resource)
 }
@@ -1854,10 +1854,10 @@ fn shown_built(
             );
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                    crate::host::retire_release(0, old);
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                    crate::host::retire_release(0, old);
                 }
             }
             return;
@@ -1885,7 +1885,7 @@ impl Drop for Remake {
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
             if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
             s.by_handle
                 .iter()
@@ -1902,7 +1902,7 @@ impl Drop for Remake {
             if let Some(s) = s.as_mut() {
                 for h in &stale {
                     if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+                        crate::host::retire_release(0, old);
                     }
                 }
             }
@@ -1939,7 +1939,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                crate::host::retire_release(0, old);
             }
         }
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()

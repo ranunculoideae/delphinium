@@ -1211,7 +1211,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
-pub fn holding_input() -> bool {
+fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 

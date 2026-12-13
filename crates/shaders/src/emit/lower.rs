@@ -181,8 +181,6 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     }
 }
 
-const TWO_PI: f32 = std::f32::consts::TAU;
-
 /// Where a mesh program's output counts are set as its allocation request
 /// sends them, `None` if it sends none (it outputs nothing): (the block that
 /// sets them, the request's block, the request). DXIL takes the counts once,
@@ -545,8 +543,8 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
-    /// [`unbounded`].
-    unbounded: FxHashSet<Value>,
+    /// [`legacy_tests`].
+    legacy: FxHashMap<usize, u8>,
     vals: FxHashMap<Value, Val>,
     floats: FxHashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
@@ -911,7 +909,7 @@ struct Span {
 /// passes runs in full (`CS_ReduceSumTechnique`'s loop over a count it reads, 2,031,619 in a
 /// fuzzed world, some 31,700 passes a lane, was cut at 4,096).
 // shortcut: a genuine pixel or vertex loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: [u32; 3] = [1 << 7, 1 << 8, 1 << 16];
+pub const LOOP_LIMIT: [u32; 3] = [1 << 7, 1 << 8, 1 << 16];
 
 /// The bits of a corner's vertex index in a GFX10 primitive export: each corner has ten
 /// bits, a 9-bit index (bits 0-8, 10-18, 20-28) and above it the corner's edge flag
@@ -1301,10 +1299,12 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
 /// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
 pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+    let tests = own_loop_tests(st).unwrap_or_default();
+    let test = |b: usize| lane_loop(st, b) || tests.get(b).copied().unwrap_or(false);
     let around: Vec<_> = branch_regions(st, true)?
         .into_iter()
         .filter(|(d, r)| {
-            !st.wide.contains(d) && needs.iter().any(|&b| r.get(b).copied().unwrap_or(false) || b == *d && lane_loop(st, b))
+            !st.wide.contains(d) && needs.iter().any(|&b| r.get(b).copied().unwrap_or(false) || b == *d && test(b))
         })
         .collect();
     let mut out = Vec::new();
@@ -1397,111 +1397,144 @@ fn need(block: usize) {
     });
 }
 
-/// VGPR values that may be infinite or NaN by how they are made: a reciprocal, reciprocal
-/// square root, square root, logarithm, exponential or division step (`x / 0`,
-/// `normalize(0)`, `sqrt(-x)`), and what hands one on unchanged (a move, a select, a
-/// minimum, maximum or median, a phi). The legacy products keep `0 × anything = 0` for
-/// these alone ([`Lower::legacy_mul`]). A reciprocal, reciprocal root or root of
-/// `max(x, k)`, `k` a positive normal constant, is none: finite and not 0 but where `x` is
-/// huge or infinite.
-fn unbounded(p: &Program) -> FxHashSet<Value> {
-    let makes = |n: &str| ["v_rcp_", "v_rsq_", "v_sqrt_", "v_log_", "v_exp_", "v_div_"].iter().any(|k| n.starts_with(k));
-    let hands_on = |n: &str| ["v_mov_b32", "v_cndmask_b32", "v_max", "v_min", "v_med3"].iter().any(|k| n.starts_with(k));
-    let made_by: FxHashMap<Value, &Inst> = p.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.writes.iter().map(move |w| (w.1, i))).collect();
-    // `max(x, k)`, `k` a positive normal constant
-    let floor = |m: &&Inst| match &m.fields {
-        Fields::Valu(f) if m.name() == "v_max_f32" && f.omod == 0 => (0..2).any(|k| {
-            f.neg >> k & 1 == 0
-                && Lower::sdwa_src(m, k).is_none()
-                && match f.src.get(k) {
-                    Some(Operand::Const(240 | 242 | 244 | 246 | 248)) => true,
-                    Some(&Operand::Literal(x)) => x >> 31 == 0 && !matches!(x >> 23 & 0xFF, 0 | 0xFF),
-                    _ => false,
-                }
-        }),
-        _ => false,
+/// The legacy products (`v_mul_legacy_f32`, `v_fma_legacy_f32`, `v_fmac_legacy_f32`: a
+/// zero factor makes the product +0 whatever the other is, an infinity or a NaN too) of `p`,
+/// by code offset, with the factors the lowering tests for zero (bit k: source k), exact
+/// for whatever the program reads ([`Lower::legacy_mul`]):
+///
+/// - none where the product is the plain one: of a source by itself (the legacy rule's +0
+///   is the square's), a clamped product (DX10 clamp: the NaN of `0 × ∞` to the rule's 0;
+///   not a multiply-add's, as its addend stays), a factor that is a finite number away
+///   from zero ([`src_range`]; a zero factor is then the other's, whose product is the
+///   plain one but for a zero's sign), or two finite factors;
+/// - the finite factor where one is: the other's zero gives a zero product, an infinity
+///   or a NaN of the other meets only a zero of it;
+/// - both else (`min(|a|, |b|) == 0`, one compare).
+fn legacy_tests(p: &Program, st: Option<&Structured>) -> FxHashMap<usize, u8> {
+    let made_by: FxHashMap<Value, (&Inst, bool)> = p.blocks.iter().enumerate().flat_map(|(b, blk)| {
+        blk.insts.iter().enumerate().flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (inst, st.is_none_or(|st| st.guards[b][i].is_some())))))
+    }).collect();
+    let tests = |inst: &Inst| {
+        let Fields::Valu(v) = &inst.fields else { return 3 };
+        let modifiers = |i: usize| (v.abs >> i & 1, v.neg >> i & 1);
+        let same = v.src.get(1).is_some() && v.src[0] == v.src[1] && v.dpp.is_none() && Lower::sdwa_src(inst, 0) == Lower::sdwa_src(inst, 1) && modifiers(0) == modifiers(1);
+        let range = |k: usize| src_range(&made_by, inst, k, 12).filter(|r| r.0.is_finite() && r.1.is_finite());
+        let away = |k: usize| range(k).is_some_and(|(lo, hi)| lo > 1e-30 || hi < -1e-30);
+        if same || v.clamp && inst.name() == "v_mul_legacy_f32" || away(0) || away(1) {
+            return 0;
+        }
+        match (range(0).is_some(), range(1).is_some()) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
     };
-    let floored = |inst: &Inst| match &inst.fields {
-        Fields::Valu(v) if matches!(inst.name(), "v_rcp_f32" | "v_rsq_f32" | "v_sqrt_f32") && v.dpp.is_none() && Lower::sdwa_src(inst, 0).is_none() => {
-            matches!(v.src.first(), Some(&Operand::Vector { reg, .. }) if inst.read(Reg::V(reg)).and_then(|x| made_by.get(&x)).is_some_and(floor))
-        }
-        _ => false,
-    };
-    let mut set = FxHashSet::default();
-    loop {
-        let before = set.len();
-        for block in &p.blocks {
-            for phi in &block.phis {
-                if phi.args.iter().any(|a| set.contains(a)) {
-                    set.insert(phi.value);
-                }
-            }
-            for inst in &block.insts {
-                let name = inst.name();
-                let vector = |r: &&(Reg, Value)| matches!(r.0, Reg::V(_));
-                if makes(name) && !floored(inst) || hands_on(name) && inst.reads.iter().filter(vector).any(|r| set.contains(&r.1)) {
-                    set.extend(inst.writes.iter().filter(vector).map(|w| w.1));
-                }
-            }
-        }
-        if set.len() == before {
-            return set;
-        }
-    }
+    let legacy = |i: &&Inst| matches!(i.name(), "v_mul_legacy_f32" | "v_fma_legacy_f32" | "v_fmac_legacy_f32");
+    p.blocks.iter().flat_map(|b| &b.insts).filter(legacy).map(|i| (i.machine.offset, tests(i))).collect()
 }
 
-/// Whether the legacy product of `inst` is its plain one: of a source by itself, of a
-/// normal constant (an inline float or a literal, not zero, denormal, infinite or NaN:
-/// the product is zero only where the other factor is, and an infinite or NaN factor
-/// gives the same product either way), or of factors none of which is infinite or NaN
-/// by its making ([`unbounded`]). The title's
-/// compiler multiplies this way by default (19 in 20 of its lone products) where its
-/// multiply-adds are nearly all plain, so the rule is load-bearing only where a zero
-/// meets a quotient or a normalised vector; the plain product costs one instruction to
-/// the rule's five. It differs from the console's where a zero meets an infinity or NaN
-/// that data or an overflow brought (NaN for 0), and in the sign of a zero product.
-/// Where it is not plain both factors are tested, not only the one beside the
-/// infinity: an infinity's own product is no infinity by its making, and a root's
-/// zero meets it (`(x × 1/len) × len`). A clamped product (DX10 clamp: NaN to 0) is plain
-/// too: the clamp makes the NaN of `0 × ∞` the rule's 0; not a multiply-add's, as its
-/// addend stays.
-fn plain_product(unbounded: &FxHashSet<Value>, inst: &Inst) -> bool {
-    let Fields::Valu(v) = &inst.fields else {
-        return false;
-    };
-    // sources 0 and 1 read as one value: the same operand with the same selection and
-    // modifiers, src0 not another lane's (DPP)
-    let modifiers = |i: usize| (v.abs >> i & 1, v.neg >> i & 1);
-    let same = v.src.get(1).is_some() && v.src[0] == v.src[1] && v.dpp.is_none() && Lower::sdwa_src(inst, 0) == Lower::sdwa_src(inst, 1) && modifiers(0) == modifiers(1);
-    let normal = |k: usize| {
-        (k > 0 || v.dpp.is_none())
-            && Lower::sdwa_src(inst, k).is_none()
-            && match v.src.get(k) {
-                Some(Operand::Const(240..=248)) => true,
-                Some(&Operand::Literal(x)) => !matches!(x >> 23 & 0xFF, 0 | 0xFF),
-                _ => false,
-            }
-    };
-    // the factors alone: the destination's old value (kept where EXEC is off) and an
-    // addend are read too
-    let made = |k: usize| match v.src.get(k) {
-        Some(&Operand::Vector { reg, .. }) => {
-            inst.read(Reg::V(reg)).is_some_and(|x| unbounded.contains(&x))
+/// The least and greatest value source `k` of `m` can be for every bit pattern the program
+/// reads ([`value_range`]), with its modifiers.
+fn src_range(made_by: &FxHashMap<Value, (&Inst, bool)>, m: &Inst, k: usize, depth: u8) -> Option<(f64, f64)> {
+    let Fields::Valu(f) = &m.fields else { return None };
+    if f.dpp.is_some() || f.sdwa.is_some() {
+        return None;
+    }
+    let (lo, hi) = match *f.src.get(k)? {
+        // (not a denormal, which a host may flush: the console's zero test takes it as 0)
+        Operand::Const(128) => (0.0, 0.0),
+        Operand::Const(c @ 240..=248) => {
+            let k = [0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 0.159_154_94][usize::from(c - 240)];
+            (k, k)
         }
-        _ => false,
+        Operand::Literal(l) => Some(f32::from_bits(l)).filter(|v| *v == 0.0 || v.is_normal()).map(|v| (f64::from(v), f64::from(v)))?,
+        Operand::Vector { reg, .. } => value_range(made_by, m.read(Reg::V(reg))?, depth)?,
+        _ => return None,
     };
-    let clamped = v.clamp && inst.name() == "v_mul_legacy_f32";
-    same || clamped || normal(0) || normal(1) || !(made(0) || made(1))
+    let (lo, hi) = if f.abs >> k & 1 != 0 { (if lo <= 0.0 && hi >= 0.0 { 0.0 } else { lo.abs().min(hi.abs()) }, lo.abs().max(hi.abs())) } else { (lo, hi) };
+    Some(if f.neg >> k & 1 != 0 { (-hi, -lo) } else { (lo, hi) })
+}
+
+/// The least and greatest value `x` can be for every bit pattern the program reads, never
+/// a NaN (an end may be infinite): made of constants, conversions of integers and clamps
+/// (NaN to 0 on the console and in the host's saturate), by sums, products, minimums and
+/// maximums (the other operand against a NaN on both; with anything, the operand bounds
+/// one side), reciprocals and roots of ranges above zero. A write under a guard keeps the
+/// register's old value where EXEC is off. None where that is not shown within `depth`
+/// instructions.
+fn value_range(made_by: &FxHashMap<Value, (&Inst, bool)>, x: Value, depth: u8) -> Option<(f64, f64)> {
+    const BIG: f64 = 1e37;
+    let &(m, guarded) = made_by.get(&x)?;
+    let Fields::Valu(f) = &m.fields else { return None };
+    if depth == 0 {
+        return None;
+    }
+    let name = m.name();
+    let op = |k: usize| src_range(made_by, m, k, depth - 1);
+    // (a zero against an infinity, or infinities of both signs, may make a NaN)
+    let mul = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+        let zero_inf = |lo: f64, hi: f64, l: f64, h: f64| lo <= 0.0 && hi >= 0.0 && (l.is_infinite() || h.is_infinite());
+        if zero_inf(a, b, c, d) || zero_inf(c, d, a, b) {
+            return None;
+        }
+        let p = [a * c, a * d, b * c, b * d];
+        Some((p.iter().copied().fold(f64::INFINITY, f64::min), p.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+    };
+    let add = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+        (!(b == f64::INFINITY && c == f64::NEG_INFINITY || a == f64::NEG_INFINITY && d == f64::INFINITY)).then_some((a + c, b + d))
+    };
+    let neg = |(a, b): (f64, f64)| (-b, -a);
+    // the destination's old value: a multiply-add's addend, and what a lane outside EXEC keeps
+    let old = || match f.dst {
+        Some(Operand::Vector { reg, .. }) => value_range(made_by, m.read(Reg::V(reg))?, depth - 1),
+        _ => None,
+    };
+    let (lo, hi) = if f.clamp && name.ends_with("_f32") && !name.starts_with("v_cvt_") {
+        // a clamp keeps any float result, a NaN too, within 0 and 1
+        (0.0, 1.0)
+    } else {
+        let (lo, hi) = match name {
+            "v_mov_b32" => op(0)?,
+            "v_add_f32" => add(op(0)?, op(1)?)?,
+            "v_sub_f32" => add(op(0)?, neg(op(1)?))?,
+            "v_subrev_f32" => add(op(1)?, neg(op(0)?))?,
+            "v_mul_f32" | "v_mul_legacy_f32" => mul(op(0)?, op(1)?)?,
+            "v_fma_f32" | "v_mad_f32" => add(mul(op(0)?, op(1)?)?, op(2)?)?,
+            "v_fmac_f32" | "v_mac_f32" => add(mul(op(0)?, op(1)?)?, old()?)?,
+            // a NaN gives the other operand; one of anything bounds the result on one side
+            "v_max_f32" => match (op(0), op(1)) {
+                (Some(a), Some(b)) => (a.0.max(b.0), a.1.max(b.1)),
+                (Some(a), None) | (None, Some(a)) => (a.0, f64::INFINITY),
+                _ => return None,
+            },
+            "v_min_f32" => match (op(0), op(1)) {
+                (Some(a), Some(b)) => (a.0.min(b.0), a.1.min(b.1)),
+                (Some(a), None) | (None, Some(a)) => (f64::NEG_INFINITY, a.1),
+                _ => return None,
+            },
+            "v_rcp_f32" => op(0).filter(|r| r.0 > 0.0).map(|(a, b)| (1.0 / b, 1.0 / a))?,
+            "v_rsq_f32" => op(0).filter(|r| r.0 > 0.0).map(|(a, b)| (1.0 / b.sqrt(), 1.0 / a.sqrt()))?,
+            "v_sqrt_f32" => op(0).filter(|r| r.0 >= 0.0).map(|(a, b)| (a.sqrt(), b.sqrt()))?,
+            "v_cvt_f32_u32" => (0.0, 4_294_967_296.0),
+            "v_cvt_f32_i32" => (-2_147_483_648.0, 2_147_483_648.0),
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => (0.0, 255.0),
+            _ => return None,
+        };
+        let k = [1.0, 2.0, 4.0, 0.5][usize::from(f.omod & 3)];
+        (lo * k, hi * k)
+    };
+    let (lo, hi) = if guarded { old().map(|(a, b)| (lo.min(a), hi.max(b)))? } else { (lo, hi) };
+    // past what a float holds (rounding aside): an infinity
+    let edge = |v: f64| if v.abs() > BIG { v.signum() * f64::INFINITY } else { v };
+    Some((edge(lo), edge(hi)))
 }
 
 /// The code offsets of `p`'s legacy products that the translation takes plain
-/// ([`plain_product`]).
+/// ([`legacy_tests`]).
 pub(super) fn plain_products(p: &Program) -> Vec<usize> {
-    let unbounded = unbounded(p);
-    let legacy = |i: &&Inst| matches!(i.name(), "v_mul_legacy_f32" | "v_fma_legacy_f32" | "v_fmac_legacy_f32");
-    let mut at: Vec<_> = p.blocks.iter().flat_map(|b| &b.insts).filter(legacy).filter(|i| plain_product(&unbounded, i)).map(|i| i.machine.offset).collect();
+    let mut at: Vec<_> = legacy_tests(p, crate::structure::structure(p).ok().as_ref()).into_iter().filter(|e| e.1 == 0).map(|e| e.0).collect();
     at.sort_unstable();
-    at.dedup();
     at
 }
 
@@ -2527,6 +2560,8 @@ thread_local! {
     static CONSOLE_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_unordered_turns`]; with `.1`, [`take_turns_apart`].
+    static UNORDERED_TURNS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
@@ -2595,6 +2630,25 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     crate::scoped(&LOCAL_WAVES, true, f)
+}
+
+/// Runs `f` with the halves of a split console wave taking its returning LDS atomics
+/// unordered, as before they took them in turn ([`Lower::ds`]): for a program whose atomic
+/// lies where no form brings both halves each time (in a loop each lane leaves on its own,
+/// in a group of several console waves, which [`super::widen`] refuses), which would
+/// otherwise stay at 64 lanes, a pipeline a host of 32-lane waves refuses.
+/// known remaining case: there the low half's base may come after the high half's
+/// (CS_SortRayTiles, a1bf269d5b19f025).
+pub(super) fn with_unordered_turns<R>(f: impl FnOnce() -> R) -> R {
+    crate::scoped(&UNORDERED_TURNS, (true, false), f)
+}
+
+/// Whether a lowering on this thread since the last call kept a split console wave at 64
+/// lanes for a returning LDS atomic not every lane runs once (see [`with_unordered_turns`]).
+pub(super) fn take_turns_apart() -> bool {
+    let (unordered, apart) = UNORDERED_TURNS.get();
+    UNORDERED_TURNS.set((unordered, false));
+    apart
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -3124,7 +3178,19 @@ impl<'a> Lower<'a> {
                             .enumerate()
                             .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
                             .collect();
-                        if split && !own_barriers && !within(&once) {
+                        // An atomic that returns is taken in turn by the halves, which must both
+                        // be there each time ([`Lower::ds`]): where not every lane runs it once,
+                        // the branches around it are taken wave-wide, or, where no form can, the
+                        // halves take it unordered as before ([`with_unordered_turns`]).
+                        let apart: Vec<usize> = (0..p.blocks.len())
+                            .filter(|&b| !once.get(b).copied().unwrap_or(false))
+                            .filter(|&b| p.blocks[b].insts.iter().any(|i| lds(i) && i.name().contains("_rtn")))
+                            .collect();
+                        if split && !own_barriers && !apart.is_empty() && !UNORDERED_TURNS.get().0 {
+                            UNORDERED_TURNS.set((false, true));
+                            lds_ok = false;
+                            apart.into_iter().for_each(need);
+                        } else if split && !own_barriers && !within(&once) {
                             let lane = half_lane(p, x.native);
                             if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
                                 lds_meet = Some((once, meet));
@@ -3260,7 +3326,7 @@ impl<'a> Lower<'a> {
             x,
             bad,
             lane_fail: HashMap::new(),
-            unbounded: unbounded(p),
+            legacy: legacy_tests(p, Some(x.st)),
             vals: FxHashMap::default(),
             floats: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
@@ -3672,8 +3738,34 @@ impl<'a> Lower<'a> {
             .get(&mask)
             .ok_or("a wave reduction's untracked mask")?;
         let on = self.boolean(m, c)?;
-        let x = self.i32_of(src)?;
+        let mut x = self.i32_of(src)?;
         let id = self.s.m.i32(ident);
+        // A NaN loses to a number in the console's v_min/v_max_f32 but not, maybe, in the host's
+        // wave minimum or maximum (SPIR-V's FMin and FMax leave it undefined): a NaN lane takes
+        // the identity too, and the result is a NaN only where every lane of the console's wave
+        // (of this host wave's half, where two halves' results are joined) runs and is one
+        // (`nans`): a lane that does not holds the identity.
+        let mut nans = None;
+        if matches!(op, Op::MinF | Op::MaxF) {
+            let (abs, inf) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000));
+            let abs = self.s.m.bin(c, Bin::And, x, abs);
+            let nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
+            let on_nan = self.s.m.bin(c, Bin::And, on, nan);
+            let i32t = self.s.t.i32;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let b = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on_nan]);
+            let ones = self.s.m.i32(u32::MAX);
+            let lo = self.s.m.extract(c, b, 0);
+            let mut all = self.s.m.cmp(c, pred::EQ, lo, ones);
+            let joined = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+            if self.x.native.wave64 && !joined {
+                let hi = self.s.m.extract(c, b, 1);
+                let hi = self.s.m.cmp(c, pred::EQ, hi, ones);
+                all = self.s.m.bin(c, Bin::And, all, hi);
+            }
+            nans = Some((all, x));
+            x = self.s.m.select(c, nan, id, x);
+        }
         let x = self.s.m.select(c, on, x, id);
         self.s.flags |= flags::WAVE_OPS;
         if op == Op::AddH {
@@ -3724,14 +3816,21 @@ impl<'a> Lower<'a> {
                     _ => (3, 0),
                 };
                 let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
+                let r = self.s.op(
                     c,
                     &format!("waveActiveOp.{sfx}"),
                     Attr::NoUnwind,
                     ty,
                     119,
                     &[arg, k, u],
-                )
+                );
+                match nans {
+                    Some((all, nan)) => {
+                        let nan = self.as_float(nan);
+                        self.s.m.select(c, all, nan, r)
+                    }
+                    None => r,
+                }
             }
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
@@ -5661,11 +5760,15 @@ impl<'a> Lower<'a> {
     /// whole turns are taken off first (`x - round_even(x)`, exact, within
     /// half a turn), so a large angle keeps its fraction; scaling to radians
     /// first rounds it away. A zero passes unreduced (the sine of -0 is -0).
+    /// The radians are the turns divided by the f32 nearest 1/(2π), the
+    /// constant the AMD compiler multiplies a sine's radians by before its
+    /// `v_sin_f32` (of turns): in a compute shader it folds the two away and
+    /// the hardware takes the console's turns. Multiplied by 2π instead, they
+    /// round twice and come back a unit off for 1 in 6, a few units of the
+    /// sine; a vertex shader's compiler still does that to the quotient.
     /// The sine of a half turn and the cosine of a quarter turn are exactly
-    /// +0 on the hardware, where the host's function of the rounded angle
-    /// gives about 1e-7. Infinities and NaN give NaN.
-    /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
+    /// +0 on the hardware, where another host's function of the rounded
+    /// angle gives about 1e-7. Infinities and NaN give NaN.
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -5673,8 +5776,8 @@ impl<'a> Lower<'a> {
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
-        let k = self.s.m.f32(TWO_PI.to_bits());
-        let angle = self.s.m.bin(c, Bin::Mul, part, k);
+        let k = self.s.m.f32(((1.0 / std::f64::consts::TAU) as f32).to_bits());
+        let angle = self.s.m.bin(c, Bin::SDiv, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
         let at = if cosine { 0.25f32 } else { 0.5 };
         let at = self.s.m.f32(at.to_bits());
@@ -5741,20 +5844,28 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if plain_product(&self.unbounded, inst) {
+        let Some((z, zero)) = self.zero_factor(inst, a, b) else {
             return m;
-        }
-        let (z, zero) = self.zero_factor(a, b);
+        };
         self.s.m.select(c, z, zero, m)
     }
 
-    /// Whether `a` or `b` is zero, as one compare, `min(|a|, |b|) == 0` (the minimum of a
-    /// NaN and a zero is the zero), and +0.
-    fn zero_factor(&mut self, a: V, b: V) -> (V, V) {
-        let (a, b) = (self.unary(6, a), self.unary(6, b));
-        let least = self.max_min(false, a, b);
+    /// Whether a factor of `inst` that [`legacy_tests`] names is zero, and +0: of both,
+    /// as one compare, `min(|a|, |b|) == 0` (the minimum of a NaN and a zero is the zero).
+    /// None where the product is the plain one.
+    fn zero_factor(&mut self, inst: &Inst, a: V, b: V) -> Option<(V, V)> {
+        let tests = self.legacy.get(&inst.machine.offset).copied().unwrap_or(3);
+        let least = match tests {
+            0 => return None,
+            1 => a,
+            2 => b,
+            _ => {
+                let (a, b) = (self.unary(6, a), self.unary(6, b));
+                self.max_min(false, a, b)
+            }
+        };
         let zero = self.s.m.f32(0);
-        (self.s.m.cmp(self.cur, pred::OEQ, least, zero), zero)
+        Some((self.s.m.cmp(self.cur, pred::OEQ, least, zero), zero))
     }
 
     /// `a * b + c` fused, with the legacy rule that a zero factor makes the product +0
@@ -5763,10 +5874,9 @@ impl<'a> Lower<'a> {
     fn legacy_fma(&mut self, inst: &Inst, a: V, b: V, c: V) -> V {
         let at = self.cur;
         let f = self.fmad(a, b, c);
-        if plain_product(&self.unbounded, inst) {
+        let Some((z, zero)) = self.zero_factor(inst, a, b) else {
             return f;
-        }
-        let (z, zero) = self.zero_factor(a, b);
+        };
         let plain = self.s.m.bin(at, Bin::Add, zero, c);
         self.s.m.select(at, z, plain, f)
     }
@@ -5882,7 +5992,11 @@ impl<'a> Lower<'a> {
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// found. A group of over 32 threads, not a multiple of 32, ends in a wave of fewer lanes,
+    /// which takes the last 32 and adds nothing: taking 0 before a full wave (as the 2070 and
+    /// WARP did for a group of 40), it left the full wave's lanes from 8 up as console threads
+    /// 40 and past, which are threads 0 to 23 again (`thread_id`), and threads 24 to 31 none.
+    /// Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
@@ -5898,10 +6012,24 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
+        let group: u32 = self.s.threads.expect("compute").iter().product();
+        // (a full wave's ballot: every bit)
+        let full = (group > 32 && group % 32 != 0).then(|| {
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let all = self.s.m.bool(true);
+            let r = self.s.op(e, "waveActiveBallot", Attr::NoUnwind, four, 116, &[all]);
+            let (bits, ones) = (self.s.m.extract(e, r, 0), self.s.m.i32(u32::MAX));
+            self.s.m.cmp(e, pred::EQ, bits, ones)
+        });
+        let adds = full.map_or(first, |f| self.s.m.bin(e, Bin::And, first, f));
+        let add = self.s.m.select(e, adds, k32, zero);
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let mut base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        if let Some(f) = full {
+            let last = self.s.m.i32(group & !31);
+            base = self.s.m.select(e, f, base, last);
+        }
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -7772,30 +7900,37 @@ impl<'a> Lower<'a> {
             None => self.s.m.i32(0),
         };
         let p = dword(self, offset);
-        if let Some(max) = match op.as_str() {
-            "max_f32" => Some(true),
-            "min_f32" => Some(false),
-            _ => None,
-        } {
-            let at = self.begin_guarded(guard);
-            let r = self.lds_float_min_max(p, v0, max);
-            let r = self.end_guarded(at, &[(r, outside)])[0];
-            if let Some(reg) = dst_reg {
-                self.write(inst, Reg::V(reg), r, None);
-            }
-            return Ok(());
-        }
-        let at = self.begin_guarded(guard);
-        let r = match rmw {
-            Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
-            Some(op) => self.s.m.atomic(self.cur, op, p, v0),
-            // Compare with data0, store data1.
-            None => self
-                .s
-                .m
-                .cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
+        // A split console wave ([`Self::split_lds`]) takes an atomic that returns in turn: the
+        // console runs lanes 0..31 before 32..63, so the low half's host wave goes first, and the
+        // halves meet between (at the access's own meeting both are there, `inst`'s barrier).
+        let turns = name.contains("_rtn") && self.split_lds && !UNORDERED_TURNS.get().0 && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        let halves = if turns {
+            let (t, k32, zero) = (self.console_thread(), self.s.m.i32(32), self.s.m.i32(0));
+            let high = self.s.m.bin(self.cur, Bin::And, t, k32);
+            [pred::EQ, pred::NE].map(|eq| Some(self.s.m.cmp(self.cur, eq, high, zero))).to_vec()
+        } else {
+            vec![None]
         };
-        let r = self.end_guarded(at, &[(r, outside)])[0];
+        let mut r = outside;
+        for (k, half) in halves.into_iter().enumerate() {
+            if k > 0 {
+                self.group_sync(self.cur);
+            }
+            let g = match (guard, half) {
+                (Some(g), Some(h)) => Some(self.s.m.bin(self.cur, Bin::And, g, h)),
+                (g, h) => g.or(h),
+            };
+            let at = self.begin_guarded(g);
+            let x = match (op.as_str(), rmw) {
+                ("max_f32", _) => self.lds_float_min_max(p, v0, true),
+                ("min_f32", _) => self.lds_float_min_max(p, v0, false),
+                (_, Some(Rmw::Add)) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
+                (_, Some(op)) => self.s.m.atomic(self.cur, op, p, v0),
+                // Compare with data0, store data1.
+                (_, None) => self.s.m.cmpxchg(self.cur, p, v0, v1.ok_or("an LDS compare")?),
+            };
+            r = self.end_guarded(at, &[(x, r)])[0];
+        }
         if let Some(reg) = dst_reg {
             self.write(inst, Reg::V(reg), r, None);
         }

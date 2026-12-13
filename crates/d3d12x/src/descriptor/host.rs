@@ -34,6 +34,12 @@ const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
 const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
+/// Bit 7 of `HostHeap::null_kind`: whether this slot may have state in
+/// `crate::texevents` (`by_handle`, `lingering`, `HELD`, or `FREED`).
+/// Protected by the slot's stripe lock; lets non-registry slots skip global
+/// `FREED`/`HELD`/`REGISTRY` locks on every descriptor write and mirror.
+const TEXEVENTS_TRACKED: u8 = 0x80;
+const NULL_KIND_MASK: u8 = 0x7F;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -189,33 +195,27 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// view, since the last frame-rate line.
 pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Bytes per element of a buffer view, as the console's descriptor holds
-/// them for indexed reads (structured: the stride; raw: 1, the index is the
-/// byte; typed: the format's); `None` if `view` is not a buffer view.
-fn view_stride(view: &View) -> Option<u32> {
+/// Packed stride-table word (`stride | kind`, `None` if `view` is not a buffer
+/// view): bytes per element in `VIEW_STRIDE_BITS` plus `VIEW_INTEGER` /
+/// `VIEW_SIGNED` for typed integer buffer views (reads `view_elements` once).
+fn view_stride_word(view: &View) -> Option<u32> {
+    use shaders::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (stride, raw, format) = view_elements(view)?;
-    Some(if stride > 0 {
+    let bytes = if stride > 0 {
         stride
     } else if raw {
         1
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
-    })
-}
-
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`shaders::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
-/// 9a6c829d6.)
-fn view_kind(view: &View) -> u32 {
-    use shaders::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
-        // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+    };
+    // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
+    // R8G8B8A8, R16G16, R32, R8G8, R16, R8: UINT, then SINT.
+    let kind = match (stride, raw, format) {
+        (0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
+        (0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
-    }
+    };
+    Some(bytes | kind)
 }
 
 /// A buffer view's structure stride, whether it is raw, and its format;
@@ -1337,12 +1337,8 @@ impl HostHeap {
             }
             _ => {}
         }
-        let stride = view.and_then(view_stride);
-        // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
-        // view is a typed one of an integer format (its d16 accesses move
-        // bits); readers of the stride mask them off.
-        let kind = view.map_or(0, view_kind);
-        let stride_val = stride.unwrap_or(0) | kind;
+        let stride_word = view.and_then(view_stride_word);
+        let stride_val = stride_word.unwrap_or(0);
         if let Some((_, _, data)) = &self.strides
             && index < shaders::emit::SLOT_STRIDES_COUNT
         {
@@ -1362,7 +1358,7 @@ impl HostHeap {
             return;
         };
         let bit = 1u64 << (index & 63);
-        let was = if stride.is_some() {
+        let was = if stride_word.is_some() {
             w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
             true
         } else if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
@@ -1470,21 +1466,21 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
-    /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+    /// Updates slot `index`'s kept host resource, skipping lock swap and
+    /// retirement when the raw COM pointer is unchanged.
+    fn keep_slot(&self, index: u32, raw: Option<*mut std::ffi::c_void>, into: impl FnOnce() -> Option<ID3D12Resource>) {
         use windows::core::Interface;
-        #[cfg(feature = "diagnostics")]
-        if let Some(resource) = &resource {
-            crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        }
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(old), Some(res)) = (kept.as_ref(), resource.as_ref())
-                && old.as_raw() == res.as_raw()
-            {
+            if kept.as_ref().map(Interface::as_raw) == raw {
                 return;
             }
-            let old = std::mem::replace(&mut *kept, resource);
+            let next = into();
+            #[cfg(feature = "diagnostics")]
+            if let Some(resource) = &next {
+                crate::host::shown_after_let_go(resource, index, "kept by the slot");
+            }
+            let old = std::mem::replace(&mut *kept, next);
             drop(kept);
             // A running submission may still read the old resource through
             // this slot.
@@ -1494,27 +1490,17 @@ impl HostHeap {
         }
     }
 
-    /// Slot `index` now views `resource`. A slot that held it already is
-    /// left as it is: the views made at a bind are nearly all of one buffer
-    /// (the fed heap's), and a reference taken and the old one
-    /// retired for each is a count all recording threads write, and with a
-    /// submission running a lock they share and an allocation.
+    /// Slot `index` now views `resource` (or nothing of the host's).
+    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use windows::core::Interface;
+        let raw = resource.as_ref().map(Interface::as_raw);
+        self.keep_slot(index, raw, || resource);
+    }
+
+    /// Slot `index` now views `resource`, avoiding a COM clone when unchanged.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
         use windows::core::Interface;
-        #[cfg(feature = "diagnostics")]
-        crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            drop(kept);
-            // As in `keep`.
-            if let Some(old) = old {
-                crate::host::retire_release(0, old);
-            }
-        }
+        self.keep_slot(index, Some(resource.as_raw()), || Some(resource.clone()));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -1729,6 +1715,9 @@ impl HostHeap {
             })
         };
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let prev_tag = self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let prev_null = prev_tag & NULL_KIND_MASK;
+        let mut tracked = !self.sampler && (prev_tag & TEXEVENTS_TRACKED) != 0;
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -1737,10 +1726,10 @@ impl HostHeap {
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
         // before the free (`crate::texevents::freed_held`; made null then
-        // by `crate::slotfree`). Asked only of a making that would change
-        // the slot.
+        // by `crate::slotfree`). Asked only when this slot is texevents-tracked
+        // and the making would change it.
         let current = if view.is_some() { key } else { 0 };
-        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if tracked && (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
         let Some(view) = view else {
@@ -1827,21 +1816,24 @@ impl HostHeap {
                 );
                 self.make_null(index);
                 self.note_buffer(index, None);
-                crate::texevents::not_shown(handle);
+                if tracked {
+                    crate::texevents::not_shown(handle);
+                }
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
-            } else {
+            } else if tracked {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
+                self.null_kind[index as usize].store(prev_null, std::sync::atomic::Ordering::Relaxed);
             }
             return None;
         };
         if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
-            if !for_draw {
+            if !for_draw && tracked {
                 crate::texevents::record_as_made(handle);
             }
         } else {
@@ -1849,7 +1841,7 @@ impl HostHeap {
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
-            let event = crate::texevents::takes(&view);
+            let event = !self.sampler && crate::texevents::takes(&view);
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
@@ -1857,6 +1849,10 @@ impl HostHeap {
             if event {
                 match crate::texevents::hold(handle, key, &view, for_draw) {
                     crate::texevents::Hold::Keep => {
+                        if !tracked {
+                            self.null_kind[index as usize]
+                                .store(prev_null | TEXEVENTS_TRACKED, std::sync::atomic::Ordering::Relaxed);
+                        }
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes
@@ -1868,20 +1864,22 @@ impl HostHeap {
                         }
                         return Some(view);
                     }
-                    crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
+                    crate::texevents::Hold::Make(m, found) => {
+                        (making, judged) = (m, Some(found));
+                        tracked = true;
+                    }
                 }
-            } else {
+            } else if tracked {
                 // A record that is not the registry's (a buffer view, a
                 // structure view, another texture's): the slot shows no
                 // texture of the registry from here on, and a hold of it
-                // is over. (A buffer view in a slot made from nothing, as
-                // buffer views written are, showed no texture: the registry
-                // is not asked.)
+                // is over.
                 if view.is_buffer() && prev_made == 0 {
                     crate::texevents::not_held(handle);
                 } else {
                     crate::texevents::not_shown(handle);
                 }
+                tracked = false;
             }
             self.note_buffer(index, Some(&view));
             // A view of a texture object that has no host copy yet waits
@@ -1965,6 +1963,7 @@ impl HostHeap {
                     (None, _) => {
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
+                        tracked = false;
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
                     (Some(_), None) => {}
@@ -1978,20 +1977,21 @@ impl HostHeap {
             if self.sampler && !later {
                 self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
             }
+            let flag = if tracked { TEXEVENTS_TRACKED } else { 0 };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
-                if prev_made == 0
-                    && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
-                {
+                if prev_made == 0 && wanted != NULL_KIND_OTHER && prev_null == wanted {
                     skip_keep_none = true;
+                    if prev_tag != (wanted | flag) {
+                        self.null_kind[index as usize].store(wanted | flag, std::sync::atomic::Ordering::Relaxed);
+                    }
                 } else {
                     null_for(&view, self.cpu(index));
-                    self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                    self.null_kind[index as usize].store(wanted | flag, std::sync::atomic::Ordering::Relaxed);
                 }
             } else if kept.is_some() {
-                self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                self.null_kind[index as usize].store(NULL_KIND_OTHER | flag, std::sync::atomic::Ordering::Relaxed);
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -4180,22 +4180,24 @@ mod tests {
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
         use shaders::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        let kind = |v: &View| view_stride_word(v).unwrap_or(0) & (VIEW_INTEGER | VIEW_SIGNED);
+        let stride = |v: &View| view_stride_word(v).map(|w| w & VIEW_STRIDE_BITS);
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
         let srv = |format| View::Shader(0, Some([format, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0]));
-        assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
-        assert_eq!(view_kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
-        assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
-        assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
-        assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
-        assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
-        assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
-        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant");
-        assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
-        assert_eq!(view_kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
-        assert_eq!(view_stride(&srv(12)), Some(8));
+        assert_eq!(kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(kind(&uav(57, 0, 0)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(kind(&uav(58, 0, 0)), 0, "R16_SNORM");
+        assert_eq!(kind(&uav(39, 0, 1)), 0, "raw");
+        assert_eq!(kind(&uav(0, 16, 0)), 0, "structured");
+        assert_eq!(kind(&View::Constant(0, 256)), 0, "constant");
+        assert_eq!(stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(kind(&srv(12)), VIEW_INTEGER, "an SRV of R16G16B16A16_UINT");
+        assert_eq!(stride(&srv(12)), Some(8));
         // What a shader reads of the stride.
-        let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
+        let word = view_stride_word(&uav(59, 0, 0)).unwrap_or(0);
         assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
     }
@@ -4323,7 +4325,11 @@ mod tests {
                 Some(Signed) => VIEW_INTEGER | VIEW_SIGNED,
                 _ => 0,
             };
-            assert_eq!(view_kind(&unordered(f, 1)), marks, "format {f}");
+            assert_eq!(
+                view_stride_word(&unordered(f, 1)).unwrap_or(0) & (VIEW_INTEGER | VIEW_SIGNED),
+                marks,
+                "format {f}"
+            );
         }
     }
 

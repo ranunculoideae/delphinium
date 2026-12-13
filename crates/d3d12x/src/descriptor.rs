@@ -256,12 +256,12 @@ pub fn view_slot_freed(handle: u64) {
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
 /// here, so in other slots, and the old targets' memory stayed.
-pub(crate) fn view_slot_returning(handle: u64) {
+pub(crate) fn view_slot_returning(handle: u64, force: bool) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (force || host.keeps(index))
     {
-        mirror_now(handle);
+        host.mirror_by(index, handle, host::By::Drain);
     }
 }
 
@@ -1627,6 +1627,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }

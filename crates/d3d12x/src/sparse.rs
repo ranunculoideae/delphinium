@@ -388,7 +388,7 @@ impl Drop for Sparse {
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }
@@ -520,7 +520,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire((ended, back));
+        crate::host::retire_release(0, (ended, back));
     }
 }
 

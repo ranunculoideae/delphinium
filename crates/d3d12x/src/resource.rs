@@ -9,6 +9,8 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
+pub(crate) mod survey;
+
 use crate::texture_layout as texture;
 
 use crate::object::{
@@ -372,6 +374,7 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    through_bytes: u64,
     /// Cached copyable footprints for the stencil plane's mips and slices
     /// in [`Twin::through`], computed once at twin creation.
     pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
@@ -507,7 +510,7 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let (through, through_rows) = if stencil {
+    let (through, through_rows, through_bytes) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -530,9 +533,9 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        (Some(buffer), rows.into_boxed_slice())
+        (Some(buffer), rows.into_boxed_slice(), bytes.next_multiple_of(KIB_64))
     } else {
-        (None, Vec::new().into_boxed_slice())
+        (None, Vec::new().into_boxed_slice(), 0)
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -574,6 +577,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
+        through_bytes,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
@@ -1251,6 +1255,8 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    history: survey::History,
+    created: u64,
     pub(crate) alias_copy: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Through>>>,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
@@ -1712,13 +1718,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     // layout (`crate::barriers`): the title's barriers of it start
     // there.
     let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
-    // A title's object at an address may be a member of the alias
-    // pool, placed in its heap (`crate::poolheap`).
-    let at = match r.backing {
-        Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
-        _ => 0,
-    };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, &r.host.casts, at) else {
+    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, &r.host.casts) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1786,6 +1786,35 @@ pub(crate) fn host_made<'a>(
     }
     let (host, _) = hosted(this, false)?;
     Some(&host.texture)
+}
+
+/// Address-backed pool textures with an existing host copy. Read only cached
+/// metadata under the object lock, then calculate guest footprints outside it.
+pub(crate) fn pool_textures(ranges: &[(usize, usize)]) -> Option<Vec<(usize, usize, u64, char)>> {
+    let mut copies = Vec::new();
+    for &p in TEXTURES.try_lock().ok()?.iter() {
+        // SAFETY: Drop removes the texture under this same lock before freeing it.
+        let r = unsafe { &*(p as *const Resource) };
+        let Backing::Address(address) = r.backing else { continue };
+        let start = address as usize;
+        if ranges.iter().any(|&(lo, hi)| lo <= start && start < hi)
+            && !r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some((host, _)) = r.host.made.get()
+        {
+            copies.push((start, r.desc, host.bytes, host.flags));
+        }
+    }
+    Some(copies.into_iter().map(|(start, desc, size, flags)| {
+        let info = footprint(&desc);
+        // The reference packer excludes a pair of partially overlapping 2D textures.
+        let kind = match (desc.dimension, desc.format, flags) {
+            _ if info.is_none() || desc.sample_count > 1 => 'X',
+            (3, 2, 4) => 'F',  // RGBA32_FLOAT UAV
+            (3, 26, 5) => 'P', // R11G11B10_FLOAT target + UAV
+            _ => 'T',
+        };
+        (start, info.map_or(0, |f| f.size as usize), size, kind)
+    }).collect())
 }
 
 /// For the memory line ([`Census::by`]): the kinds of title textures by
@@ -1930,10 +1959,8 @@ pub(crate) fn census() -> Census {
                             c.twins[9] += p.bytes;
                         }
                     }
-                    if let Some(through) = &t.through {
-                        // As `crate::hostmem` counts a buffer.
-                        // SAFETY: a plain query of a live resource.
-                        let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(KIB_64);
+                    if t.through.is_some() {
+                        let bytes = t.through_bytes;
                         all_bytes += bytes;
                         c.twins[4] += 1;
                         c.twins[5] += bytes;
@@ -2007,6 +2034,8 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            history: Default::default(),
+            created: crate::frame::current(),
             alias_copy: Default::default(),
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
@@ -2314,15 +2343,11 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `crate::barriers`), with that list where the host casts, and without it
 /// (and none) where it does not or refuses it; one made for views placed in
 /// memory is the layer's own, placed in a heap in legacy state `state`.
-/// `at`: the address of a title's object at an address (0: none): one in
-/// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     title: &[u32],
-    _at: usize,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;

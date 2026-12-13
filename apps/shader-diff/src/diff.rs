@@ -75,9 +75,9 @@
 //!
 //! What a world cannot express yet makes the program skipped, with the
 //! reason ([`shape`]): MSAA images, an image read as three dimensions or
-//! filtered and read as integers, samplers from a table or picked from the heap at run
-//! time, descriptors picked from a table by a computed offset, or from the
-//! heap by an index that is not a root constant or a dword of a table's view
+//! filtered and read as integers, samplers from a table, descriptors picked
+//! from a table by a computed offset, or from either heap by an index that
+//! is not a root constant or a dword of a table's view
 //! (those the world sets to where it put the view, [`Pick`]; of a view the
 //! code reads an index from at an offset it computes, the same field of
 //! every record where the offset shows their size, or the one dword where
@@ -229,9 +229,19 @@ pub enum Place {
     Table { slot: u8, entry: u32 },
     /// In the view heap, `offset` descriptors past the index `pick` holds.
     Heap { pick: Pick, offset: u32 },
-    /// The sampler heap's descriptor at this index (byte offset / 16), a
-    /// place the code fixes.
-    Sampler(u32),
+    /// The sampler heap's descriptor this many (byte offset / 16) past the
+    /// index a pick holds, or with none past 0: a place the code fixes.
+    Sampler(Option<Pick>, u32),
+}
+
+impl Place {
+    /// The dword holding the index this place is past, in either heap.
+    fn pick(self) -> Option<Pick> {
+        match self {
+            Place::Heap { pick, .. } | Place::Sampler(Some(pick), _) => Some(pick),
+            Place::Table { .. } | Place::Sampler(None, _) => None,
+        }
+    }
 }
 
 /// A descriptor the program reads, and how.
@@ -613,7 +623,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
                     })
                 };
                 // (every index a view's data holds is the one)
-                let every = matches!(e.place, Place::Heap { pick: Pick::Every { .. }, .. });
+                let every = matches!(e.place.pick(), Some(Pick::Every { .. }));
                 match merged(x.kind, e.kind) {
                     Ok(kind) => x.kind = kind,
                     // A view read both ways: typed, and the other way in `untyped`.
@@ -663,31 +673,35 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
                     let Some(rp) = native.layout.get(a.param) else {
                         return Err("a descriptor from the program's code".to_owned());
                     };
-                    if let Some(kind @ Kind::Sampler { .. }) = made {
-                        // At a place of the sampler heap the code fixes.
-                        let dword = a.offset / 4 + u32::from(*first);
-                        match (rp.root, a.dynamic) {
-                            (RootType::SamplerHeap, None) if dword % 4 == 0 => {}
-                            (RootType::SamplerHeap, None) => return Err("a sampler off a descriptor's start".to_owned()),
-                            (RootType::SamplerHeap, Some(_)) => return Err("a sampler picked from the heap at run time".to_owned()),
-                            (root, _) => return Err(format!("a sampler picked from {root:?}")),
-                        }
-                        add(&mut shape, Entry { place: Place::Sampler(dword / 4), kind, uav: false })?;
-                        continue;
-                    }
-                    if rp.root == RootType::ResourceHeap {
-                        let Some(picks) = a.dynamic.and_then(|v| heap_picks(&p, &res, native, &words, v)) else {
-                            return Err("a view picked from the heap by an index the world does not set".to_owned());
+                    // From a heap: a sampler at an index the code fixes or a world sets, a
+                    // view at one a world sets (an index a byte offset over 16, over 32).
+                    let sampler = matches!(made, Some(Kind::Sampler { .. }));
+                    let size: u32 = match (rp.root, sampler) {
+                        (RootType::SamplerHeap, true) => 16,
+                        (RootType::ResourceHeap, false) => 32,
+                        (root, true) => return Err(format!("a sampler picked from {root:?}")),
+                        _ => 0,
+                    };
+                    if size != 0 {
+                        let what = if sampler { "sampler" } else { "view" };
+                        let picks = match a.dynamic {
+                            None if sampler => Vec::new(),
+                            v => v.and_then(|v| heap_picks(&p, &res, native, &words, v, size.ilog2()))
+                                .ok_or_else(|| format!("a {what} picked from the heap by an index the world does not set"))?,
                         };
-                        let pick = picks[0];
-                        for &q in &picks[1..] {
-                            if !shape.same.contains(&(q, pick)) {
-                                shape.same.push((q, pick));
+                        for &q in picks.iter().skip(1) {
+                            if !shape.same.contains(&(q, picks[0])) {
+                                shape.same.push((q, picks[0]));
                             }
                         }
-                        if a.offset % 32 != 0 || *first != 0 {
-                            return Err("a heap descriptor off a descriptor's start".to_owned());
+                        let byte = a.offset + 4 * u32::from(*first);
+                        if byte % size != 0 {
+                            return Err(format!("a heap {what} off a descriptor's start"));
                         }
+                        let place = match picks.first() {
+                            Some(&pick) if !sampler => Place::Heap { pick, offset: byte / size },
+                            pick => Place::Sampler(pick.copied(), byte / size),
+                        };
                         let kind = if let Some(kind) = made {
                             kind
                         } else if typed {
@@ -700,7 +714,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
                         } else {
                             Kind::Raw
                         };
-                        add(&mut shape, Entry { place: Place::Heap { pick, offset: a.offset / 32 }, kind, uav: writes })?;
+                        add(&mut shape, Entry { place, kind, uav: writes })?;
                         continue;
                     }
                     if rp.root != RootType::Table {
@@ -767,11 +781,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     }
     // Every field a pick names is in a structured view, every other dword in
     // a buffer's.
-    let picked = shape.entries.iter().filter_map(|e| match e.place {
-        Place::Heap { pick, .. } => Some(pick),
-        Place::Table { .. } | Place::Sampler(_) => None,
-    });
-    for pick in picked.chain(shape.same.iter().map(|s| s.0)) {
+    for pick in shape.entries.iter().filter_map(|e| e.place.pick()).chain(shape.same.iter().map(|s| s.0)) {
         let (slot, entry, holds): (_, _, fn(&Kind) -> bool) = match pick {
             Pick::Field { slot, entry, .. } => (slot, entry, |k| matches!(k, Kind::Structured(_))),
             Pick::Table { slot, entry, .. } | Pick::Every { slot, entry, .. } => (slot, entry, |k| !matches!(k, Kind::Image(_) | Kind::Sampler { .. })),
@@ -808,8 +818,8 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     // stride past a place: that dword of every stride, of a structured view's every record
     // where the stride is a multiple of the record size, as caf96a3229145fa6's loop count and
     // 0743686596b14ec9's table base; but a heap index, which the world sets)
-    let picks: Vec<Word> = shape.entries.iter().filter_map(|e| match e.place {
-        Place::Heap { pick: Pick::Every { slot, entry, stride, byte, .. }, .. } => Some(Word::Every { slot, entry, stride, byte }),
+    let picks: Vec<Word> = shape.entries.iter().filter_map(|e| match e.place.pick()? {
+        Pick::Every { slot, entry, stride, byte, .. } => Some(Word::Every { slot, entry, stride, byte }),
         _ => None,
     }).collect();
     sources.extend(words.iter().filter_map(|w| match w.1? {
@@ -840,8 +850,9 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     // Each pick's index, and each word an index's offset is worked out
     // with, in dwords of its own: the dword at `byte` of every `stride`
     // bytes of a table's view (stride 0: the one dword).
-    let picks = shape.entries.iter().filter_map(|e| match e.place {
-        Place::Heap { pick, .. } => Some((
+    let picks = shape.entries.iter().filter_map(|e| {
+        let pick = e.place.pick()?;
+        Some((
             Some(pick),
             match pick {
                 Pick::Table { slot, entry, byte } => (slot, entry, 0, byte),
@@ -849,8 +860,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
                 Pick::Every { slot, entry, stride, byte, .. } => (slot, entry, stride, byte),
                 Pick::Constant { .. } => return None,
             },
-        )),
-        _ => None,
+        ))
     });
     let pins = shape.words.iter().filter_map(|&(word, class)| match (word, class) {
         (Word::View { place: Place::Table { slot, entry }, byte }, Class::Index) => Some((None, (slot, entry, 0, byte))),
@@ -858,17 +868,67 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
         (Word::Every { slot, entry, stride, byte }, Class::Index) => Some((None, (slot, entry, stride, byte))),
         _ => None,
     });
+    // Picks in one another's dwords hold one index (as a number, or as a float): each joins
+    // the least of them; but a word an index's offset is worked out with, which is 0.
     let dwords: Vec<_> = picks.chain(pins).collect();
+    let float = |q: Pick| matches!(q, Pick::Field { float: true, .. } | Pick::Every { float: true, .. });
+    let mut joins: Vec<(Pick, Pick)> = Vec::new();
+    let root = |joins: &[(Pick, Pick)], mut q: Pick| {
+        while let Some(j) = joins.iter().find(|j| j.0 == q) {
+            q = j.1;
+        }
+        q
+    };
     for (i, &(a, (s, e, m, x))) in dwords.iter().enumerate() {
         for &(b, (t, f, n, y)) in &dwords[i + 1..] {
             if a != b && (s, e) == (t, f) && x.abs_diff(y) % gcd(m, n).max(1) == 0 && (gcd(m, n) != 0 || x == y) {
-                return Err("views picked by indices in the same dwords of a view, or in those an index's offset is worked out from".to_owned());
+                match (a, b) {
+                    (Some(a), Some(b)) if float(a) == float(b) => {
+                        let (a, b) = (root(&joins, a), root(&joins, b));
+                        if a != b {
+                            joins.push((a.max(b), a.min(b)));
+                        }
+                    }
+                    _ => return Err("views picked by indices in the same dwords of a view, or in those an index's offset is worked out from".to_owned()),
+                }
             }
         }
     }
     shape.scalar_reach = scalar_reach(&p, &res, native, &shape, &sources, &words);
+    for &(q, _) in &joins {
+        shape.join(q, root(&joins, q), &add)?;
+    }
     shape.draw = draw(native, shader)?;
     Ok(shape)
+}
+
+impl Shape {
+    /// Pick `q` holding the index `to` does ([`Shape::same`]): its views and samplers
+    /// past that index, merged by `add` with those already there.
+    fn join(&mut self, q: Pick, to: Pick, add: impl Fn(&mut Shape, Entry) -> Result<(), String>) -> Result<(), String> {
+        let moved = |place: Place| match place {
+            Place::Heap { pick, offset } if pick == q => Place::Heap { pick: to, offset },
+            Place::Sampler(Some(pick), offset) if pick == q => Place::Sampler(Some(to), offset),
+            place => place,
+        };
+        let word = |w: &mut Word| match w {
+            Word::View { place, .. } | Word::Texel { place } => *place = moved(*place),
+            _ => {}
+        };
+        self.words.iter_mut().for_each(|w| word(&mut w.0));
+        self.fields.iter_mut().for_each(|f| word(&mut f.0));
+        self.untyped.iter_mut().for_each(|u| u.0 = moved(u.0));
+        self.scalar_reach.iter_mut().for_each(|r| r.0 = moved(r.0));
+        // (the most a moved view's scalar loads reach first)
+        self.scalar_reach.sort_by_key(|r| (r.0, std::cmp::Reverse(r.1)));
+        for e in std::mem::take(&mut self.entries) {
+            add(self, Entry { place: moved(e.place), ..e })?;
+        }
+        self.entries.sort_by_key(|e| e.place);
+        self.same.iter_mut().filter(|s| s.1 == q).for_each(|s| s.1 = to);
+        self.same.push((q, to));
+        Ok(())
+    }
 }
 
 /// [`Shape::draw`] of `native` translated as `shader`: `None` but for a
@@ -1682,22 +1742,23 @@ fn def(p: &shaders::ir::Program, v: shaders::ir::Value) -> Option<(&shaders::ir:
     })
 }
 
-/// The dword the world sets that heap index `v` (a byte offset: a
+/// The dword the world sets that view heap index `v` (a byte offset: a
 /// descriptor index times 32) comes from: a root constant or a table's
 /// constants at a fixed offset, shifted left by 5, or a field of records
-/// ([`field_pick`]). Through phis, whose other values are those of lanes
+/// ([`lane_picks`]). Through phis, whose other values are those of lanes
 /// that do not reach the load (written under other exec masks): the values
 /// that make an index make the same. Where they or a select take it from
 /// dwords at fixed places, the first ([`heap_picks`]).
 fn heap_pick(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, v: shaders::ir::Value) -> Option<Pick> {
-    heap_picks(p, res, native, words, v).map(|picks| picks[0])
+    heap_picks(p, res, native, words, v, 5).map(|picks| picks[0])
 }
 
-/// The picks of [`heap_pick`]: one, or, where phis or a select of scalars
+/// The picks of [`heap_pick`] of an index shifted left by `shift` (a heap
+/// of descriptors of 2^`shift` bytes): one, or, where phis or a select of scalars
 /// ([`scalars`]) take the index from more than one, those, each a dword at
 /// a fixed place ([`Shape::same`]).
-fn heap_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, v: shaders::ir::Value) -> Option<Vec<Pick>> {
-    let mut picks: Vec<Pick> = leaves(p, v)?.into_iter().filter_map(|l| leaf_pick(p, res, native, words, l)).flatten().collect();
+fn heap_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, v: shaders::ir::Value, shift: u32) -> Option<Vec<Pick>> {
+    let mut picks: Vec<Pick> = leaves(p, v)?.into_iter().filter_map(|l| leaf_pick(p, res, native, words, l, shift)).flatten().collect();
     picks.sort_unstable();
     picks.dedup();
     let fixed = picks.iter().all(|q| matches!(q, Pick::Constant { .. } | Pick::Table { .. }));
@@ -1705,17 +1766,22 @@ fn heap_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Nati
 }
 
 /// [`heap_picks`] of a value no phi makes.
-fn leaf_pick(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, v: shaders::ir::Value) -> Option<Vec<Pick>> {
+fn leaf_pick(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, v: shaders::ir::Value, shift: u32) -> Option<Vec<Pick>> {
     use shaders::gfx10::Operand;
     use shaders::ir::Reg;
     let (inst, _) = def(p, v)?;
     if matches!(inst.name(), "v_readfirstlane_b32" | "v_lshlrev_b32") {
-        return field_pick(p, res, native, inst).map(|pick| vec![pick]);
+        return lane_picks(p, res, native, words, inst, shift);
     }
     let Fields::Sop { src, .. } = &inst.fields else {
         return None;
     };
-    if inst.name() != "s_lshl_b32" || !matches!(src.get(1), Some(Operand::Const(133) | Operand::Literal(5))) {
+    let by = match src.get(1) {
+        Some(&Operand::Const(c)) => u32::from(c).wrapping_sub(128),
+        Some(&Operand::Literal(x)) => x,
+        _ => return None,
+    };
+    if inst.name() != "s_lshl_b32" || by != shift {
         return None;
     }
     let Some(&Operand::Scalar { code, .. }) = src.first() else {
@@ -1732,6 +1798,12 @@ fn scalar_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Na
         if let Some(&(_, param, dword)) = res.params.iter().find(|q| q.0 == x) {
             let rp = native.layout.get(param)?;
             return (rp.root == RootType::Constants).then_some(vec![Pick::Constant { slot: rp.slot, dword }]);
+        }
+        // (through phis, as [`heap_picks`]: the values of those that make an index)
+        let all = leaves(p, x)?;
+        if all != [x] {
+            let picks: Vec<Pick> = all.into_iter().filter_map(|l| scalar_picks(p, res, native, words, l)).flatten().collect();
+            return (!picks.is_empty()).then_some(picks);
         }
         let (inst, site) = def(p, x)?;
         // (a mask that keeps every index the world makes)
@@ -1751,7 +1823,7 @@ fn scalar_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Na
             }
             (_, "v_readfirstlane_b32") => {
                 let mut picks = Vec::new();
-                for s in scalars(p, inst)? {
+                for s in scalars(p, inst, 0..1)? {
                     picks.extend(scalar_picks(p, res, native, words, s)?);
                 }
                 return Some(picks);
@@ -1779,12 +1851,12 @@ fn scalar_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Na
     }
 }
 
-/// The scalars `v_readfirstlane_b32` `first` takes one of: those a VGPR is
+/// The scalars operands `src` of `first` (`v_readfirstlane_b32`'s, say) take one of: those a VGPR is
 /// moved or selected from (`v_mov_b32`, `v_cndmask_b32`), through phis.
-fn scalars(p: &shaders::ir::Program, first: &shaders::ir::Inst) -> Option<Vec<shaders::ir::Value>> {
+fn scalars(p: &shaders::ir::Program, first: &shaders::ir::Inst, src: std::ops::Range<usize>) -> Option<Vec<shaders::ir::Value>> {
     use shaders::gfx10::Operand;
     use shaders::ir::Reg;
-    let (mut out, mut todo) = (Vec::new(), vec![(first, 1)]);
+    let (mut out, mut todo) = (Vec::new(), vec![(first, src)]);
     while let Some((inst, n)) = todo.pop() {
         let Fields::Valu(va) = &inst.fields else {
             return None;
@@ -1792,15 +1864,15 @@ fn scalars(p: &shaders::ir::Program, first: &shaders::ir::Inst) -> Option<Vec<sh
         if va.abs != 0 || va.neg != 0 || va.sdwa.is_some() || va.dpp.is_some() || out.len() + todo.len() > 16 {
             return None;
         }
-        for op in va.src.get(..n)? {
+        for op in va.src.get(n)? {
             match *op {
                 Operand::Scalar { code, .. } => out.push(inst.read(Reg::S(code))?),
                 Operand::Vector { reg, .. } => {
                     for v in leaves(p, inst.read(Reg::V(reg))?)? {
                         let (inst, _) = def(p, v)?;
                         todo.push((inst, match inst.name() {
-                            "v_mov_b32" => 1,
-                            "v_cndmask_b32" => 2,
+                            "v_mov_b32" => 0..1,
+                            "v_cndmask_b32" => 0..2,
                             _ => return None,
                         }));
                     }
@@ -1985,10 +2057,11 @@ fn merged(p: &shaders::ir::Program, v: shaders::ir::Value) -> Option<shaders::ir
     }
 }
 
-/// [`Pick::Field`] of the heap index `index` makes (or the lane's that
-/// `v_readfirstlane_b32` `index` takes): a lane's dword of a record, as a
-/// number or a float (`v_cvt_u32_f32`), masked or not, shifted left by 5.
-fn field_pick(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, index: &shaders::ir::Inst) -> Option<Pick> {
+/// The picks of the heap index `index` makes (or the lane's that
+/// `v_readfirstlane_b32` `index` takes), shifted left by `shift`: [`Pick::Field`] of a lane's
+/// dword of a record, as a number or a float (`v_cvt_u32_f32`), masked or not; or those of
+/// the scalars the lanes choose among ([`scalars`]), each a dword the world sets alike.
+fn lane_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, index: &shaders::ir::Inst, shift: u32) -> Option<Vec<Pick>> {
     use shaders::gfx10::{NULL, Operand};
     use shaders::ir::{Reg, Value};
     // The value an operand reads, and the one it is through phis that merge only it.
@@ -2010,8 +2083,8 @@ fn field_pick(p: &shaders::ir::Program, res: &resource::Resources, native: &Nati
         },
         _ => None,
     };
-    let shift = if index.name() == "v_readfirstlane_b32" { def(p, read(index, 0)?)?.0 } else { index };
-    if shift.name() != "v_lshlrev_b32" || constant(shift, 0) != Some(5) {
+    let shifted = if index.name() == "v_readfirstlane_b32" { def(p, read(index, 0)?)?.0 } else { index };
+    if shifted.name() != "v_lshlrev_b32" || constant(shifted, 0) != Some(shift) {
         return None;
     }
     // A lane's record dword, the value shifted is; through phis, as [`heap_pick`], whose
@@ -2054,9 +2127,12 @@ fn field_pick(p: &shaders::ir::Program, res: &resource::Resources, native: &Nati
             }
         }
     };
-    let mut picks = leaves(p, operand(shift, 1)?)?.into_iter().filter_map(field);
-    let pick = picks.next()?;
-    picks.all(|q| q == pick).then_some(pick)
+    let mut picks = leaves(p, operand(shifted, 1)?)?.into_iter().filter_map(field);
+    if let Some(pick) = picks.next() {
+        return picks.all(|q| q == pick).then_some(vec![pick]);
+    }
+    let chosen = scalars(p, shifted, 1..2)?.into_iter().map(|s| scalar_picks(p, res, native, words, s));
+    chosen.collect::<Option<Vec<_>>>().map(|picks| picks.concat())
 }
 
 fn source_name(s: &Source) -> &'static str {
@@ -2297,7 +2373,7 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         .iter()
         .filter_map(|e| match e.place {
             Place::Table { slot, .. } => Some(slot),
-            Place::Heap { .. } | Place::Sampler(_) => None,
+            Place::Heap { .. } | Place::Sampler(..) => None,
         })
         .collect();
     slots.extend(native.layout.iter().filter(|r| r.root == RootType::Table).map(|r| r.slot));
@@ -2323,36 +2399,37 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         // Tables lie past the view heap's first MiB.
         w.tables.push(Table { slot, address: HEAP_ADDRESS + (t as u64 + 1) * HEAP_BYTES, entries });
     }
-    // The views picked from the heap: each pick's at an index of its own (and
-    // the descriptors past it), the index in the dword it names.
-    let mut picks: Vec<Pick> = shape
-        .entries
-        .iter()
-        .filter_map(|e| match e.place {
-            Place::Heap { pick, .. } => Some(pick),
-            Place::Table { .. } | Place::Sampler(_) => None,
-        })
-        .collect();
+    // The views and samplers picked from the heaps: each pick's at an index of
+    // its own in both (and the descriptors past it), a sampler's past the
+    // samplers the code fixes, the index in the dword it names.
+    let mut picks: Vec<Pick> = shape.entries.iter().filter_map(|e| e.place.pick()).collect();
     picks.sort_unstable();
     picks.dedup();
     // (an index read from a view past its end is 0: no view there)
-    if picks.iter().any(|p| matches!(p, Pick::Field { .. } | Pick::Every { .. })) {
+    if picks.iter().chain(shape.same.iter().map(|s| &s.0)).any(|p| matches!(p, Pick::Field { .. } | Pick::Every { .. })) {
         w.heap.push(None);
     }
+    let fixed = shape.entries.iter().filter_map(|e| match e.place {
+        Place::Sampler(None, index) => Some(index + 1),
+        _ => None,
+    });
+    let mut samplers_end = fixed.max().unwrap_or(0);
     let mut bases = Vec::new();
     for pick in picks {
-        let base = w.heap.len() as u32;
+        let samples = shape.entries.iter().any(|e| matches!(e.place, Place::Sampler(Some(p), _) if p == pick));
+        let base = if samples { samplers_end.max(w.heap.len() as u32) } else { w.heap.len() as u32 };
         bases.push((pick, base));
         for e in &shape.entries {
-            let Place::Heap { pick: p, offset } = e.place else {
-                continue;
-            };
-            if p == pick {
-                let v = new_view(&mut w, &mut rng, e, format!("heap {}", base + offset));
-                if w.heap.len() <= (base + offset) as usize {
-                    w.heap.resize((base + offset) as usize + 1, None);
+            match e.place {
+                Place::Heap { pick: p, offset } if p == pick => {
+                    let v = new_view(&mut w, &mut rng, e, format!("heap {}", base + offset));
+                    if w.heap.len() <= (base + offset) as usize {
+                        w.heap.resize((base + offset) as usize + 1, None);
+                    }
+                    w.heap[(base + offset) as usize] = Some(v);
                 }
-                w.heap[(base + offset) as usize] = Some(v);
+                Place::Sampler(Some(p), offset) if p == pick => samplers_end = samplers_end.max(base + offset + 1),
+                _ => {}
             }
         }
     }
@@ -2361,7 +2438,8 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         w.roots.push((slot, kind, b));
     }
     for e in &shape.entries {
-        if let (Place::Sampler(index), Kind::Sampler { compare }) = (e.place, e.kind) {
+        if let (Place::Sampler(pick, offset), Kind::Sampler { compare }) = (e.place, e.kind) {
+            let index = offset + pick.and_then(|q| bases.iter().find(|b| b.0 == q)).map_or(0, |b| b.1);
             let mut s = sampler(&mut rng, compare);
             for clamp in [&mut s.clamp_x, &mut s.clamp_y, &mut s.clamp_z].into_iter().filter(|c| seed & LEVELS != 0 && **c == 6) {
                 // The last texel's, the level's, in place of the border's.
@@ -2404,13 +2482,14 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
             _ => set(&mut w, &bases, word, value()),
         }
     }
-    for &(pick, base) in &bases {
+    let same = shape.same.iter().filter_map(|&(q, pick)| Some((q, bases.iter().find(|b| b.0 == pick)?.1)));
+    let all: Vec<(Pick, u32)> = bases.iter().copied().chain(same).collect();
+    for &(pick, base) in &all {
         if let Pick::Every { slot, entry, float, stride, byte } = pick {
             set(&mut w, &bases, Word::Every { slot, entry, stride, byte }, if float { (base as f32).to_bits() } else { base });
         }
     }
-    let same = shape.same.iter().filter_map(|&(q, pick)| Some((q, bases.iter().find(|b| b.0 == pick)?.1)));
-    for (pick, base) in bases.clone().into_iter().chain(same) {
+    for (pick, base) in all {
         let word = match pick {
             Pick::Constant { slot, dword } => Word::Constant { slot, dword },
             Pick::Table { slot, entry, byte } => Word::View { place: Place::Table { slot, entry }, byte },
@@ -2741,7 +2820,7 @@ fn texels(w: &mut World, bases: &[(Pick, u32)], place: Place, mut value: impl Fn
     let view = match place {
         Place::Table { slot, entry } => w.tables.iter().find(|t| t.slot == slot).and_then(|t| *t.entries.get(entry as usize)?),
         Place::Heap { pick, offset } => bases.iter().find(|b| b.0 == pick).and_then(|b| *w.heap.get((b.1 + offset) as usize)?),
-        Place::Sampler(_) => None,
+        Place::Sampler(..) => None,
     };
     let Some(b) = view.map(|v| w.views[v].buffer) else {
         return;
@@ -2773,7 +2852,7 @@ fn set(w: &mut World, bases: &[(Pick, u32)], word: Word, value: u32) {
             .find(|b| b.0 == pick)
             .and_then(|b| *w.heap.get((b.1 + offset) as usize)?)
             .map(|v| w.views[v].buffer),
-        Word::View { place: Place::Sampler(_), .. } => None,
+        Word::View { place: Place::Sampler(..), .. } => None,
         Word::Root { slot, .. } => w.roots.iter().find(|r| r.0 == slot).map(|r| r.2),
         Word::Field { place, byte } => return fill(w, place, byte, || value),
         Word::Texel { place } => return texels(w, bases, place, || value),
@@ -2806,17 +2885,19 @@ pub fn descriptor(w: &World, view: &View) -> [u32; 8] {
     let (stride, num_records, format, oob_select, dst_sel) = match view.kind {
         // The strides an access by index meets on the host: a raw view's
         // 1 (`d3d12x`'s table of strides), a constant view's 16 (the
-        // translation's for a CBV).
+        // translation's for a CBV). The range check AMD's D3D12 driver (PAL)
+        // gives a view: the byte offset for a raw one (OOB_SELECT 3), the
+        // index alone for one of elements (1), as the host's view checks them.
         Kind::Raw | Kind::Image(_) | Kind::Sampler { .. } => (1, len, 22, 3, [4, 5, 6, 7]),
         Kind::Constants => (16, len, 22, 3, [4, 5, 6, 7]),
-        Kind::Structured(s) => (s, len / s, 22, 0, [4, 5, 6, 7]),
+        Kind::Structured(s) => (s, len / s, 22, 1, [4, 5, 6, 7]),
         Kind::Typed(f) => {
             let sel = match format_channels(f) {
                 1 => [4, 0, 0, 1],
                 2 => [4, 5, 0, 1],
                 _ => [4, 5, 6, 7],
             };
-            (format_bytes(f), len / format_bytes(f), f, 0, sel)
+            (format_bytes(f), len / format_bytes(f), f, 1, sel)
         }
     };
     let v = interp::encode_buffer_descriptor(&BufferDescriptor {
@@ -2939,9 +3020,12 @@ pub struct Console {
     /// instructions, its ISA 11% longer).
     pub unfused: Option<Vec<Arc<Vec<u8>>>>,
     /// The buffers with the legacy products the translation tests neither
-    /// factor of for zero taken as plain ones ([`interp::Memory::plain`]):
-    /// what a host gives ([`Verdict::LegacyProducts`]).
+    /// factor of for zero taken as plain ones where their factors are finite
+    /// ([`interp::Memory::plain`]): what a host gives ([`Verdict::LegacyProducts`]);
+    /// and the first such product where a zero met an infinity or a NaN, whose
+    /// console's 0 that run keeps ([`interp::met`]).
     pub plain: Option<Vec<Arc<Vec<u8>>>>,
+    pub met: Option<u32>,
     /// The buffers with the narrowings to f16 the translation makes with the
     /// host's conversion taken toward zero ([`interp::Memory::narrowed`]), and
     /// with those of f16 values a step further ([`interp::Memory::stepped`]):
@@ -2970,7 +3054,7 @@ pub struct Console {
 
 impl From<Vec<Vec<u8>>> for Console {
     fn from(buffers: Vec<Vec<u8>>) -> Self {
-        Console { buffers: buffers.into_iter().map(Arc::new).collect(), raced: Vec::new(), approximate: None, nudged: Vec::new(), unfused: None, plain: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), appended: Vec::new(), took: Took::default(), rays: Vec::new() }
+        Console { buffers: buffers.into_iter().map(Arc::new).collect(), raced: Vec::new(), approximate: None, nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), appended: Vec::new(), took: Took::default(), rays: Vec::new() }
     }
 }
 
@@ -2984,7 +3068,8 @@ impl From<Vec<Vec<u8>>> for Console {
 ///   group alone on the world as it was, as groups run at once may each find it
 ///   (but an append's slots, [`Console::appended`]);
 /// * lanes store different values to it (plain stores; atomics are not
-///   counted: a counter's last value does not depend on the order);
+///   counted: a counter's last value does not depend on the order), or a lane
+///   that loaded from such a dword stores to it ([`Noted::tainted`]);
 /// * the groups and their waves last to first store a different value to it
 ///   ([`interp::Order::Reversed`]), as a group's waves that read what an
 ///   earlier one stores with no barrier between (`068c90ba`
@@ -3019,12 +3104,12 @@ pub fn run_console(native: &NativeProgram, w: &World) -> Result<Console, String>
 /// [`nudged_dwords`]' nudges of the sites' own.
 fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Console, String> {
     let run = |groups, how| run_groups(native, w, groups, how).map(|r| (r.0, r.1));
-    let (buffers, contended, took, rays, _) = run_groups(native, w, w.groups, How::default())?;
+    let (buffers, contended, took, rays, stored) = run_groups(native, w, w.groups, How::default())?;
     let mut raced = contended_dwords(w, &contended);
     let dword = |bytes: &[u8], i: usize| bytes.get(i * 4..i * 4 + 4).map(|d| u32::from_le_bytes(d.try_into().expect("4")));
     if matches!(&native.io, StageIo::Cs(io) if io.lds_bytes() > 0) {
         let filled = LDS_FILLS.map(|lds| run(w.groups, How { lds, ..How::default() }).map(|r| r.0)).into_iter().collect::<Result<Vec<_>, _>>()?;
-        raced.extend(disagreements(&buffers, &filled));
+        raced.extend(lds_decided(w, &buffers, &filled));
     }
     raced.extend(halves(native, &buffers, &took, |how| run(w.groups, how).map(|r| r.0))?);
     raced.sort_unstable();
@@ -3032,8 +3117,18 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
     let has = |of: &dyn Fn(&str) -> bool| shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(of)));
     let hands = has(&hands_out);
     let order = if hands { interp::Order::Rotated } else { interp::Order::Reversed };
-    let reordered = run(w.groups, How { order, ..How::default() })?.0;
-    let moved: Vec<_> = disagreements(&buffers, std::slice::from_ref(&reordered)).into_iter().filter(|d| raced.binary_search(d).is_err()).collect();
+    let (reordered, _, _, _, by) = run_groups(native, w, w.groups, How { order, ..How::default() })?;
+    let mut moved = disagreements(&buffers, std::slice::from_ref(&reordered));
+    if hands {
+        // (and those another lane stored last then: a slot the rotation fills with the value
+        // it held, as in firevbuffer CS_CompactScalarizedClassification's (ba340dd7) list
+        // compacted in place, whose waves' same lanes often hold one value, is moved still)
+        let other: std::collections::BTreeSet<u64> = stored.iter().filter(|&(a, l)| by.get(a) != Some(l)).map(|(&a, _)| a).collect();
+        moved.extend(contended_dwords(w, &other));
+        moved.sort_unstable();
+        moved.dedup();
+    }
+    moved.retain(|d| raced.binary_search(d).is_err());
     let values = |b: &[u8], k: usize| {
         let mut v: Vec<_> = moved.iter().filter(|d| d.0 == k).map(|&(_, i)| dword(b, i)).collect();
         v.sort_unstable();
@@ -3052,7 +3147,7 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
             for i in 0..b.bytes.len() / 4 {
                 let was = dword(&b.bytes, i);
                 let at = b.address + 4 * i as u64;
-                let stored: Vec<_> = alone.iter().filter(|a| a.1.contains(&at)).map(|a| dword(&a.0[k], i)).collect();
+                let stored: Vec<_> = alone.iter().filter(|a| a.1.contains_key(&at)).map(|a| dword(&a.0[k], i)).collect();
                 let apart = stored.last().cloned().unwrap_or(was);
                 if (stored.windows(2).any(|p| p[0] != p[1]) || dword(&buffers[k], i) != apart) && appended.binary_search(&(k, i)).is_err() {
                     raced.push((k, i));
@@ -3080,13 +3175,15 @@ fn sided(
     let (approximate, nudged) = nudged_dwords(native, &buffers, wide, &mut run)?;
     let mut other = |of: fn(&str) -> &str, how| -> Result<_, String> { Ok(if has(of) { Some(run(how)?).filter(|u| *u != buffers) } else { None }) };
     let unfused = other(interp::unfused, How { unfused: true, ..How::default() })?;
+    interp::met();
     let plain = other(interp::plain, How { plain: true, ..How::default() })?;
+    let met = interp::met();
     let narrowed = narrowed_run(native, &buffers, &mut run)?;
     let regrouped = regrouped(native, &buffers, wide, &mut run)?;
     let picked = if took.picks { Some(run(How { picked: true, ..How::default() })?).filter(|p| *p != buffers) } else { None };
     let side = |run| shared(&buffers, run);
     let (nudged, unfused, plain, narrowed, picked) = (nudged.into_iter().map(side).collect(), unfused.map(side), plain.map(side), narrowed.into_iter().map(side).collect(), picked.map(side));
-    Ok(Console { buffers, raced, approximate: Some(approximate), nudged, unfused, plain, narrowed, picked, regrouped, appended: Vec::new(), took, rays: Vec::new() })
+    Ok(Console { buffers, raced, approximate: Some(approximate), nudged, unfused, plain, met, narrowed, picked, regrouped, appended: Vec::new(), took, rays: Vec::new() })
 }
 
 /// A side run's buffers, those it leaves as the first run's `buffers` sharing their bytes.
@@ -3096,18 +3193,24 @@ fn shared(buffers: &[Arc<Vec<u8>>], run: Vec<Arc<Vec<u8>>>) -> Vec<Arc<Vec<u8>>>
 
 /// [`Console::narrowed`]: `native`'s buffers, as `run` gives them, with its
 /// narrowings toward zero, then also with those of f16 values a step further,
-/// each where it is not `buffers` or the one before; none if it narrows
-/// nothing ([`interp::narrows`]).
+/// and those two again with the fused multiply-adds unfused (the host narrows
+/// whether its compiler fuses or not: `a75e6cb0` VfxVBuffer_AlphaClip's f32 a
+/// hair under the console's exact f16, a step under it toward zero), each
+/// where it is not `buffers` or one before; none if it narrows nothing
+/// ([`interp::narrows`]).
 fn narrowed_run<B: PartialEq>(
     native: &NativeProgram,
     buffers: &[B],
     mut run: impl FnMut(How) -> Result<Vec<B>, String>,
 ) -> Result<Vec<Vec<B>>, String> {
+    let fuses = shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(|n| interp::unfused(n) != n)));
     let mut runs: Vec<Vec<B>> = Vec::new();
-    for stepped in [false, true].into_iter().filter(|_| interp::narrows(native)) {
-        let n = run(How { narrowed: true, stepped, ..How::default() })?;
-        if n != buffers && runs.iter().all(|r| *r != n) {
-            runs.push(n);
+    for unfused in [false, true].into_iter().take(1 + usize::from(fuses)).filter(|_| interp::narrows(native)) {
+        for stepped in [false, true] {
+            let n = run(How { narrowed: true, stepped, unfused, ..How::default() })?;
+            if n != buffers && runs.iter().all(|r| *r != n) {
+                runs.push(n);
+            }
         }
     }
     Ok(runs)
@@ -3189,6 +3292,18 @@ fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(native: &NativePro
 /// image skip writing show only with 0x3f's 0.75).
 const LDS_FILLS: [u8; 3] = [0x41, 0xbf, 0x3f];
 
+/// The dwords LDS no lane wrote decides: those the runs with it `filled` ([`LDS_FILLS`])
+/// leave other than `buffers`, and every dword of a buffer they store to other places in
+/// than `buffers` does (stored in one, as the world had it in another): a store whose place
+/// those bytes decide may land anywhere in it with the hardware's (`caf53ff2`
+/// AddWaterSurfaceDelta's count of slots, from LDS a lane reads past what its group wrote).
+fn lds_decided(w: &World, buffers: &[Arc<Vec<u8>>], filled: &[Vec<Arc<Vec<u8>>>]) -> Vec<(usize, usize)> {
+    let kept = |b: &[u8], was: &[u8]| b.chunks(4).zip(was.chunks(4)).map(|(x, y)| x == y).collect::<Vec<_>>();
+    let moved = w.buffers.iter().enumerate().filter(|&(k, b)| filled.iter().any(|f| kept(&f[k], &b.bytes) != kept(&buffers[k], &b.bytes)));
+    let moved = moved.flat_map(|(k, b)| (0..b.bytes.len() / 4).map(move |i| (k, i)));
+    disagreements(buffers, filled).into_iter().chain(moved).collect()
+}
+
 /// How [`run_groups`] runs ([`interp::Memory`]): each byte of a group's LDS
 /// as it starts, the nudge of approximate results and its directions,
 /// multiply-adds unfused, legacy products plain, narrowings toward zero,
@@ -3261,8 +3376,15 @@ struct Noted {
     /// and the value it stored.
     last: FxMap<u64, ([u64; 4], [u8; 4])>,
     /// The addresses of the dwords where a lane stored a byte another lane
-    /// had stored another value to.
+    /// had stored another value to, or that a lane stored after it loaded one of those
+    /// ([`Noted::tainted`]).
     contended: std::collections::BTreeSet<u64>,
+    /// The lane loading ([`interp::Memory::loading`]), and the lanes that loaded from a dword
+    /// of `contended`, which may have found another lane's value: what they store then
+    /// hangs on which (9c253aee CS_DefragHeap_PostDefrag moves heap dwords to addresses made
+    /// of what it rereads there, where an unaligned store and an aligned one met).
+    loading: Option<u64>,
+    tainted: FxSet<u64>,
     how: How,
     /// [`interp::Memory::typed`], and by buffer of the world how it was
     /// read or written: bit 0 untyped, bit 1 typed.
@@ -3324,16 +3446,17 @@ impl Took {
         new + t.stored.difference(&self.stored).count() + t.buffers.difference(&self.buffers).count()
     }
 
-    /// Whether `t` read only dwords of the view heap that this read.
+    /// Whether `t` read only dwords of the view heap, the tables after it and the sampler
+    /// heap that this read (an index past the heap's views picks a table's).
     pub fn heap_within(&self, t: &Took) -> bool {
-        t.read.range(HEAP_ADDRESS..HEAP_ADDRESS + HEAP_BYTES).all(|a| self.read.contains(a))
+        t.read.range(HEAP_ADDRESS..SPILL_ADDRESS).all(|a| self.read.contains(a))
     }
 }
 
 impl Noted {
     fn new(mem: interp::Ranges, w: &World) -> Self {
         let images = w.buffers.iter().filter_map(|b| Some((b.address, interp::ImageLayout::of(b.image.as_ref()?).ok()?))).collect();
-        Noted { mem, images, lane: None, last: Default::default(), contended: Default::default(), how: How::default(), typed: false, ways: Default::default(), rays: Vec::new(), took: Took::default(), reads: FxMap::default(), block: (0, 0), seen: None, wrote: false }
+        Noted { mem, images, lane: None, last: Default::default(), contended: Default::default(), loading: None, tainted: FxSet::default(), how: How::default(), typed: false, ways: Default::default(), rays: Vec::new(), took: Took::default(), reads: FxMap::default(), block: (0, 0), seen: None, wrote: false }
     }
 
     /// What the run took, the dwords it read with it.
@@ -3381,6 +3504,9 @@ impl interp::Memory for Noted {
             }
             self.block.1 |= 1 << (a / 4 % 64);
         }
+        if let Some(lane) = self.loading.filter(|_| self.contended.range(addr & !3..addr + out.len() as u64).next().is_some()) {
+            self.tainted.insert(lane);
+        }
         self.mem.read(addr, out)
     }
 
@@ -3395,7 +3521,7 @@ impl interp::Memory for Noted {
                 let (lanes, values) = self.last.entry(at & !3).or_insert(([u64::MAX; 4], [0; 4]));
                 let n = rest.len().min(4 - (at & 3) as usize);
                 for (i, &byte) in ((at & 3) as usize..).zip(&rest[..n]) {
-                    if lanes[i] != u64::MAX && lanes[i] != lane && values[i] != byte {
+                    if lanes[i] != u64::MAX && lanes[i] != lane && values[i] != byte || self.tainted.contains(&lane) {
                         self.contended.insert(at & !3);
                     }
                     (lanes[i], values[i]) = (lane, byte);
@@ -3408,6 +3534,10 @@ impl interp::Memory for Noted {
 
     fn storing(&mut self, lane: Option<u64>) {
         self.lane = lane;
+    }
+
+    fn loading(&mut self, lane: Option<u64>) {
+        self.loading = lane;
     }
 
     fn typed(&mut self, typed: bool) {
@@ -3527,17 +3657,17 @@ fn contended_dwords(w: &World, contended: &std::collections::BTreeSet<u64>) -> V
 }
 
 /// What [`run_groups`] leaves.
-type Ran = (Vec<Arc<Vec<u8>>>, std::collections::BTreeSet<u64>, Took, Vec<(u64, interp::bvh::Ray)>, std::collections::BTreeSet<u64>);
+type Ran = (Vec<Arc<Vec<u8>>>, std::collections::BTreeSet<u64>, Took, Vec<(u64, interp::bvh::Ray)>, std::collections::BTreeMap<u64, [u64; 4]>);
 
 /// Runs `native` on the reference interpreter in world `w`, `groups` of
 /// them in the interpreter's order: each buffer's bytes afterwards, the
 /// addresses of the dwords lanes stored different values to, the node
-/// tests' rays, and the addresses of the dwords lanes stored to.
+/// tests' rays, and the addresses of the dwords lanes stored to with each byte's last lane.
 fn run_groups(native: &NativeProgram, w: &World, groups: [u32; 3], how: How) -> Result<Ran, String> {
     let mut mem = run_noted(native, w, groups, how)?;
     let buffers = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
     let took = mem.taken();
-    Ok((buffers, mem.contended, took, mem.rays, mem.last.into_keys().collect()))
+    Ok((buffers, mem.contended, took, mem.rays, mem.last.into_iter().map(|(a, (lanes, _))| (a, lanes)).collect()))
 }
 
 /// [`run_groups`]' run: the memory as it leaves it.
@@ -3559,12 +3689,19 @@ pub fn took(native: &NativeProgram, shape: &Shape, w: &World) -> Result<Took, St
     }
 }
 
+/// How [`interp_error`] says [`interp::Error::Cut`]: a world [`Verdict::LoopCut`] counts.
+const CUT: &str = "console went back to the loop at ";
+
 /// What the reference interpreter's error says in a verdict.
 fn interp_error(e: interp::Error) -> String {
     match e {
         interp::Error::Unsupported { offset, what } => format!("interpreter unsupported: {what} at {offset:#x}"),
         interp::Error::Fault { offset, fault } => format!("console fault at {offset:#x}: {fault:?}"),
-        interp::Error::Budget => "console ran past its step budget".to_owned(),
+        interp::Error::Budget { looping: None } => "console ran past its step budget".to_owned(),
+        interp::Error::Budget { looping: Some(at) } => {
+            format!("console ran past its step budget in a loop at {at:#x} that came back to a state it was in (a walk that revisits a node): one that does not end")
+        }
+        e @ interp::Error::Cut { .. } => format!("console {e}"),
     }
 }
 
@@ -3807,7 +3944,7 @@ fn mesh_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resul
         return Err(format!("interpreter unsupported: a result that depends on a register nothing loads at {at:#x}"));
     }
     if m.lds_bytes > 0 {
-        raced.extend(disagreements(&buffers, &LDS_FILLS.map(|lds| run(0, How { lds, ..How::default() }).map(|r| r.0)).into_iter().collect::<Result<Vec<_>, _>>()?));
+        raced.extend(lds_decided(w, &buffers, &LDS_FILLS.map(|lds| run(0, How { lds, ..How::default() }).map(|r| r.0)).into_iter().collect::<Result<Vec<_>, _>>()?));
     }
     raced.extend(halves(native, &buffers, &took, |how| run(0, how).map(|r| r.0))?);
     raced.sort_unstable();
@@ -3979,7 +4116,7 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
     let c = sided(native, buffers, raced, took, wide, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?;
     // A probe's pixel bit for bit: its value at the probe, not what the program makes of it.
     Ok(match PROBING.get() {
-        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), ..c },
+        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), ..c },
         _ => c,
     })
 }
@@ -4037,6 +4174,36 @@ pub fn same(a: u32, b: u32, tol: Tolerance) -> bool {
     }
     let d = (x - y).abs();
     d <= tol.absolute.max(tol.relative * x.abs().max(y.abs()))
+}
+
+/// Whether the values `host` (sorted) are those of `console` (sorted, each with its place) in
+/// some order: the same where they can be, the others each matched to one `near` it.
+fn matched(host: &[u32], console: &[(u32, usize)], near: impl Fn(u32, (u32, usize)) -> bool) -> bool {
+    let (mut h, mut rest) = (host.iter().peekable(), Vec::new());
+    let mut left = Vec::new();
+    for &y in console {
+        while h.next_if(|&&x| x < y.0).map(|&x| rest.push(x)).is_some() {}
+        if h.next_if(|&&x| x == y.0).is_none() {
+            left.push(y);
+        }
+    }
+    rest.extend(h);
+    // the others: a matching of `rest` into `left` (augmenting paths; there are few)
+    let mut taken: Vec<Option<usize>> = vec![None; left.len()];
+    fn place(x: usize, rest: &[u32], left: &[(u32, usize)], near: &dyn Fn(u32, (u32, usize)) -> bool, taken: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+        (0..left.len()).any(|j| {
+            if seen[j] || !near(rest[x], left[j]) {
+                return false;
+            }
+            seen[j] = true;
+            if taken[j].is_none_or(|o| place(o, rest, left, near, taken, seen)) {
+                taken[j] = Some(x);
+                return true;
+            }
+            false
+        })
+    }
+    rest.len() == left.len() && left.len() <= 256 && (0..rest.len()).all(|x| place(x, &rest, &left, &near, &mut taken, &mut vec![false; left.len()]))
 }
 
 /// Whether `a` and `b` differ, and only in the signs of zeros: of a 32-bit
@@ -4229,6 +4396,10 @@ pub enum Verdict {
     /// such a dword (`FMad`), so it is not compared. Named before the others, as the one
     /// that judges least.
     FusionSensitive { seeds: usize, dropped: usize, dwords: usize, written: usize },
+    /// No world differs but `cut` (of `seeds` and `dropped` besides), in which the console
+    /// passes a loop as often as the translation lets a lane or more
+    /// ([`interp::Error::Cut`]), the first one's seed and loop: the host leaves it there.
+    LoopCut { seeds: usize, dropped: usize, cut: usize, seed: u64, what: String },
     /// Every buffer the same, but `dwords` dwords the console's in another
     /// order: those the order the groups and waves run in decides through
     /// what atomics hand out ([`Console::appended`]: an append's slots),
@@ -4252,7 +4423,7 @@ impl Verdict {
     /// bit), `equal-within-approximations` (but dwords that hang on how the
     /// console's approximate instructions round, within the tolerance),
     /// `equal-but-zero-signs`, `no-coverage`, `unfused`, `legacy-products`,
-    /// `narrowed`, `nan-pick`, `regrouped`, `fusion-sensitive`, `equal-but-append-order`, `differs`, `host-nondeterministic`,
+    /// `narrowed`, `nan-pick`, `regrouped`, `fusion-sensitive`, `equal-but-append-order`, `differs`, `loop-cut`, `host-nondeterministic`,
     /// `skipped`, `unsupported`, `failed` or `host-failed`.
     pub fn said(&self) -> (&'static str, String) {
         match self {
@@ -4334,6 +4505,9 @@ impl Verdict {
                      another order, the slots atomics handed out (each buffer's the same multiset), the others the console's"
                 ),
             ),
+            Self::LoopCut { seeds, dropped, cut, seed, what } => {
+                ("loop-cut", format!("{cut} worlds the translation cuts short ({seeds} others alike, {dropped} dropped), first seed {seed}: {what}"))
+            }
             Self::Skipped(why) => ("skipped", why.clone()),
             Self::Unsupported { what } => ("unsupported", what.clone()),
             Self::Failed(why) => ("failed", why.clone()),
@@ -4460,7 +4634,15 @@ pub fn judge_runs(
     tol: Tolerance,
 ) -> Verdict {
     let exact = Tolerance { ulps: 0, relative: 0.0, absolute: 0.0 };
+    let cut: Vec<_> = runs.iter().filter_map(|(w, r)| Some((w.seed, r.as_ref().err().filter(|e| e.starts_with(CUT))?))).collect();
+    let loop_cut = |seeds: usize| {
+        let &(seed, what) = cut.first()?;
+        Some(Verdict::LoopCut { seeds, dropped: runs.len() - seeds - cut.len(), cut: cut.len(), seed, what: what["console ".len()..].to_owned() })
+    };
     if !any_clean(runs) {
+        if let Some(v) = loop_cut(0) {
+            return v;
+        }
         let first = |unsupported: bool| {
             runs.iter().find_map(|(w, r)| match r {
                 Err(e) if e.starts_with("interpreter unsupported") == unsupported => Some((w.seed, e.clone())),
@@ -4492,14 +4674,24 @@ pub fn judge_runs(
             eprintln!("seed {} pixel {pixel}: console {} host {}", w.seed, at(&c.buffers), at(&runs[0]));
         }
         // The dwords the order of appends decides: each buffer's the same
-        // multiset in every host run as the reference's, else compared one
-        // by one.
+        // multiset in every host run as the reference's (value by value, or another
+        // run's: nudged, narrowed, unfused, plain or picked; within the tolerance
+        // where the reference approximates one of them: GpuParticleUpdate
+        // CS_DrawBatch's records of samples and halves), else compared one by one.
         let multiset = |b: &[Arc<Vec<u8>>], k: usize| {
             let mut v: Vec<u32> = c.appended.iter().filter(|d| d.0 == k).map(|&(_, i)| word(b, k, i)).collect();
             v.sort_unstable();
             v
         };
-        let reordered = runs.iter().all(|r| (0..c.buffers.len()).all(|k| multiset(r, k) == multiset(&c.buffers, k)));
+        let loose = |k: usize| c.approximate.as_ref().is_none_or(|a| c.appended.iter().any(|d| d.0 == k && a.binary_search(d).is_ok()));
+        let alike = |r: &[Arc<Vec<u8>>], k: usize| {
+            let mut console: Vec<(u32, usize)> = c.appended.iter().filter(|d| d.0 == k).map(|&(_, i)| (word(&c.buffers, k, i), i)).collect();
+            console.sort_unstable();
+            let others = c.nudged.iter().chain(&c.narrowed).chain(&c.unfused).chain(&c.plain).chain(&c.picked);
+            let near = |x: u32, (y, i): (u32, usize)| std::iter::once(y).chain(others.clone().map(|n| word(n, k, i))).any(|v| v == x || loose(k) && same(v, x, tol));
+            matched(&multiset(r, k), &console, near)
+        };
+        let reordered = runs.iter().all(|r| (0..c.buffers.len()).all(|k| alike(r, k)));
         let reordered: &[(usize, usize)] = if reordered { &c.appended } else { &[] };
         appends += reordered.iter().filter(|&&(k, i)| word(&runs[0], k, i) != word(&c.buffers, k, i)).count();
         let said: Vec<Mismatch> = quiet
@@ -4524,7 +4716,14 @@ pub fn judge_runs(
         let (found, others) = loop {
             let loose = |at: &(usize, usize)| c.approximate.as_ref().is_none_or(|a| a.binary_search(at).is_ok()) || wide.0.binary_search(at).is_ok();
             let nudged = |(k, i): (usize, usize), b: u32| c.nudged.iter().chain(&wide.1).any(|n| same(word(n, k, i), b, tol));
-            let judged = |console: &[Arc<Vec<u8>>]| compare_by(console, &runs[0], &quiet, |at, a, b| if loose(&at) { same(a, b, tol) || nudged(at, b) } else { identical(a, b) });
+            // Or a float between the reference's and its nudged runs' (a sine a host gives between
+            // the reference's and 2^-22 off: [`interp::Memory::nudge`]).
+            let between = |(k, i): (usize, usize), a: u32, b: u32| {
+                let all = || std::iter::once(a).chain(c.nudged.iter().chain(&wide.1).map(|n| word(n, k, i))).map(f32::from_bits);
+                let (lo, hi) = all().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                all().chain([f32::from_bits(b)]).all(f32::is_normal) && (lo..=hi).contains(&f32::from_bits(b))
+            };
+            let judged = |console: &[Arc<Vec<u8>>]| compare_by(console, &runs[0], &quiet, |at, a, b| if loose(&at) { same(a, b, tol) || nudged(at, b) || between(at, a, b) } else { identical(a, b) });
             let mut found = judged(&c.buffers);
             // But a dword that is the reference's with the multiply-adds
             // unfused: a host fuses what it will (a card's vertex shader
@@ -4576,7 +4775,10 @@ pub fn judge_runs(
         if !mismatches.is_empty() {
             worlds.push((w.seed, mismatches.len()));
             if differs.is_none() {
-                let labels = w.buffers.iter().map(|b| b.label.clone()).collect();
+                let mut labels: Vec<String> = w.buffers.iter().map(|b| b.label.clone()).collect();
+                if let Some(at) = c.met {
+                    labels[mismatches[0].buffer] += &format!(" (a legacy product the translation takes plain met a zero and an infinity or a NaN at {at:#x})");
+                }
                 differs = Some((w.seed, mismatches.into_iter().take(FIRST_MISMATCHES).collect(), labels));
             }
             continue;
@@ -4594,6 +4796,9 @@ pub fn judge_runs(
         let total = worlds[0].1;
         worlds.sort_by_key(|w| std::cmp::Reverse(w.1));
         return Verdict::Differs { seed, mismatches, total, labels, worlds };
+    }
+    if let Some(v) = loop_cut(clean) {
+        return v;
     }
     if written == 0 && console_written == 0 {
         Verdict::NoCoverage { seeds: clean, dropped }
@@ -5590,7 +5795,7 @@ pub mod host {
 #[cfg(test)]
 pub(crate) mod tests {
     use shaders::emit::buffer_tests::gpu::{
-        S_ENDPGM, buffer_store_dword, mubuf, s_load_dwordx4, s_load_dwordx4_at, s_mov_b32, sgpr, vgpr, vop1, vop2, vop3,
+        S_ENDPGM, buffer_store_dword, mtbuf_at, mubuf, s_load_dwordx4, s_load_dwordx4_at, s_mov_b32, sgpr, vgpr, vop1, vop2, vop3,
     };
     use super::*;
     use shaders::native::{ComputeIo, RootParam, UsedResource};
@@ -5908,6 +6113,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_narrowing_of_an_unfused_multiply_add_is_narrowed() {
+        // As in a75e6cb0 VfxVBuffer_AlphaClip: fma(s0, s1, s2) × s3 narrowed to f16, to
+        // dword 0. Fused that is 0x3FFD6001, a unit over the f16 0x3FEB, which it is to
+        // nearest, toward zero and a step under it; unfused 0x3FFD5FFF, a unit under it,
+        // to nearest that f16 too and toward zero the one below: the host's, which
+        // neither the narrowed runs nor the unfused one gives alone.
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 1, sgpr(0)), vop1(0x001, 2, sgpr(1)), vop1(0x001, 3, sgpr(2))]);
+        code.extend(vop3(0x14B, 4, vgpr(1), vgpr(2), vgpr(3)));
+        code.extend([vop2(0x08, 5, sgpr(3), 4), vop1(0x00A, 6, vgpr(5)), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(6, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[..4].copy_from_slice(&[0x3FAD_8BF0, 0x3FA8_1A8F, 0xBF47_03D5, 0x3FFC_8F53]);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let half = |b: &[Arc<Vec<u8>>]| u16::from_le_bytes(b[uav][..2].try_into().unwrap());
+        assert_eq!((half(&c.buffers), c.unfused.as_deref().map(half)), (0x3FEB, None));
+        let runs = vec![(w, Ok(c))];
+        let mut host = owned(&runs[0].1.as_ref().unwrap().buffers);
+        host[uav][..2].copy_from_slice(&0x3FEAu16.to_le_bytes());
+        let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(v, Verdict::Narrowed { dwords: 1, .. }), "{v:?}");
+    }
+
+    #[test]
+    fn a_narrowing_of_an_unfused_mixed_multiply_add_is_narrowed() {
+        // As in 648ca4f5 CrackEdgeFire: v_fma_mix_f32(s0, s1, s2), then v_fma_mixlo_f16 of
+        // that × s3 to dword 0's low half. The translation's mixed multiply-adds are `FMad`s a
+        // host may unfuse as the others: the host's 0x3FEA, the unfused f32 toward zero.
+        use crate::interp::tests::{k, v, vop3p};
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 1, sgpr(0)), vop1(0x001, 2, sgpr(1)), vop1(0x001, 3, sgpr(2)), vop1(0x001, 6, 128)]);
+        code.extend(vop3p("v_fma_mix_f32", 4, [v(1), v(2), v(3)], 0, 0, [0, 0]));
+        code.extend(vop3p("v_fma_mixlo_f16", 6, [v(4), 3, k(0)], 0, 0, [0, 0]));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(buffer_store_dword(6, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[..4].copy_from_slice(&[0x3FAD_8BF0, 0x3FA8_1A8F, 0xBF47_03D5, 0x3FFC_8F53]);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let half = |b: &[Arc<Vec<u8>>]| u16::from_le_bytes(b[uav][..2].try_into().unwrap());
+        assert_eq!((half(&c.buffers), c.unfused.as_deref().map(half)), (0x3FEB, None));
+        let runs = vec![(w, Ok(c))];
+        let mut host = owned(&runs[0].1.as_ref().unwrap().buffers);
+        host[uav][..2].copy_from_slice(&0x3FEAu16.to_le_bytes());
+        let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(v, Verdict::Narrowed { dwords: 1, .. }), "{v:?}");
+    }
+
+    #[test]
     fn a_half_a_narrowing_makes_a_nan_takes_any_nan_and_no_other_half_does() {
         // As in 103169cc GatherCube: v_cvt_f16_f32 of a NaN, the console's
         // with its sign, a card's not, to dword 0; dword 1 an f16 NaN's bits
@@ -6001,20 +6258,20 @@ pub(crate) mod tests {
     #[test]
     fn dwords_a_uniform_nudge_cancels_or_loses_are_found_by_nudges_of_each_sites_own_where_they_would_differ() {
         // As in CSComputeRope, v5 = rsq(s0) - rsq(s0): both nudged alike
-        // cancel. As in CSComputeCable, v7 = 1.0 + sin(s1) near a whole
-        // turn: the sum takes the sine's last place away.
+        // cancel. As in CSComputeCable, v7 = s2 + sin(s1) near a whole
+        // turn: the sum takes the sine's last places away.
         use crate::interp::tests::{v, vop1, vop2};
         let mut code = Vec::new();
         code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
         code.extend([vop1("v_mov_b32", 1, 0), vop1("v_mov_b32", 2, 1), vop1("v_rsq_f32", 3, v(1)), vop1("v_rsq_f32", 4, v(1))]);
-        code.extend([vop2("v_sub_f32", 5, v(3), 4), vop1("v_sin_f32", 6, v(2)), vop2("v_add_f32", 7, 242, 6)]);
+        code.extend([vop2("v_sub_f32", 5, v(3), 4), vop1("v_sin_f32", 6, v(2)), vop2("v_add_f32", 7, 2, 6)]);
         code.push(S_WAITCNT_LGKM0);
         code.extend([buffer_store_dword(5, 8, 0), buffer_store_dword(7, 8, 4)].concat());
         let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
         let shader = translated(&native);
         let shape = shape(&native, &shader).expect("shape");
         let mut w = world(&native, &shape, 1);
-        w.constants[0].1[..2].copy_from_slice(&[2f32.to_bits(), (1.0 - 2f32.powi(-10)).to_bits()]);
+        w.constants[0].1[..3].copy_from_slice(&[2.0, 1.0 - 2f32.powi(-10), -8.0].map(f32::to_bits));
         let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
         let c = run_console(&native, &w).expect("reference");
         assert_eq!(c.approximate, Some(Vec::new()), "neither by a nudge of every site alike");
@@ -6070,6 +6327,38 @@ pub(crate) mod tests {
         assert!(matches!(v, Verdict::Differs { total: 1, .. }), "{v:?}");
         let v = judge_runs(&prepared.runs, host, |w| prepared.widened(w), Tolerance::default());
         assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
+    }
+
+    #[test]
+    fn a_dword_of_a_sine_within_the_hardwares_error_is_within_approximations() {
+        // As in 6e750a37 vs_stars: fract(sin(s0) × s1), a hash of a sine, to dword 0. The
+        // host's sine is within 2^-22 of the exact one, eight units at 0.31; a host's three
+        // units up moves the hash far past the tolerance, but between the runs nudged 2^-22
+        // either way; nine units up is past them.
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 1, sgpr(0)), vop1(0x035, 3, vgpr(1)), vop2(0x08, 4, sgpr(1), 3), vop1(0x020, 5, vgpr(4)), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(5, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[..2].copy_from_slice(&[0.05f32, 43758.55].map(f32::to_bits));
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let sine = (f64::from(0.05f32) * std::f64::consts::TAU).sin() as f32;
+        let hash = |up: i32| {
+            let x = f32::from_bits(sine.to_bits().wrapping_add_signed(up)) * 43758.55;
+            (x - x.floor()).to_bits()
+        };
+        assert_eq!(u32::from_le_bytes(c.buffers[uav][..4].try_into().unwrap()), hash(0));
+        assert!(hash(-8) < hash(3) && hash(3) < hash(8) && hash(8) < hash(9), "no wrap");
+        let runs = vec![(w, Ok(c))];
+        let host = |up: i32| {
+            let mut b = owned(&runs[0].1.as_ref().unwrap().buffers);
+            b[uav][..4].copy_from_slice(&hash(up).to_le_bytes());
+            judge_runs(&runs, move |_| Ok(vec![b.clone()]), |_| Default::default(), Tolerance::default())
+        };
+        assert!(!same(hash(0), hash(3), Tolerance::default()));
+        assert!(matches!(host(3), Verdict::Equal { approximate: 1, .. }), "{:?}", host(3));
+        assert!(matches!(host(9), Verdict::Differs { total: 1, .. }), "{:?}", host(9));
     }
 
     #[test]
@@ -6285,9 +6574,10 @@ pub(crate) mod tests {
 
     #[test]
     fn the_plain_run_takes_plain_the_products_the_translation_does() {
-        // As in 0a5d4f90: products of 0 and a NaN, one the translation tests for
-        // zero (a factor is a square root's) and one it takes plain (a factor is a
-        // product), in one dword: the host's is the console's in one half alone.
+        // As in 0a5d4f90: products of 0 and a NaN in one dword, of a square root's and of a
+        // product (1 times the root, plain: 1 is a finite number away from zero). The
+        // translation tests the zeros of both, a factor it shows finite: the plain run is the
+        // console's.
         use crate::interp::tests::{v, vop1, vop2};
         let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
         code.extend([vop1("v_sqrt_f32", 1, 243), vop2("v_mul_legacy_f32", 2, 128, 1), vop2("v_mul_legacy_f32", 3, 242, 1)]);
@@ -6298,12 +6588,106 @@ pub(crate) mod tests {
         let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
         let c = run_console(&native, &w).expect("reference");
         let at = |b: &[Arc<Vec<u8>>]| u32::from_le_bytes(b[uav][..4].try_into().unwrap());
-        assert_eq!((at(&c.buffers), c.plain.as_deref().map(at)), (0, Some(0xFE00_0000)));
+        // So no plain product meets a zero and a NaN, and the host's NaN differs, as no product.
+        assert_eq!((at(&c.buffers), c.plain.as_deref().map(at), c.met), (0, None, None));
         let runs = vec![(w, Ok(c))];
         let mut host = owned(&runs[0].1.as_ref().unwrap().buffers);
         host[uav][..4].copy_from_slice(&0xFE00_0000u32.to_le_bytes());
         let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
-        assert!(matches!(v, Verdict::LegacyProducts { dwords: 1, .. }), "{v:?}");
+        assert!(matches!(&v, Verdict::Differs { labels, .. } if !labels[uav].contains("legacy product")), "{v:?}");
+    }
+
+    /// A world whose loop the translation cuts short (the reference's [`interp::Error::Cut`])
+    /// makes the verdict loop-cut, its loop and passes said, where no other world differs
+    /// (or none is left), and leaves it to another world that differs.
+    #[test]
+    fn a_world_whose_loop_the_translation_cuts_is_loop_cut_unless_another_differs() {
+        let native = append_program();
+        let w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        let c = run_console(&native, &w).unwrap();
+        let cut = (World { seed: 2, ..w.clone() }, Err(interp_error(interp::Error::Cut { offset: 0x40, limit: 128, passes: 300 })));
+        let judged = |runs: &Referenced, host: Vec<Vec<u8>>| judge_runs(runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
+        let mut off = owned(&c.buffers);
+        let (k, i) = c.appended[0];
+        off[k][4 * i..4 * i + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let both = vec![(w.clone(), Ok(c.clone())), cut.clone()];
+        let v = judged(&both, owned(&c.buffers));
+        assert!(matches!(&v, Verdict::LoopCut { seeds: 1, dropped: 0, cut: 1, seed: 2, what } if what.contains("0x40 300 times")), "{v:?}");
+        assert!(matches!(judged(&vec![cut], off.clone()), Verdict::LoopCut { seeds: 0, cut: 1, .. }));
+        assert!(matches!(judged(&both, off), Verdict::Differs { seed: 1, .. }));
+    }
+
+    /// Appended slots holding values the reference approximates (a sample's, or an index made
+    /// of one, as GpuParticleUpdate CS_DrawBatch's records), or one another run makes (a half
+    /// narrowed): a host's in another order, a unit off or that run's, is the console's multiset.
+    #[test]
+    fn appended_values_the_console_approximates_match_as_a_multiset_within_the_tolerance() {
+        let native = append_program();
+        let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        w.groups = [3, 1, 1];
+        let uav = w.views[0].buffer;
+        let c = run_console(&native, &w).unwrap();
+        let slots = c.appended.clone();
+        assert_eq!(slots.len(), 3);
+        let put = |b: &[Arc<Vec<u8>>], values: [u32; 3]| {
+            let mut b = owned(b);
+            for (&(_, i), x) in slots.iter().zip(values) {
+                b[uav][i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+        let one = 1f32.to_bits();
+        // floats a unit off; an index a nudged run makes 13 where the console's is 10; of
+        // values the reference does not approximate, a half the narrowed run makes 0x3603
+        let cases = [
+            ([one, 2f32.to_bits(), 3f32.to_bits()], None, None, [3f32.to_bits(), one + 1, 2f32.to_bits()]),
+            ([10, 12, 50], Some([13, 12, 50]), None, [50, 13, 12]),
+            ([0x3604, 12, 50], None, Some([0x3603, 12, 50]), [50, 0x3603, 12]),
+        ];
+        for (console, nudged, narrowed, host) in cases {
+            let mut c = c.clone();
+            let run = |b: Option<[u32; 3]>| b.map(|n| put(&c.buffers, n).into_iter().map(Arc::new).collect()).into_iter().collect();
+            (c.nudged, c.narrowed) = (run(nudged), run(narrowed));
+            c.buffers = put(&c.buffers, console).into_iter().map(Arc::new).collect();
+            c.approximate = Some(if narrowed.is_some() { Vec::new() } else { slots.clone() });
+            let host = put(&c.buffers, host);
+            let runs = vec![(w.clone(), Ok(c))];
+            let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
+            assert!(matches!(v, Verdict::AppendOrder { dwords: 3, .. }), "{console:x?}: {v:?}");
+        }
+    }
+
+    /// [`the_plain_run_takes_plain_the_products_the_translation_does`]'s product taken plain
+    /// clamped (TL_PS 42ad1e50's at 0xdd0): the host's saturate makes 0 × NaN the console's 0,
+    /// so no product met one.
+    #[test]
+    fn a_clamped_plain_product_of_a_zero_and_a_nan_meets_nothing() {
+        use crate::interp::tests::{v, vop1, vop2, vop3};
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1("v_sqrt_f32", 1, 243), vop2("v_mul_legacy_f32", 3, 242, 1)]);
+        let [mul, operands] = vop3("v_mul_legacy_f32", 4, [128, v(3), 0]);
+        code.extend([mul | 1 << 15, operands, S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(4, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        let c = run_console(&native, &w).expect("reference");
+        assert_eq!(c.met, None);
+    }
+
+    #[test]
+    fn a_slot_the_rotated_order_fills_alike_is_still_an_appended_one() {
+        // Groups 0, 1, 2 append 0, 0, 1 (their x id halved): rotated, the first slot holds 0
+        // again; reversed, 1.
+        let mut native = append_program();
+        native.code.splice(4..4, vop2(0x16, 7, ONE, 7).to_le_bytes());
+        let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        w.groups = [3, 1, 1];
+        let uav = w.views[0].buffer;
+        let c = run_console(&native, &w).unwrap();
+        let count = u32::from_le_bytes(w.buffers[uav].bytes[..4].try_into().unwrap());
+        let mut slots: Vec<_> = (0..3).map(|g| (uav, 1 + (count.wrapping_add(g) & 7) as usize)).collect();
+        slots.sort_unstable();
+        assert_eq!(c.appended, slots);
     }
 
     #[test]
@@ -6457,6 +6841,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_place_lds_no_lane_wrote_decides_leaves_its_buffer_not_compared() {
+        use crate::interp::tests::ds;
+        // 7 stored at the dword the LDS dword at 4, never written, names (its bits 2-5):
+        // with the hardware's bytes there, any dword of the buffer.
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(vop1(0x001, 1, 132));
+        code.extend(ds("ds_read_b32", 2, 1, 0, 0, 0, 0));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend([vop2(0x1B, 3, 255, 2), 0x3C, vop1(0x001, 4, 135)]);
+        let mut store = mubuf(0x1C, 4, 3, 8, false, 0);
+        store[0] |= 1 << 12;
+        code.extend(store);
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let w = world(&native, &shape, 1);
+        let c = run_console(&native, &w).expect("console");
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let all: Vec<_> = (0..w.buffers[uav].bytes.len() / 4).map(|i| (uav, i)).collect();
+        assert_eq!(c.raced, all);
+    }
+
+    #[test]
     fn what_lds_no_lane_wrote_decides_through_a_clamp_is_not_compared() {
         use crate::interp::tests::ds;
         // The LDS dword at 4, never written, its min with 0 stored at 0: a
@@ -6475,6 +6883,26 @@ pub(crate) mod tests {
         let c = run_console(&native, &w).expect("console");
         let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
         assert_eq!(c.raced, [(uav, 0)]);
+    }
+
+    #[test]
+    fn what_a_lane_reads_of_a_byte_two_lanes_stored_is_not_compared() {
+        // Lanes 0 and 1 store 1 and 2 to dword 1, then read it back and store it at dword 3:
+        // which lane's store is last is not said, so dword 3 is raced along with dword 1.
+        use crate::interp::tests::vop2;
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([S_WAITCNT_LGKM0, vop2("v_add_nc_u32", 2, 129, 0)]);
+        code.extend(buffer_store_dword(2, 8, 4));
+        code.extend(mubuf(BUFFER_LOAD_DWORD, 3, 0, 8, false, 4));
+        code.push(S_WAITCNT_VM0);
+        code.extend(buffer_store_dword(3, 8, 12));
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [2, 1, 1] });
+        let w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("console");
+        assert_eq!(c.buffers[uav][12..16], 2u32.to_le_bytes());
+        assert_eq!(c.raced, [(uav, 1), (uav, 3)]);
     }
 
     #[test]
@@ -6705,6 +7133,18 @@ pub(crate) mod tests {
             let elements: Vec<u32> = w.buffers[view.buffer].bytes.chunks(4).map(|e| u32::from_le_bytes(e.try_into().unwrap())).collect();
             assert!(elements.iter().all(|e| e & 0xFFFF < 2), "seed {seed}: {elements:x?}");
         }
+    }
+
+    /// A fuzz copy whose index picks past the heap's views reads a table's descriptor, which
+    /// the world made for a view of its own: it is not within what the world it copies read.
+    #[test]
+    fn a_read_of_a_table_the_copied_world_did_not_read_is_not_within_its_descriptors() {
+        let read = |at: &[u64]| Took { read: at.iter().copied().collect(), ..Took::default() };
+        let (heap, table) = (HEAP_ADDRESS, HEAP_ADDRESS + 2 * HEAP_BYTES + 32);
+        assert!(read(&[heap, table]).heap_within(&read(&[table])));
+        assert!(!read(&[heap]).heap_within(&read(&[heap, table])));
+        assert!(!read(&[heap]).heap_within(&read(&[SAMPLER_HEAP_ADDRESS])));
+        assert!(read(&[heap]).heap_within(&read(&[heap, BUFFER_ADDRESS])));
     }
 
     #[test]
@@ -7269,7 +7709,7 @@ pub(crate) mod tests {
                 Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Image(image), uav: store },
             ];
             if sample {
-                want.push(Entry { place: Place::Sampler(1), kind: Kind::Sampler { compare: false }, uav: false });
+                want.push(Entry { place: Place::Sampler(None, 1), kind: Kind::Sampler { compare: false }, uav: false });
             }
             assert_eq!(shape.entries, want, "{op}");
             assert_eq!(shape.tolerance().absolute > Tolerance::default().absolute, sample, "filtering is compared within a tolerance");
@@ -7309,6 +7749,73 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`image_program`] `image_sample_lz` with its sampler picked from the
+    /// sampler heap by the index in constant 2 (`s_lshl_b32 s24, s2, 4`); or
+    /// `chosen`, in constant 2 or 3 as each lane's VCC bit chooses, that
+    /// one lane's taken (`v_lshlrev_b32 v6, 4, v6`, `v_readfirstlane_b32
+    /// s24, v6`); or `merged`, in constant 2, or 3 where 3 is not 0, as a
+    /// branch leaves s24. With `twice` a second sampler past it, which a
+    /// second sample adds in.
+    fn picked_sampler_program(how: &str, twice: bool) -> NativeProgram {
+        use crate::interp::tests::{k, sop1, sopc, sopp, v, vop1, vop2, vopc};
+        let mut native = image_program("image_sample_lz");
+        let mut words: Vec<u32> = native.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let fixed = smem(S_LOAD_DWORDX4, 20, 6, 16, SGPR_NULL);
+        let at = words.windows(2).position(|w| w == fixed).expect("the sampler's load");
+        let mut picked = match how {
+            "chosen" => {
+                let select = [vop1("v_mov_b32", 6, 3), vop2("v_cndmask_b32", 6, 2, 6), vop2("v_lshlrev_b32", 6, k(4), 6)];
+                [&[vopc("v_cmp_eq_u32", k(0), 0)][..], &select, &[vop1("v_readfirstlane_b32", 24, v(6))]].concat()
+            }
+            "merged" => {
+                let branch = [sop1("s_mov_b32", 24, 2), sopc("s_cmp_eq_u32", 3, k(0)), sopp("s_cbranch_scc1", 1), sop1("s_mov_b32", 24, 3)];
+                [&branch[..], &[sop2(0x1E, 24, 24, 128 + 4)]].concat()
+            }
+            _ => vec![sop2(0x1E, 24, 2, 128 + 4)],
+        };
+        picked.extend(smem(S_LOAD_DWORDX4, 20, 6, 0, 24));
+        if twice {
+            picked.extend(smem(S_LOAD_DWORDX4, 24, 6, 16, 24));
+        }
+        words.splice(at..at + 2, picked);
+        if twice {
+            // A second sample to v[8:11] through s[24:27], v4 += v8.
+            native.vgprs = 16;
+            let sample = words.iter().position(|&w| w == 1 | 4 << 8 | 2 << 16 | 5 << 21).expect("the sample");
+            let mut again = [words[sample - 1], words[sample] & !0xFFFF | 8 << 8 | 1];
+            again[1] = again[1] & !(0x1F << 21) | 6 << 21;
+            words.splice(sample + 1..sample + 1, [again[0], again[1], S_WAITCNT_VM0, vop2("v_add_f32", 4, v(8), 4)]);
+        }
+        native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        native
+    }
+
+    /// A sampler picked from the sampler heap at run time lies where the world
+    /// puts it, at the index the world sets, past the samplers the code fixes.
+    #[test]
+    fn a_sampler_picked_from_the_heap_lies_at_the_index_the_world_sets() {
+        for (how, twice) in [("shifted", false), ("shifted", true), ("chosen", false), ("merged", false)] {
+            let native = picked_sampler_program(how, twice);
+            let shape = shape(&native, &translated(&native)).unwrap();
+            let pick = Pick::Constant { slot: 0, dword: 2 };
+            let samplers: Vec<_> = shape.entries.iter().filter(|e| matches!(e.kind, Kind::Sampler { .. })).map(|e| e.place).collect();
+            assert_eq!(samplers, if twice { vec![Place::Sampler(Some(pick), 0), Place::Sampler(Some(pick), 1)] } else { vec![Place::Sampler(Some(pick), 0)] });
+            let chosen = how != "shifted";
+            assert_eq!(shape.same, if chosen { vec![(Pick::Constant { slot: 0, dword: 3 }, pick)] } else { vec![] }, "{how}");
+            let mut clean = 0;
+            for seed in 1..=8 {
+                let w = world(&native, &shape, seed);
+                let index = w.constants[0].1[2];
+                assert!(!chosen || w.constants[0].1[3] == index, "{how}, seed {seed}: both constants the index");
+                let mut at: Vec<u32> = w.samplers.iter().map(|s| s.0).collect();
+                at.sort_unstable();
+                assert_eq!(at, (index..index + 1 + u32::from(twice)).collect::<Vec<_>>(), "{how}, seed {seed}");
+                clean += usize::from(run_console(&native, &w).is_ok());
+            }
+            assert!(clean > 0, "{how}: the reference ran no world");
+        }
+    }
+
     #[test]
     fn a_texel_lanes_store_different_values_to_is_raced() {
         use crate::interp::tests::{k, vop2};
@@ -7330,6 +7837,38 @@ pub(crate) mod tests {
     /// `image_program`s on WARP: the same as the reference, and a planted
     /// difference in an image stored to is found.
     #[cfg(windows)]
+    /// A load by index and offset through a view of elements (a structured view of 4 bytes, as
+    /// PAL's of stride over 1): the index checked against its records alone, not the offset
+    /// against the stride, on the reference as on WARP and the card, an offset past the
+    /// element, an index past the records and both in range alike.
+    #[test]
+    fn a_load_by_index_and_offset_is_checked_by_index_alone_on_the_reference_and_the_hosts() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hosts: Vec<_> = [true, false].into_iter().filter_map(|warp| shaders::emit::host::adapter(warp).ok()).collect();
+        for (index, offset) in [(1u32, 0u32), (1, 8), (0, 1000), (300, 0), (300, 8)] {
+            let mut code: Vec<u32> = s_load_dwordx4(8, 4).to_vec();
+            let [a, b] = s_load_dwordx4(12, 4);
+            code.extend([a, b | 32, S_WAITCNT_LGKM0]);
+            code.extend([interp::tests::vop1("v_mov_b32", 1, 255), index, interp::tests::vop1("v_mov_b32", 2, 255), offset]);
+            let [a, b] = mubuf(0x0C, 5, 1, 8, true, 0);
+            code.extend([a | 1 << 12, b, S_WAITCNT_VM0]);
+            code.extend(buffer_store_dword(5, 12, 0));
+            let native = table_program(&code, &[(0, ResourceType::Srv, 4), (8, ResourceType::Uav, 4)], &[0]);
+            let shader = translated(&native);
+            let shape = shape(&native, &shader).unwrap();
+            let runs = reference_runs(&[1, 2], |seed| world(&native, &shape, seed), |w| run_console(&native, w));
+            let (w, c) = (&runs[0].0, runs[0].1.as_ref().expect("the reference"));
+            let at = (4 * index + offset) as usize;
+            let read = w.buffers[0].bytes.get(at..at + 4).filter(|_| index < 256).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            assert_eq!(c.buffers[1][..4], read.to_le_bytes(), "index {index}, offset {offset}");
+            let p = Prepared { native: native.clone(), shader, shape, runs };
+            for h in &hosts {
+                let v = p.verdict(std::slice::from_ref(h));
+                assert!(matches!(v, Verdict::Equal { .. } | Verdict::NoCoverage { .. }), "index {index}, offset {offset}: {v:?}");
+            }
+        }
+    }
+
     #[test]
     fn image_programs_on_the_host_match_the_reference_and_a_planted_store_differs() {
         let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -7340,8 +7879,12 @@ pub(crate) mod tests {
             let runs = reference_runs(&seeds, |seed| world(native, &shape, seed), |w| run_console(native, w));
             Prepared { native: native.clone(), shader, shape, runs }
         };
-        for op in ["image_load", "image_sample_lz", "image_store"] {
-            let native = image_program(op);
+        for op in ["image_load", "image_sample_lz", "image_store", "shifted", "twice", "chosen", "merged"] {
+            let native = match op {
+                "twice" => picked_sampler_program("shifted", true),
+                "shifted" | "chosen" | "merged" => picked_sampler_program(op, false),
+                _ => image_program(op),
+            };
             let v = prepared(&native, translated(&native)).verdict(&warp);
             assert!(matches!(v, Verdict::Equal { written: 1.., .. }), "{op}: {v:?}");
         }
@@ -7364,20 +7907,23 @@ pub(crate) mod tests {
     /// `s6`) at u = x y / 32, v = y y / 64 (x, y the pixel's centre), and
     /// writes the four channels to target 0. Across x a quad's u changes by
     /// its top row's y / 32, which its bottom row's pixels do not have.
-    fn sampling_program() -> (NativeProgram, HostShader) {
+    /// `image_sample_b` with a bias of x - 2.5 in `v4`, the coordinates after it.
+    fn sampling_program(op: &str) -> (NativeProgram, HostShader) {
         use shaders::emit::container::{self, SigElement};
         use shaders::gfx10::Encoding;
-        use crate::interp::tests::{LIT, op, v, vop2};
-        let sop1 = |name: &str, sdst: u32, src: u32| 0xBE80_0000 | sdst << 16 | op(Encoding::Sop1, name) << 8 | src;
+        use crate::interp::tests::{LIT, op as opcode, v, vop2};
+        let sop1 = |name: &str, sdst: u32, src: u32| 0xBE80_0000 | sdst << 16 | opcode(Encoding::Sop1, name) << 8 | src;
         let mut code = vec![s_mov_b32(7, 0x80)];
         code.extend(smem(S_LOAD_DWORDX8, 8, 4, 32, SGPR_NULL));
         code.extend(smem(S_LOAD_DWORDX4, 20, 6, 16, SGPR_NULL));
         // s_mov_b32 s30, exec_lo; s_wqm_b32 exec_lo, exec_lo.
         code.extend([sop1("s_mov_b32", 30, 126), sop1("s_wqm_b32", 126, 126), S_WAITCNT_LGKM0]);
-        code.extend([vop2("v_mul_f32", 4, v(2), 3), vop2("v_mul_f32", 4, LIT, 4), (1.0f32 / 32.0).to_bits()]);
-        code.extend([vop2("v_mul_f32", 5, v(3), 3), vop2("v_mul_f32", 5, LIT, 5), (1.0f32 / 64.0).to_bits()]);
+        let c = 4 + u32::from(op == "image_sample_b");
+        code.extend([vop2("v_add_f32", 4, LIT, 2), (-2.5f32).to_bits()]);
+        code.extend([vop2("v_mul_f32", c, v(2), 3), vop2("v_mul_f32", c, LIT, c), (1.0f32 / 32.0).to_bits()]);
+        code.extend([vop2("v_mul_f32", c + 1, v(3), 3), vop2("v_mul_f32", c + 1, LIT, c + 1), (1.0f32 / 64.0).to_bits()]);
         // image_sample v[8:11], v[4:5], s[8:15], s[20:23] dmask 0xF 2D.
-        let o = op(Encoding::Mimg, "image_sample");
+        let o = opcode(Encoding::Mimg, op);
         code.extend([0xF000_0000 | o >> 7 & 1 | (o & 0x7F) << 18 | 0xF << 8 | 1 << 3, 4 | 8 << 8 | 2 << 16 | 5 << 21]);
         // s_mov_b32 exec_lo, s30; exp mrt0 v8, v9, v10, v11 done vm.
         code.extend([S_WAITCNT_VM0, sop1("s_mov_b32", 126, 30)]);
@@ -7401,7 +7947,9 @@ pub(crate) mod tests {
     /// ([`crate::oracle`]), on WARP and then the card: a pixel program's
     /// (its translation's samples the host's own, of its quads) and a
     /// compute program's (its translation's by the gradients of its quads'
-    /// lanes) are the reference's to the bit, none of them approximate.
+    /// lanes) are the reference's to the bit, none of them approximate; a
+    /// pixel program's biased (its derivatives scaled), within the filtering
+    /// tolerance.
     #[cfg(windows)]
     #[test]
     fn implicit_samples_through_the_hosts_sampler_are_the_translations_to_the_bit() {
@@ -7416,9 +7964,11 @@ pub(crate) mod tests {
         let _unset = Unset;
         let hosts: Vec<_> = [true, false].into_iter().filter_map(|warp| Some((warp, shaders::emit::host::adapter(warp).ok()?))).collect();
         assert!(!hosts.is_empty(), "no SM 6.6 device");
-        let pixels = sampling_program();
+        let pixels = sampling_program("image_sample");
         let drawn = pixel_shape(&pixels);
         let d = drawn.draw.as_ref().unwrap();
+        let biased = sampling_program("image_sample_b");
+        let tilted = pixel_shape(&biased);
         let compute = image_program("image_sample");
         let seeds: Vec<u64> = (1..=6).chain([1 | LEVELS, 2 | LEVELS]).collect();
         for (warp, h) in &hosts {
@@ -7428,6 +7978,9 @@ pub(crate) mod tests {
             let all = seeds.len() * (SIDE * SIDE * 4) as usize;
             assert!(crate::oracle::asked() > 0);
             assert!(matches!(v, Verdict::Equal { dropped: 0, approximate: 0, console, .. } if console > all / 2), "pixels: {v:?}");
+            let on = |w: &World| Ok(vec![host::run_with(h, &biased.1, &host::pipeline(h, &biased.1, Some(d))?, w)?]);
+            let v = judge(&seeds, |seed| world(&biased.0, &tilted, seed), |w| run_pixel(&biased.0, d, w), on, tilted.tolerance());
+            assert!(matches!(v, Verdict::Equal { dropped: 0, console, .. } if console > all / 2), "biased: {v:?}");
             // A compute program's samples at level 0 likewise.
             let level0 = image_program("image_sample_lz");
             let lz = shape(&level0, &translated(&level0)).unwrap();
@@ -8140,16 +8693,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Picks in one another's dwords hold one index: their views lie at it, one view.
     #[test]
-    fn a_view_picked_by_a_field_of_records_that_a_fixed_index_dword_lies_in_is_skipped() {
-        // s20 = dword 2 of record s3 (48 bytes) of the constants, s21 = their
+    fn views_picked_by_a_field_of_records_and_a_fixed_index_dword_in_it_lie_at_one_index() {
+        // s20 = dword 2 of record s3 & 63 (48 bytes) of the constants, s21 = their
         // dword 14 (byte 56: dword 2 of record 1); stores through the heap
         // views at both.
         let mut code = Vec::new();
         code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
         code.push(s_mov_b32(7, 0x80));
         code.push(S_WAITCNT_LGKM0);
-        code.push(sop2(S_MUL_I32, 18, 3, 128 + 48));
+        code.extend([sop2(0x0E, 3, 3, 128 + 63), sop2(S_MUL_I32, 18, 3, 128 + 48)]);
         code.extend(smem(S_BUFFER_LOAD_DWORD, 20, 8, 8, 18));
         code.extend(smem(S_BUFFER_LOAD_DWORD, 21, 8, 56, SGPR_NULL));
         code.push(S_WAITCNT_LGKM0);
@@ -8162,7 +8716,27 @@ pub(crate) mod tests {
         let mut native = table_program(&code, &[(0, ResourceType::Cbv, 1)], &[0]);
         native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
         native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
-        assert_eq!(shape(&native, &translated(&native)), Err("views picked by indices in the same dwords of a view, or in those an index's offset is worked out from".to_owned()));
+        let shader = translated(&native);
+        let shape = shape(&native, &shader).expect("shape");
+        let (every, fixed) = (Pick::Every { slot: 1, entry: 0, float: false, stride: 48, byte: 8 }, Pick::Table { slot: 1, entry: 0, byte: 56 });
+        assert_eq!(shape.same, [(every, fixed)]);
+        let picked: Vec<_> = shape.entries.iter().filter_map(|e| Some((e.place.pick()?, e.kind))).collect();
+        assert_eq!(picked, [(fixed, Kind::Raw)]);
+        for seed in 1..=4 {
+            let w = world(&native, &shape, seed);
+            let constants = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+            assert!(constants.chunks_exact(48).all(|r| r[8..12] == constants[56..60]), "seed {seed}");
+            assert!(run_console(&native, &w).is_ok(), "seed {seed}");
+        }
+        #[cfg(windows)]
+        {
+            let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let warp = [shaders::emit::host::adapter(true).expect("WARP")];
+            let seeds: Vec<u64> = (1..=4).collect();
+            let runs = reference_runs(&seeds, |seed| world(&native, &shape, seed), |w| run_console(&native, w));
+            let v = Prepared { native: native.clone(), shader, shape, runs }.verdict(&warp);
+            assert!(matches!(v, Verdict::Equal { written: 1.., .. }), "{v:?}");
+        }
     }
 
     #[test]
@@ -8810,6 +9384,17 @@ pub(crate) mod tests {
             let expected = refused.then(|| format!("the typed view of this world at {label} read untyped"));
             assert_eq!(run_console(&native, &w).err(), expected, "load {load:#x}, seed {seed}");
         }
+        // A raw view read by a `tbuffer` load (its format the instruction's, which the host's
+        // translation converts from raw bytes), and untyped: never typed.
+        let mut code: Vec<u32> = s_load_dwordx4(8, 4).to_vec();
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(mtbuf_at(0, 1, 0, 8, 22, false, 0));
+        code.extend(mubuf(0x0C, 5, 0, 8, false, 4));
+        code.push(S_WAITCNT_VM0);
+        let native = table_program(&code, &[(0, ResourceType::Srv, 0)], &[0]);
+        let shape = super::shape(&native, &translated(&native)).unwrap();
+        assert!(shape.untyped.is_empty() && shape.entries.iter().all(|e| e.kind == Kind::Raw), "{shape:?}");
+        assert_eq!(run_console(&native, &world(&native, &shape, 1)).err(), None);
     }
 
     #[test]
