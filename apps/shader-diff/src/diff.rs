@@ -2555,10 +2555,12 @@ fn attributes(rng: &mut Rng, v: &VertexDraw) -> Vec<Vec<u32>> {
 /// a 16-bit input a normal 16-bit float below 2 in size (what a console
 /// vertex program's 16-bit output holds); each other one an
 /// index, the same in a pixel's three; their positions a triangle around
-/// the pixel's centre that reaches no other centre, clockwise, at a depth
-/// from 0 to 1 with w 1.
+/// the pixel's centre that reaches no other centre, clockwise (the host's
+/// front), or where the program reads whether its pixel faces the front,
+/// either way, at a depth from 0 to 1 with w 1.
 fn pixels(rng: &mut Rng, d: &Draw, p: &PixelDraw) -> Vec<Vec<u32>> {
     let halves: Vec<u32> = p.halves.iter().flat_map(|h| h.1.iter().flatten().copied()).collect();
+    let facing = p.loaded.iter().any(|l| l.1 == shaders::io::Input::FrontFace);
     let mut items = Vec::new();
     for at in 0..SIDE * SIDE {
         let item: Vec<u32> = (0..)
@@ -2573,9 +2575,12 @@ fn pixels(rng: &mut Rng, d: &Draw, p: &PixelDraw) -> Vec<Vec<u32>> {
                 (false, _) => rng.below(ELEMENTS),
             })
             .collect();
-        let z = (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        let r = rng.next_u64();
+        let z = (r >> 40) as f32 / (1u64 << 24) as f32;
         let (x, y) = ((at % SIDE) as f32 + 0.5, (at / SIDE) as f32 + 0.5);
-        for (dx, dy) in [(-0.4, -0.4), (0.4, -0.4), (0.0, 0.4)] {
+        // (the way it faces by a bit the depth does not take)
+        let back = facing && r & 1 == 1;
+        for (dx, dy) in [(-0.4, -0.4), if back { (0.0, 0.4) } else { (0.4, -0.4) }, if back { (0.4, -0.4) } else { (0.0, 0.4) }] {
             let mut item = item.clone();
             let ndc = [(x + dx) * 2.0 / SIDE as f32 - 1.0, 1.0 - (y + dy) * 2.0 / SIDE as f32, z, 1.0];
             item[4 * d.position_row as usize..][..4].copy_from_slice(&ndc.map(f32::to_bits));
@@ -3069,7 +3074,8 @@ impl From<Vec<Vec<u8>>> for Console {
 ///   (but an append's slots, [`Console::appended`]);
 /// * lanes store different values to it (plain stores; atomics are not
 ///   counted: a counter's last value does not depend on the order), or a lane
-///   that loaded from such a dword stores to it ([`Noted::tainted`]);
+///   that loaded from such a dword, or from one a lane of another wave stored with no
+///   barrier between, in this order or the next, stores to it ([`Noted::tainted`]);
 /// * the groups and their waves last to first store a different value to it
 ///   ([`interp::Order::Reversed`]), as a group's waves that read what an
 ///   earlier one stores with no barrier between (`068c90ba`
@@ -3112,12 +3118,13 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
         raced.extend(lds_decided(w, &buffers, &filled));
     }
     raced.extend(halves(native, &buffers, &took, |how| run(w.groups, how).map(|r| r.0))?);
-    raced.sort_unstable();
-    raced.dedup();
     let has = |of: &dyn Fn(&str) -> bool| shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(of)));
     let hands = has(&hands_out);
     let order = if hands { interp::Order::Rotated } else { interp::Order::Reversed };
-    let (reordered, _, _, _, by) = run_groups(native, w, w.groups, How { order, ..How::default() })?;
+    let (reordered, recontended, _, _, by) = run_groups(native, w, w.groups, How { order, ..How::default() })?;
+    raced.extend(contended_dwords(w, &recontended));
+    raced.sort_unstable();
+    raced.dedup();
     let mut moved = disagreements(&buffers, std::slice::from_ref(&reordered));
     if hands {
         // (and those another lane stored last then: a slot the rotation fills with the value
@@ -3193,21 +3200,26 @@ fn shared(buffers: &[Arc<Vec<u8>>], run: Vec<Arc<Vec<u8>>>) -> Vec<Arc<Vec<u8>>>
 
 /// [`Console::narrowed`]: `native`'s buffers, as `run` gives them, with its
 /// narrowings toward zero, then also with those of f16 values a step further,
-/// and those two again with the fused multiply-adds unfused (the host narrows
-/// whether its compiler fuses or not: `a75e6cb0` VfxVBuffer_AlphaClip's f32 a
-/// hair under the console's exact f16, a step under it toward zero), each
-/// where it is not `buffers` or one before; none if it narrows nothing
-/// ([`interp::narrows`]).
+/// or with the approximate results a unit up and down ([`interp::Memory::nudge`]:
+/// smh_pose CS_UpdatePosePosition's half of a lerp whose factor a reciprocal makes, a
+/// step down on the RX 7900 XTX), and those again with the fused multiply-adds unfused
+/// (the host narrows whether its compiler fuses or not: `a75e6cb0`
+/// VfxVBuffer_AlphaClip's f32 a hair under the console's exact f16, a step under it
+/// toward zero), each where it is not `buffers` or one before; none if it narrows
+/// nothing ([`interp::narrows`]).
 fn narrowed_run<B: PartialEq>(
     native: &NativeProgram,
     buffers: &[B],
     mut run: impl FnMut(How) -> Result<Vec<B>, String>,
 ) -> Result<Vec<Vec<B>>, String> {
-    let fuses = shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(|n| interp::unfused(n) != n)));
+    let insts = shaders::gfx10::decode(&native.patched_code());
+    let any = |f: &dyn Fn(&str) -> bool| insts.as_ref().is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(f)));
+    let (fuses, sites) = (any(&|n| interp::unfused(n) != n), any(&interp::nudged_site));
+    let nudges = [(true, 0), (false, 1), (false, -1)].into_iter().take(1 + 2 * usize::from(sites));
     let mut runs: Vec<Vec<B>> = Vec::new();
     for unfused in [false, true].into_iter().take(1 + usize::from(fuses)).filter(|_| interp::narrows(native)) {
-        for stepped in [false, true] {
-            let n = run(How { narrowed: true, stepped, unfused, ..How::default() })?;
+        for (stepped, nudge) in std::iter::once((false, 0)).chain(nudges.clone()) {
+            let n = run(How { narrowed: true, stepped, nudge, unfused, ..How::default() })?;
             if n != buffers && runs.iter().all(|r| *r != n) {
                 runs.push(n);
             }
@@ -3373,18 +3385,26 @@ struct Noted {
     images: FxMap<u64, interp::ImageLayout>,
     lane: Option<u64>,
     /// By dword address: each byte's last storing lane (`u64::MAX`: none)
-    /// and the value it stored.
-    last: FxMap<u64, ([u64; 4], [u8; 4])>,
+    /// and the value it stored, and the [`interp::Memory::phase`] of the last store.
+    last: FxMap<u64, ([u64; 4], [u8; 4], (u64, u32))>,
+    phase: (u64, u32),
     /// The addresses of the dwords where a lane stored a byte another lane
     /// had stored another value to, or that a lane stored after it loaded one of those
-    /// ([`Noted::tainted`]).
+    /// or one a lane of another wave stored with no barrier between ([`Noted::tainted`]).
     contended: std::collections::BTreeSet<u64>,
     /// The lane loading ([`interp::Memory::loading`]), and the lanes that loaded from a dword
     /// of `contended`, which may have found another lane's value: what they store then
     /// hangs on which (9c253aee CS_DefragHeap_PostDefrag moves heap dwords to addresses made
-    /// of what it rereads there, where an unaligned store and an aligned one met).
+    /// of what it rereads there, where an unaligned store and an aligned one met), or from one
+    /// a lane of another wave stored, of another group or of the same past no barrier since:
+    /// what they find then hangs on when the waves run, on the console too (da1656ad smh_pose
+    /// CS_UpdatePosePosition's records, which its first wave's stores cross in a world).
     loading: Option<u64>,
     tainted: FxSet<u64>,
+    /// The base address of an access ([`interp::Memory::based`]), and where the descriptors of
+    /// the world's views and samplers start.
+    base: Option<u64>,
+    made: FxSet<u64>,
     how: How,
     /// [`interp::Memory::typed`], and by buffer of the world how it was
     /// read or written: bit 0 untyped, bit 1 typed.
@@ -3414,6 +3434,9 @@ pub struct Took {
     pub steps: FxSet<(u32, u32)>,
     pub stored: FxSet<u32>,
     pub read: std::collections::BTreeSet<u64>,
+    /// Those of a descriptor the world made, read through an address in the heap, table or
+    /// sampler heap that holds it.
+    pub made: std::collections::BTreeSet<u64>,
     pub buffers: FxSet<u64>,
     /// The operands of each compare ([`interp::Memory::compared`]), in the first lane on the
     /// first time it ran, and each way a compare came out in a first lane on.
@@ -3447,16 +3470,20 @@ impl Took {
     }
 
     /// Whether `t` read only dwords of the view heap, the tables after it and the sampler
-    /// heap that this read (an index past the heap's views picks a table's).
+    /// heap that this read (an index past the heap's views picks a table's), or of descriptors
+    /// the world made through the address of the one that holds them ([`Took::made`]).
     pub fn heap_within(&self, t: &Took) -> bool {
-        t.read.range(HEAP_ADDRESS..SPILL_ADDRESS).all(|a| self.read.contains(a))
+        t.read.range(HEAP_ADDRESS..SPILL_ADDRESS).all(|a| self.read.contains(a) || t.made.contains(a))
     }
 }
 
 impl Noted {
     fn new(mem: interp::Ranges, w: &World) -> Self {
         let images = w.buffers.iter().filter_map(|b| Some((b.address, interp::ImageLayout::of(b.image.as_ref()?).ok()?))).collect();
-        Noted { mem, images, lane: None, last: Default::default(), contended: Default::default(), loading: None, tainted: FxSet::default(), how: How::default(), typed: false, ways: Default::default(), rays: Vec::new(), took: Took::default(), reads: FxMap::default(), block: (0, 0), seen: None, wrote: false }
+        let views = |at: u64, views: &[Option<usize>]| (at..).step_by(32).zip(views).filter_map(|(a, v)| v.map(|_| a)).collect::<Vec<_>>();
+        let tables = w.tables.iter().flat_map(|t| views(t.address, &t.entries));
+        let made = views(HEAP_ADDRESS, &w.heap).into_iter().chain(tables).chain(w.samplers.iter().map(|s| SAMPLER_HEAP_ADDRESS + 16 * u64::from(s.0))).collect();
+        Noted { mem, images, lane: None, last: Default::default(), phase: (0, 0), contended: Default::default(), loading: None, tainted: FxSet::default(), base: None, made, how: How::default(), typed: false, ways: Default::default(), rays: Vec::new(), took: Took::default(), reads: FxMap::default(), block: (0, 0), seen: None, wrote: false }
     }
 
     /// What the run took, the dwords it read with it.
@@ -3465,6 +3492,17 @@ impl Noted {
         *self.reads.entry(k).or_default() |= bits;
         let dwords = |(k, mut bits): (u64, u64)| std::iter::from_fn(move || (bits != 0).then(|| (256 * k + 4 * u64::from(bits.trailing_zeros()), bits &= bits - 1).0));
         Took { read: self.reads.drain().flat_map(dwords).collect(), picks: interp::picks(), ..std::mem::take(&mut self.took) }
+    }
+
+    /// An access through a buffer's address that lands in another buffer faults, as one past
+    /// its end does: a scalar offset, which the console's range check leaves out, takes it
+    /// there, where the host reads 0 (f4964435 CS_DefragHeap_DefragPrepass's world 1010, a
+    /// constant of 16 MiB on).
+    fn within(&self, addr: u64, len: usize, write: bool) -> Result<(), interp::Fault> {
+        match self.base {
+            Some(b) if b >= BUFFER_ADDRESS && b / BUFFER_SPACING != addr / BUFFER_SPACING => Err(interp::Fault { addr, len, write }),
+            _ => Ok(()),
+        }
     }
 
     fn way(&mut self, addr: u64) {
@@ -3492,6 +3530,7 @@ impl Noted {
 
 impl interp::Memory for Noted {
     fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), interp::Fault> {
+        self.within(addr, out.len(), false)?;
         if self.seen != Some((addr / BUFFER_SPACING, self.typed)) {
             self.way(addr);
             self.took.buffers.insert(addr / BUFFER_SPACING);
@@ -3504,13 +3543,31 @@ impl interp::Memory for Noted {
             }
             self.block.1 |= 1 << (a / 4 % 64);
         }
-        if let Some(lane) = self.loading.filter(|_| self.contended.range(addr & !3..addr + out.len() as u64).next().is_some()) {
-            self.tainted.insert(lane);
+        if let Some(lane) = self.loading {
+            let raced = |a: u64| {
+                self.last.get(&a).is_some_and(|&(lanes, _, (g, b))| {
+                    lanes.iter().any(|&l| l != u64::MAX && l / 64 != lane / 64) && (g != self.phase.0 || b == self.phase.1)
+                })
+            };
+            if self.contended.range(addr & !3..addr + out.len() as u64).next().is_some() || (addr & !3..addr + out.len() as u64).step_by(4).any(raced) {
+                self.tainted.insert(lane);
+            }
+        }
+        // A descriptor's start, and the heap, table or sampler heap an address lies in.
+        let start = addr & if addr < SAMPLER_HEAP_ADDRESS { !31 } else { !15 };
+        let within = |a: u64| a.wrapping_sub(HEAP_ADDRESS) / HEAP_BYTES;
+        if (HEAP_ADDRESS..SPILL_ADDRESS).contains(&addr) && self.base.is_some_and(|b| within(b) == within(addr)) && self.made.contains(&start) {
+            self.took.made.insert(addr & !3);
         }
         self.mem.read(addr, out)
     }
 
+    fn based(&mut self, base: Option<u64>) {
+        self.base = base;
+    }
+
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), interp::Fault> {
+        self.within(addr, data.len(), true)?;
         self.way(addr);
         self.wrote |= addr >= BUFFER_ADDRESS;
         self.mem.write(addr, data)?;
@@ -3518,7 +3575,8 @@ impl interp::Memory for Noted {
             // A dword's bytes at a time.
             let (mut at, mut rest) = (addr, data);
             while !rest.is_empty() {
-                let (lanes, values) = self.last.entry(at & !3).or_insert(([u64::MAX; 4], [0; 4]));
+                let (lanes, values, phase) = self.last.entry(at & !3).or_insert(([u64::MAX; 4], [0; 4], self.phase));
+                *phase = self.phase;
                 let n = rest.len().min(4 - (at & 3) as usize);
                 for (i, &byte) in ((at & 3) as usize..).zip(&rest[..n]) {
                     if lanes[i] != u64::MAX && lanes[i] != lane && values[i] != byte || self.tainted.contains(&lane) {
@@ -3538,6 +3596,10 @@ impl interp::Memory for Noted {
 
     fn loading(&mut self, lane: Option<u64>) {
         self.loading = lane;
+    }
+
+    fn phase(&mut self, group: u64, barriers: u32) {
+        self.phase = (group, barriers);
     }
 
     fn typed(&mut self, typed: bool) {
@@ -3667,7 +3729,7 @@ fn run_groups(native: &NativeProgram, w: &World, groups: [u32; 3], how: How) -> 
     let mut mem = run_noted(native, w, groups, how)?;
     let buffers = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
     let took = mem.taken();
-    Ok((buffers, mem.contended, took, mem.rays, mem.last.into_iter().map(|(a, (lanes, _))| (a, lanes)).collect()))
+    Ok((buffers, mem.contended, took, mem.rays, mem.last.into_iter().map(|(a, (lanes, ..))| (a, lanes)).collect()))
 }
 
 /// [`run_groups`]' run: the memory as it leaves it.
@@ -4012,6 +4074,16 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
         }
         packed.push((*attr, rows));
     }
+    // Whether each pixel's triangle faces the front: clockwise on the target, its area in
+    // clip space (y up) negative.
+    let corners: Vec<&[u8]> = w.buffers[drawn.vertices].bytes.chunks(drawn.stride as usize).collect();
+    let fronts: Vec<bool> = corners
+        .chunks(3)
+        .map(|t| {
+            let at = |k: usize, c: usize| f32::from_le_bytes(t[k][4 * (4 * d.position_row as usize + c)..][..4].try_into().expect("4"));
+            (at(1, 0) - at(0, 0)) * (at(2, 1) - at(0, 1)) < (at(1, 1) - at(0, 1)) * (at(2, 0) - at(0, 0))
+        })
+        .collect();
     let ids: Vec<u32> = (0..items.len() as u32).collect();
     let quads = if native.wave64 { 16 } else { 8 };
     let place = |id: u32| (id % SIDE, id / SIDE);
@@ -4031,6 +4103,10 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
                     Input::Position(1) => lanes(&|id, k| (((place(id).1 & !1) + (k >> 1)) as f32 + 0.5).to_bits()),
                     Input::Position(2) => lanes(&|id, _| item(id, 2)),
                     Input::Position(3) => lanes(&|_, _| 1f32.to_bits()),
+                    // Facing the front: a float above 0, as the console tests it (not 0 as an
+                    // integer, or above 0 as a float), whose bits the world does not say, other in
+                    // the second run; the back 0.
+                    Input::FrontFace => lanes(&|id, _| if fronts[id as usize] { 0x3F80_0000 | rest >> 9 } else { 0 }),
                     _ => continue,
                 }));
             }
@@ -6084,6 +6160,33 @@ pub(crate) mod tests {
         assert!(matches!(host(other), Verdict::Differs { total: 1, .. }));
     }
 
+    /// A narrowing toward zero of a value an approximate result a unit off moved is narrowed:
+    /// smh_pose CS_UpdatePosePosition's halves of a lerp whose factor `v_rcp_iflag_f32` makes
+    /// come a step under the reference's narrowed ones on the RX 7900 XTX. v3 = fma(rcp(s0),
+    /// s1, -1) narrowed, to dword 0's high half: to nearest even and toward zero 0x193A, the
+    /// reciprocal a unit down and toward zero 0x1939.
+    #[test]
+    fn a_narrowing_of_an_approximate_result_a_unit_off_is_narrowed() {
+        use crate::interp::tests::{v, vop1, vop2, vop3};
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(vop1("v_rcp_f32", 1, 0));
+        code.extend(vop3("v_fma_f32", 2, [v(1), 1, 243]));
+        code.extend([vop1("v_cvt_f16_f32", 3, v(2)), vop2("v_lshlrev_b32", 3, 144, 3), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(3, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[..2].copy_from_slice(&[0x3FD9_999A, 0x3FDA_27C5]);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let dword = |b: &[Arc<Vec<u8>>]| u32::from_le_bytes(b[uav][..4].try_into().unwrap());
+        assert_eq!(dword(&c.buffers), 0x193A_0000);
+        let mut host = owned(&c.buffers);
+        host[uav][..4].copy_from_slice(&0x1939_0000u32.to_le_bytes());
+        let runs = vec![(w, Ok(c))];
+        let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(v, Verdict::Narrowed { dwords: 1, .. }), "{v:?}");
+    }
+
     #[test]
     fn a_narrowing_of_an_f16_value_a_step_toward_zero_is_narrowed_and_of_any_other_value_differs() {
         // v3 = s0 narrowed to f16 to dword 0, v4 = s1's to dword 1. s0 is the
@@ -7147,6 +7250,54 @@ pub(crate) mod tests {
         assert!(read(&[heap]).heap_within(&read(&[heap, BUFFER_ADDRESS])));
     }
 
+    /// A load that a scalar offset takes past its buffer into the next faults on the reference,
+    /// as one past its end does (the console's range check leaves the offset out, and the host
+    /// reads 0 there): f4964435 CS_DefragHeap_DefragPrepass's world 1010 read the next buffer.
+    #[test]
+    fn a_load_a_scalar_offset_takes_into_another_buffer_faults() {
+        let mut load = mubuf(0x0C, 0, 0, 8, false, 0);
+        load[1] &= 0x00FF_FFFF;
+        let mut code = Vec::from(s_load_dwordx4(8, 4));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(load);
+        code.push(S_WAITCNT_VM0);
+        code.extend(buffer_store_dword(0, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let next = w.buffers[uav].address + BUFFER_SPACING;
+        if !w.buffers.iter().any(|b| b.address == next) {
+            w.buffers.push(Buffer { address: next, bytes: vec![0; 64].into(), label: String::new(), image: None });
+        }
+        for (offset, faults) in [(0, false), (BUFFER_SPACING as u32, true)] {
+            w.constants[0].1[0] = offset;
+            assert_eq!(run_console(&native, &w).is_err(), faults, "an offset of {offset:#x}");
+        }
+    }
+
+    /// A copy may read a descriptor the world made that the world it copies did not, through
+    /// the address of its table (06cf47db CS_Emit_Static_Sphere's emitting reads table entries
+    /// the branch of the world it copies did not), not as an index past the heap's views.
+    #[test]
+    fn a_copy_reads_a_descriptor_the_world_made_through_the_address_of_its_table() {
+        let run = |heap: bool, w: &dyn Fn(&mut World)| {
+            let native = sum_program_with(false, heap);
+            let shape = shape(&native, &translated(&native)).expect("shape");
+            let mut world = world(&native, &shape, 1);
+            w(&mut world);
+            let t = took(&native, &shape, &world).expect("took");
+            (t, world.tables[0].address)
+        };
+        let (t, table) = run(false, &|_| {});
+        assert!(t.read.contains(&(table + 32)) && Took::default().heap_within(&t));
+        let (t, table) = run(true, &|w| {
+            let view = w.tables[0].entries[0];
+            w.tables[0].entries.push(view);
+            w.constants[0].1[2] = (HEAP_BYTES / 32 + 1) as u32;
+        });
+        assert!(t.read.contains(&(table + 32)) && !Took::default().heap_within(&t));
+    }
+
     #[test]
     fn a_heap_index_constant_is_an_offset() {
         let native = sum_program_with(false, true);
@@ -7510,9 +7661,10 @@ pub(crate) mod tests {
     #[test]
     fn a_dword_a_wave_stores_by_what_its_groups_first_stored_is_raced() {
         // As in 068c90ba CS_ComputeStickyLips.
+        // (and its 5 at dword 128: a lane that found another wave's store stores what it will)
         let (raced, bytes, uav) = wave_race(2, 0);
         assert_eq!(bytes[33 * 4..34 * 4], 5u32.to_le_bytes());
-        assert_eq!(raced, (33..65).map(|i| (uav, i)).collect::<Vec<_>>());
+        assert_eq!(raced, (33..65).chain([128]).map(|i| (uav, i)).collect::<Vec<_>>());
     }
 
     #[test]
@@ -7521,7 +7673,61 @@ pub(crate) mod tests {
         // wave 0 does last to first; rotated (1, 2, 0), wave 2 still does.
         let (raced, bytes, uav) = wave_race(3, 1);
         assert_eq!(bytes[65 * 4..66 * 4], 5u32.to_le_bytes());
-        assert_eq!(raced, (1..33).chain(65..97).map(|i| (uav, i)).collect::<Vec<_>>());
+        assert_eq!(raced, (1..33).chain(65..97).chain([128, 384]).map(|i| (uav, i)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_dword_a_wave_stores_by_what_another_stored_with_no_barrier_between_is_raced() {
+        // Each lane of two waves of 32 stores the sum of dwords 0 and 1 at dword 2 + its id,
+        // then stores them back swapped. In either order the second wave finds both swapped,
+        // the same sum, but at once it may find one swapped and not the other: as in da1656ad
+        // smh_pose CS_UpdatePosePosition, whose second wave reads records that its first's
+        // stores cross in a world.
+        use crate::interp::tests::vop2;
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(mubuf(BUFFER_LOAD_DWORD, 1, 0, 8, false, 0));
+        code.extend(mubuf(BUFFER_LOAD_DWORD, 2, 0, 8, false, 4));
+        code.extend([S_WAITCNT_VM0, vop2("v_lshlrev_b32", 3, 130, 0), vop2("v_add_nc_u32", 4, 256 + 1, 2)]);
+        let mut sum = mubuf(0x1C, 4, 3, 8, false, 8);
+        sum[0] |= 1 << 12; // offen
+        code.extend(sum);
+        code.extend(buffer_store_dword(2, 8, 0));
+        code.extend(buffer_store_dword(1, 8, 4));
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] });
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.groups = [1, 1, 1];
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        assert_ne!(c.buffers[uav][..4], c.buffers[uav][4..8]);
+        assert_eq!(c.raced, (0..66).map(|i| (uav, i)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_dword_a_wave_stores_by_what_another_stored_before_a_barrier_is_not_raced() {
+        // Each lane of two waves of 32 stores its id at dword 1 + it, then past a barrier
+        // the other wave's lane's at dword 65 + its own.
+        use crate::interp::tests::{sopp, vop2, LIT};
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([S_WAITCNT_LGKM0, vop2("v_lshlrev_b32", 3, 130, 0), vop2("v_xor_b32", 4, LIT, 3), 128]);
+        let offen = |mut m: [u32; 2]| {
+            m[0] |= 1 << 12;
+            m
+        };
+        code.extend(offen(mubuf(0x1C, 0, 3, 8, false, 4)));
+        code.extend([S_WAITCNT_VM0, sopp("s_barrier", 0)]);
+        code.extend(offen(mubuf(BUFFER_LOAD_DWORD, 1, 4, 8, false, 4)));
+        code.push(S_WAITCNT_VM0);
+        code.extend(offen(mubuf(0x1C, 1, 3, 8, false, 260)));
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] });
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.groups = [1, 1, 1];
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        assert_eq!(c.buffers[uav][65 * 4..66 * 4], 32u32.to_le_bytes());
+        assert_eq!(c.raced, []);
     }
 
     #[test]
@@ -7922,9 +8128,13 @@ pub(crate) mod tests {
         code.extend([vop2("v_add_f32", 4, LIT, 2), (-2.5f32).to_bits()]);
         code.extend([vop2("v_mul_f32", c, v(2), 3), vop2("v_mul_f32", c, LIT, c), (1.0f32 / 32.0).to_bits()]);
         code.extend([vop2("v_mul_f32", c + 1, v(3), 3), vop2("v_mul_f32", c + 1, LIT, c + 1), (1.0f32 / 64.0).to_bits()]);
-        // image_sample v[8:11], v[4:5], s[8:15], s[20:23] dmask 0xF 2D.
-        let o = opcode(Encoding::Mimg, op);
-        code.extend([0xF000_0000 | o >> 7 & 1 | (o & 0x7F) << 18 | 0xF << 8 | 1 << 3, 4 | 8 << 8 | 2 << 16 | 5 << 21]);
+        // image_sample v[8:11], v[4:5], s[8:15], s[20:23] dmask 0xF 2D (a level, dmask 0x3,
+        // then v10 and v11 0).
+        let (o, dmask) = (opcode(Encoding::Mimg, op), if op == "image_get_lod" { 0x3 } else { 0xF });
+        code.extend([0xF000_0000 | o >> 7 & 1 | (o & 0x7F) << 18 | dmask << 8 | 1 << 3, 4 | 8 << 8 | 2 << 16 | 5 << 21]);
+        if dmask == 0x3 {
+            code.extend([crate::interp::tests::vop1("v_mov_b32", 10, 128), crate::interp::tests::vop1("v_mov_b32", 11, 128)]);
+        }
         // s_mov_b32 exec_lo, s30; exp mrt0 v8, v9, v10, v11 done vm.
         code.extend([S_WAITCNT_VM0, sop1("s_mov_b32", 126, 30)]);
         let [e0, e1] = exp(0, 0xF, true, [8, 9, 10, 11]);
@@ -7949,7 +8159,7 @@ pub(crate) mod tests {
     /// compute program's (its translation's by the gradients of its quads'
     /// lanes) are the reference's to the bit, none of them approximate; a
     /// pixel program's biased (its derivatives scaled), within the filtering
-    /// tolerance.
+    /// tolerance; a pixel program's level of detail (`image_get_lod`) to the bit.
     #[cfg(windows)]
     #[test]
     fn implicit_samples_through_the_hosts_sampler_are_the_translations_to_the_bit() {
@@ -7969,6 +8179,8 @@ pub(crate) mod tests {
         let d = drawn.draw.as_ref().unwrap();
         let biased = sampling_program("image_sample_b");
         let tilted = pixel_shape(&biased);
+        let levels = sampling_program("image_get_lod");
+        let leveled = pixel_shape(&levels);
         let compute = image_program("image_sample");
         let seeds: Vec<u64> = (1..=6).chain([1 | LEVELS, 2 | LEVELS]).collect();
         for (warp, h) in &hosts {
@@ -7981,6 +8193,9 @@ pub(crate) mod tests {
             let on = |w: &World| Ok(vec![host::run_with(h, &biased.1, &host::pipeline(h, &biased.1, Some(d))?, w)?]);
             let v = judge(&seeds, |seed| world(&biased.0, &tilted, seed), |w| run_pixel(&biased.0, d, w), on, tilted.tolerance());
             assert!(matches!(v, Verdict::Equal { dropped: 0, console, .. } if console > all / 2), "biased: {v:?}");
+            let on = |w: &World| Ok(vec![host::run_with(h, &levels.1, &host::pipeline(h, &levels.1, Some(d))?, w)?]);
+            let v = judge(&seeds, |seed| world(&levels.0, &leveled, seed), |w| run_pixel(&levels.0, d, w), on, Tolerance::default());
+            assert!(matches!(v, Verdict::Equal { dropped: 0, approximate: 0, console, .. } if console > all / 2), "levels: {v:?}");
             // A compute program's samples at level 0 likewise.
             let level0 = image_program("image_sample_lz");
             let lz = shape(&level0, &translated(&level0)).unwrap();
@@ -9516,8 +9731,9 @@ pub(crate) mod tests {
 
     /// What [`pixel_program`] is made with: `v_add_f32` in place of the
     /// `v_mul_f32` of target 0's w, its z the barycentric weight i, a
-    /// register nothing loads, or the y of the wave's first lane in EXEC
-    /// (`v_readfirstlane_b32`; translated as `Right`).
+    /// register nothing loads, the y of the wave's first lane in EXEC
+    /// (`v_readfirstlane_b32`; translated as `Right`), or its z where the
+    /// pixel faces the front (v4 not 0) and 1 / a.y where not.
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum Pixel {
         Right,
@@ -9526,6 +9742,7 @@ pub(crate) mod tests {
         Weight,
         Unloaded,
         First,
+        Front,
     }
 
     /// A pixel program (the program, its translation) of attributes a (two
@@ -9542,6 +9759,10 @@ pub(crate) mod tests {
         let interp = |name: &str, dst: u32, attr: u32, chan: u32, src: u32| 0xC800_0000 | dst << 18 | op(Encoding::Vintrp, name) << 16 | attr << 10 | chan << 8 | src;
         let both = |dst: u32, chan: u32| [interp("v_interp_p1_f32", dst, 0, chan, 0), interp("v_interp_p2_f32", dst, 0, chan, 1)];
         let mut words = vec![0xBEFC_0300]; // s_mov_b32 m0, s0
+        if variant == Pixel::Front {
+            // v_cmp_ne_u32 vcc, 0, v4
+            words.push(0x7C00_0000 | op(Encoding::Vopc, "v_cmp_ne_u32") << 17 | 4 << 9 | 128);
+        }
         words.extend(both(4, 0));
         words.extend(both(5, 1));
         words.extend([interp("v_interp_mov_f32", 6, 1, 0, 2), vop1("v_cvt_f32_u32", 7, v(6))]);
@@ -9557,6 +9778,9 @@ pub(crate) mod tests {
         });
         if variant == Pixel::First {
             words.push(vop1("v_mov_b32", 10, 1));
+        }
+        if variant == Pixel::Front {
+            words.push(vop2("v_cndmask_b32", 10, v(9), 10));
         }
         words.push(vop2(if variant == Pixel::Planted { "v_add_f32" } else { "v_mul_f32" }, 11, v(3), 4));
         // v_cmp_gt_f32 vcc, 0, v4; s_andn2_b32 exec_lo, exec_lo, vcc_lo.
@@ -9576,7 +9800,9 @@ pub(crate) mod tests {
             usage: 0,
             half: false,
         };
-        let isg1 = container::signature(&[element("A", 0, 9, 0, 2), element("B", 0, 5, 1, 1), element("SV_Position", 3, 9, 2, 4)], true);
+        let mut inputs = vec![element("A", 0, 9, 0, 2), element("B", 0, 5, 1, 1), element("SV_Position", 3, 9, 2, 4)];
+        inputs.extend((variant == Pixel::Front).then(|| element("SV_IsFrontFace", 13, 1, 3, 1)));
+        let isg1 = container::signature(&inputs, true);
         let osg1 = container::signature(&[element("SV_Target", 16, 9, 0, 4)], false);
         let bytes = container::build(&[(b"ISG1", &isg1), (b"OSG1", &osg1)]);
         let input = |attr, row, flat| PsInput { usage: Usage::Generic, row, mask: 0xF, attr, flat, fp16: false, pack2: false, row2: row };
@@ -9586,8 +9812,8 @@ pub(crate) mod tests {
             vgprs: 32,
             layout: vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 8, slot: 0 }],
             used: Vec::new(),
-            // Perspective-centre i and j, then the pixel's x and y.
-            io: StageIo::Ps { inputs: vec![input(0, 0, false), input(1, 1, true)], input_addr: 0x302, db_shader_control: 0, patches: Vec::new() },
+            // Perspective-centre i and j, then the pixel's x and y (and whether it faces the front).
+            io: StageIo::Ps { inputs: vec![input(0, 0, false), input(1, 1, true)], input_addr: 0x302 | u32::from(variant == Pixel::Front) << 12, db_shader_control: 0, patches: Vec::new() },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let shader = if variant == Pixel::First { pixel_program(Pixel::Right).1 } else { translated_in(&shaders::Container::parse(&bytes).expect("container"), &native) };
@@ -9856,6 +10082,72 @@ pub(crate) mod tests {
             let c = run_pixel(native, shape.draw.as_ref().unwrap(), &w).unwrap();
             let written = w.buffers[stream].bytes.chunks(16).zip(c.buffers[stream].chunks(16)).filter(|(a, b)| a != b).count();
             assert_eq!(written, pixels_by_hand(&w, true).1);
+        }
+    }
+
+    /// Whether each pixel's triangle in `w` is clockwise on the target.
+    fn clockwise(w: &World, d: &Draw) -> Vec<bool> {
+        let drawn = w.drawn.unwrap();
+        let corners: Vec<&[u8]> = w.buffers[drawn.vertices].bytes.chunks(drawn.stride as usize).collect();
+        let at = |v: &[u8], c: usize| f32::from_le_bytes(v[4 * (4 * d.position_row as usize + c)..][..4].try_into().unwrap());
+        // (on the target, y down)
+        corners.chunks(3).map(|t| (at(t[1], 0) - at(t[0], 0)) * (at(t[0], 1) - at(t[2], 1)) > (at(t[0], 1) - at(t[1], 1)) * (at(t[2], 0) - at(t[0], 0))).collect()
+    }
+
+    /// A pixel faces the front, or where the program reads whether it does either way: what
+    /// hangs on which is the reference's (z what [`Pixel::Right`] makes it at the front, 1 / a.y
+    /// at the back), but what hangs on the bits of the front's, which the world does not say,
+    /// is not. A world of a program that does not read it has only the front.
+    #[test]
+    fn a_pixel_faces_either_way_and_the_fronts_bits_are_unsaid() {
+        use crate::interp::tests::{v, vop1, vop2};
+        let right = pixel_program(Pixel::Right);
+        let rights = pixel_shape(&right);
+        let mut program = pixel_program(Pixel::Front);
+        let shape = pixel_shape(&program);
+        let d = shape.draw.as_ref().unwrap();
+        let mut back = 0;
+        for seed in 1..=2 {
+            assert!(clockwise(&world(&right.0, &rights, seed), d).iter().all(|&c| c));
+            let w = world(&program.0, &shape, seed);
+            let c = run_pixel(&program.0, d, &w).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let mut by_hand = pixels_by_hand(&w, true).0;
+            for (p, front) in clockwise(&w, d).into_iter().enumerate() {
+                if !front && by_hand[16 * p..][..4] != CLEARED.to_bits().to_le_bytes() {
+                    back += 1;
+                    by_hand.copy_within(16 * p + 4..16 * p + 8, 16 * p + 8);
+                }
+            }
+            assert_eq!(*c.buffers[w.drawn.unwrap().stream], by_hand, "seed {seed}");
+        }
+        assert!(back > 8, "{back} kept pixels at the back");
+        // z the bits of v4 (in place of v_cmp_ne_u32 vcc, 0, v4).
+        let mut words: Vec<u32> = program.0.code.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        words[1] = vop1("v_mov_b32", 20, v(4));
+        let last = words.iter().rposition(|&w| w == vop2("v_cndmask_b32", 10, v(9), 10)).unwrap();
+        words[last] = vop1("v_mov_b32", 10, v(20));
+        program.0.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let w = world(&program.0, &shape, 1);
+        let e = run_pixel(&program.0, d, &w).unwrap_err();
+        assert!(e.starts_with("interpreter unsupported: a result that depends on a register nothing loads"), "{e}");
+    }
+
+    /// [`Pixel::Front`] on WARP, then the card, is the reference's.
+    #[cfg(windows)]
+    #[test]
+    fn a_pixel_facing_the_front_on_a_host_is_the_references() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hosts: Vec<_> = [true, false].into_iter().filter_map(|warp| shaders::emit::host::adapter(warp).ok()).collect();
+        assert!(!hosts.is_empty(), "no SM 6.6 device");
+        let program = pixel_program(Pixel::Front);
+        let shape = pixel_shape(&program);
+        let d = shape.draw.as_ref().unwrap();
+        for h in &hosts {
+            let on = |w: &World| Ok(vec![host::run_with(h, &program.1, &host::pipeline(h, &program.1, Some(d))?, w)?]);
+            match judge(&[1, 2], |seed| world(&program.0, &shape, seed), |w| run_pixel(&program.0, d, w), on, Tolerance::default()) {
+                Verdict::Equal { seeds: 2, dropped: 0, .. } | Verdict::Unfused { seeds: 2, dropped: 0, .. } => {}
+                v => panic!("{v:?}"),
+            }
         }
     }
 

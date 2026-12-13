@@ -453,3 +453,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         crate::cardmem::line(&a, kept)
     );
 }
+
+pub(crate) mod trace;
+
+#[cfg(test)]
+mod bench;

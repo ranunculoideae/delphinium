@@ -630,70 +630,8 @@ pub fn stub_ps() -> HostShader {
     stub(true, vec![target], false)
 }
 
-/// A compute shader of 64 threads a group that samples with gradients
-/// (`SampleGrad`) the texture of DXIL resource kind `kind` (1 1D, 2 2D, 4 3D,
-/// 6 1D array, 7 2D array) at view heap index 0 with the sampler at sampler
-/// heap index 0: thread t takes 12 floats at byte 48t of the raw view at
-/// index 1 (the coordinates, x, y, then z or the slice; their gradients
-/// across x, then across y; 3 unused, each kept to what the kind has) and
-/// writes the four channels to byte 16t of the raw view at index 2.
-pub fn sample_grad_cs(kind: u8) -> HostShader {
-    use super::bitcode::{Attr, Bin, Cast, Term};
-    let mut s = super::shader::Shader::new(false);
-    s.threads = Some([64, 1, 1]);
-    s.flags |= super::shader::flags::RAW_BUFFERS;
-    let b = s.entry;
-    let (i32t, f32t) = (s.t.i32, s.t.f32);
-    let (coords, spatial) = match kind {
-        1 => (1, 1),
-        2 | 6 => (2, 1 + usize::from(kind == 2)),
-        _ => (3, 2 + usize::from(kind == 4)),
-    };
-    let (at0, at1, at2) = (s.m.i32(0), s.m.i32(1), s.m.i32(2));
-    let texture = s.heap_handle(b, at0, false, false, (u32::from(kind), 0x409));
-    let sampler = s.heap_handle(b, at0, true, false, (14, 0));
-    let input = s.heap_handle(b, at1, false, false, (11, 0));
-    let output = s.heap_handle(b, at2, false, false, (11 | 0x1000, 0));
-    let t = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[at0]);
-    let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-    let (iu, fu, mask, align) = (s.m.undef(i32t), s.m.undef(f32t), s.m.i8(0xF), s.m.i32(4));
-    let mut floats = Vec::new();
-    for k in 0..3 {
-        let stride = s.m.i32(48);
-        let at = s.m.bin(b, Bin::Mul, t, stride);
-        let off = s.m.i32(16 * k);
-        let at = s.m.bin(b, Bin::Add, at, off);
-        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[input, at, iu, mask, align]);
-        for c in 0..4 {
-            let x = s.m.extract(b, r, c);
-            floats.push(s.m.cast(b, Cast::Bitcast, x, f32t));
-        }
-    }
-    let mut args = vec![texture, sampler];
-    args.extend((0..4).map(|k| if k < coords { floats[k] } else { fu }));
-    args.extend([iu; 3]);
-    for at in [3, 6] {
-        args.extend((0..3).map(|k| if k < spatial { floats[at + k] } else { fu }));
-    }
-    args.push(fu);
-    let res_ret = s.t.res_ret;
-    let r = s.op(b, "sampleGrad.f32", Attr::ReadOnly, res_ret, 63, &args);
-    let sixteen = s.m.i32(16);
-    let at = s.m.bin(b, Bin::Mul, t, sixteen);
-    let mut store = vec![output, at, iu];
-    for c in 0..4 {
-        let x = s.m.extract(b, r, c);
-        store.push(s.m.cast(b, Cast::Bitcast, x, i32t));
-    }
-    store.extend([mask, align]);
-    let void = s.t.void;
-    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &store);
-    s.m.terminate(b, Term::Ret);
-    HostShader { stage: crate::native::HwStage::Cs, ..stub_shader(s.finish()) }
-}
-
 /// A [`HostShader`] of `dxil` that binds nothing of its own.
-fn stub_shader(dxil: Vec<u8>) -> HostShader {
+pub fn stub_shader(dxil: Vec<u8>) -> HostShader {
     HostShader {
         stage: crate::native::HwStage::Vs,
         dxil,

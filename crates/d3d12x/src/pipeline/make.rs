@@ -515,6 +515,10 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn dispositions() -> [u64; 3] {
+    [&KEPT_FOR_DRAWS, &KEPT_COMPUTE, &RELEASED].map(|n| n.load(Ordering::Relaxed))
+}
+
 /// Signalled whenever a worker has made a pipeline and at least one thread is waiting.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);

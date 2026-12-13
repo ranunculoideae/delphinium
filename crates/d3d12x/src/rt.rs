@@ -214,6 +214,7 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
+    crate::hostmem::trace::event(host, "before DXR setup");
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
     let size = POOL_MB << 20;
@@ -231,6 +232,7 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
+    crate::hostmem::trace::event(host, "after DXR setup");
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -5045,3 +5047,8 @@ mod live_parts_tests {
 
 #[cfg(test)]
 mod bleed_tests;
+
+#[cfg(test)]
+pub(crate) fn benchmark_ready() -> impl Sized {
+    make_ready().expect("DXR setup")
+}

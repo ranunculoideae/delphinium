@@ -438,3 +438,20 @@ pub(crate) fn report(frames: f64) -> String {
 mod tests {
 
 }
+
+#[cfg(test)]
+pub(crate) fn benchmark_context() -> Context {
+    let lib = ffx::Library::Amd;
+    prepare(lib).expect("set DELPHINIUM_FSR_PATH to the FSR runtime folder");
+    let desc = CreateUpscale {
+        header: Header::new(ffx::CREATE_UPSCALE),
+        flags: AUTO_EXPOSURE,
+        max_render: [3440, 1440],
+        max_upscale: [3440, 1440],
+        message: None,
+    };
+    let (ctx, result) = create(lib, (&raw const desc).cast());
+    assert_eq!(result, ffx::OK);
+    println!("provider {:?}", version(lib));
+    ctx
+}

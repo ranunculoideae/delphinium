@@ -958,8 +958,11 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+#[cfg(test)]
+pub(crate) use created::{GraphicsStates, ListedShaders, visit_listed};
 pub(crate) mod host;
 mod make;
+pub(crate) use make::dispositions;
 mod manifest;
 pub(crate) mod samplers;
 

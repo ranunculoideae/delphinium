@@ -1,10 +1,11 @@
 //! The host GPU's sampler as the reference's: an `image_sample` with
-//! implicit derivatives, which the reference leaves to its caller
+//! implicit derivatives (and an `image_get_lod`'s level of detail, by
+//! `CalculateLevelOfDetail`), which the reference leaves to its caller
 //! ([`interp::Memory::sample`]), and an `image_sample_lz`, whose filtering
 //! it takes within 2^-7 (derivatives 0: level 0), sampled with the
 //! derivatives the reference
 //! takes from each lane's quad by a compute shader of `SampleGrad`
-//! ([`shaders::emit::host::sample_grad_cs`]) on the device the translation
+//! ([`sample_grad_cs`]) on the device the translation
 //! runs on (WARP for the WARP run, the card for the card's), its texture and
 //! sampler bound as [`diff::host::run_with`] binds the world's for the
 //! translation. A process has one such sampler at a time ([`set`]); without
@@ -59,6 +60,7 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
     *asked += 1;
     let mut h = blake3::Hasher::new();
     let words = interp::encode_image_descriptor(&s.image).into_iter().chain(interp::encode_sampler_descriptor(&s.sampler));
+    h.update(&[u8::from(s.lod)]);
     let floats = s.lanes.iter().flat_map(|l| l.at.into_iter().chain(l.dx).chain(l.dy)).map(f32::to_bits);
     for w in words.chain(floats) {
         h.update(&w.to_le_bytes());
@@ -78,6 +80,96 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
     Some(v)
 }
 
+/// A compute shader of 64 threads a group that samples with gradients
+/// (`SampleGrad`) the texture of DXIL resource kind `kind` (1 1D, 2 2D, 4 3D,
+/// 6 1D array, 7 2D array) at view heap index 0 with the sampler at sampler
+/// heap index 0: thread t takes 12 floats at byte 48t of the raw view at
+/// index 1 (the coordinates, x, y, then z or the slice; their gradients
+/// across x, then across y; 3 unused, each kept to what the kind has) and
+/// writes the four channels to byte 16t of the raw view at index 2.
+///
+/// With `lod`, in place of sampling, the level of detail of those gradients
+/// (`CalculateLevelOfDetail`): clamped, then not, in the first two channels.
+/// Thread t is then quad lane t % 4 of lane t / 4, at 0 in the top left
+/// (the derivatives alone set the level), the gradient across x in the top
+/// right, across y in the bottom left, and their sum in the bottom right.
+#[cfg(windows)]
+fn sample_grad_cs(kind: u8, lod: bool) -> shaders::emit::HostShader {
+    use shaders::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
+    use shaders::emit::shader::{Shader, flags};
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    s.flags |= flags::RAW_BUFFERS;
+    let b = s.entry;
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let (coords, spatial) = match kind {
+        1 => (1, 1),
+        2 | 6 => (2, 1 + usize::from(kind == 2)),
+        _ => (3, 2 + usize::from(kind == 4)),
+    };
+    let (at0, at1, at2) = (s.m.i32(0), s.m.i32(1), s.m.i32(2));
+    let texture = s.heap_handle(b, at0, false, false, (u32::from(kind), 0x409));
+    let sampler = s.heap_handle(b, at0, true, false, (14, 0));
+    let input = s.heap_handle(b, at1, false, false, (11, 0));
+    let output = s.heap_handle(b, at2, false, false, (11 | 0x1000, 0));
+    let thread = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[at0]);
+    let two = s.m.i32(2);
+    let t = if lod { s.m.bin(b, Bin::LShr, thread, two) } else { thread };
+    let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+    let (iu, fu, mask, align) = (s.m.undef(i32t), s.m.undef(f32t), s.m.i8(0xF), s.m.i32(4));
+    let mut floats = Vec::new();
+    for k in 0..3 {
+        let stride = s.m.i32(48);
+        let at = s.m.bin(b, Bin::Mul, t, stride);
+        let off = s.m.i32(16 * k);
+        let at = s.m.bin(b, Bin::Add, at, off);
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[input, at, iu, mask, align]);
+        for c in 0..4 {
+            let x = s.m.extract(b, r, c);
+            floats.push(s.m.cast(b, Cast::Bitcast, x, f32t));
+        }
+    }
+    let sixteen = s.m.i32(16);
+    let at = s.m.bin(b, Bin::Mul, thread, sixteen);
+    let mut store = vec![output, at, iu];
+    if lod {
+        let (zero, one, three, fzero) = (s.m.i32(0), s.m.i32(1), s.m.i32(3), s.m.f32(0));
+        let j = s.m.bin(b, Bin::And, thread, three);
+        let across = |s: &mut Shader, bit: V, from: usize| -> Vec<V> {
+            let set = s.m.bin(b, Bin::And, j, bit);
+            let on = s.m.cmp(b, pred::NE, set, zero);
+            (0..3).map(|k| s.m.select(b, on, floats[from + k], fzero)).collect()
+        };
+        let (x, y) = (across(&mut s, one, 3), across(&mut s, two, 6));
+        let c: Vec<V> = (0..3).map(|k| if k < spatial { s.m.bin(b, Bin::Add, x[k], y[k]) } else { fu }).collect();
+        for clamped in [true, false] {
+            let clamped = s.m.bool(clamped);
+            let l = s.op(b, "calculateLOD.f32", Attr::ReadOnly, f32t, 81, &[texture, sampler, c[0], c[1], c[2], clamped]);
+            store.push(s.m.cast(b, Cast::Bitcast, l, i32t));
+        }
+        store.extend([s.m.i32(0); 2]);
+    } else {
+        let mut args = vec![texture, sampler];
+        args.extend((0..4).map(|k| if k < coords { floats[k] } else { fu }));
+        args.extend([iu; 3]);
+        for at in [3, 6] {
+            args.extend((0..3).map(|k| if k < spatial { floats[at + k] } else { fu }));
+        }
+        args.push(fu);
+        let res_ret = s.t.res_ret;
+        let r = s.op(b, "sampleGrad.f32", Attr::ReadOnly, res_ret, 63, &args);
+        for c in 0..4 {
+            let x = s.m.extract(b, r, c);
+            store.push(s.m.cast(b, Cast::Bitcast, x, i32t));
+        }
+    }
+    store.extend([mask, align]);
+    let void = s.t.void;
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &store);
+    s.m.terminate(b, Term::Ret);
+    shaders::emit::HostShader { stage: shaders::native::HwStage::Cs, ..shaders::emit::host::stub_shader(s.finish()) }
+}
+
 /// The devices of [`on`] and their pipelines, by kind of image, made when
 /// first asked and kept for the process: a device made for each program
 /// grows the process by what the driver keeps of it.
@@ -87,7 +179,8 @@ type Devices = Vec<(bool, shaders::emit::host::Host, HashMap<u8, (shaders::emit:
 static DEVICES: Mutex<Devices> = Mutex::new(Vec::new());
 
 /// The sampler of WARP, or of the card: each [`interp::Sample`] one
-/// dispatch of [`shaders::emit::host::sample_grad_cs`] (a thread a lane),
+/// dispatch of [`sample_grad_cs`] (a thread a lane, a quad
+/// a lane for a level of detail),
 /// in a world of the image (its T# the sample's, viewed whole), the lanes'
 /// coordinates and gradients, and the sampler (the sample's S#, at index
 /// 0). The device is made when first asked ([`DEVICES`]).
@@ -116,17 +209,18 @@ pub fn on(warp: bool) -> Sampler {
         if (d.base_level, d.last_level, d.base_array, d.min_lod) != (0, d.max_mip, 0, 0) || image.len() != size {
             return Err("a T# not of a world's image, whole".to_owned());
         }
-        let (shader, pipeline) = match pipelines.entry(kind) {
+        let (shader, pipeline) = match pipelines.entry(kind | u8::from(s.lod) << 7) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let shader = shaders::emit::host::sample_grad_cs(kind);
+                let shader = sample_grad_cs(kind, s.lod);
                 let pipeline = host::pipeline(host, &shader, None)?;
                 e.insert((shader, pipeline))
             }
         };
-        let groups = s.lanes.len().div_ceil(64);
+        let threads = if s.lod { 4 } else { 1 };
+        let groups = (threads * s.lanes.len()).div_ceil(64);
         let mut input: Vec<u8> = s.lanes.iter().flat_map(|l| l.at.into_iter().chain(l.dx).chain(l.dy).chain([0.0; 3])).flat_map(f32::to_le_bytes).collect();
-        input.resize(groups * 64 * 48, 0);
+        input.resize(groups * 64 * 48 / threads, 0);
         let buffer = |k: u64, bytes: Vec<u8>| Buffer { address: BUFFER_ADDRESS + (k << 24), bytes: bytes.into(), label: String::new(), image: None };
         let texture = ImageUse { dim, floats: true, integers: false, filtered: true, compare: false, atomic: false, channels: 1, other: None };
         let w = World {
@@ -151,7 +245,7 @@ pub fn on(warp: bool) -> Sampler {
         };
         let out = host::run_with(host, shader, pipeline, &w)?;
         let float = |b: &[u8]| f32::from_le_bytes(b.try_into().expect("4 bytes"));
-        Ok(out[2].chunks(16).take(s.lanes.len()).map(|c| [0, 1, 2, 3].map(|k| float(&c[4 * k..4 * k + 4]))).collect())
+        Ok(out[2].chunks(16).step_by(threads).take(s.lanes.len()).map(|c| [0, 1, 2, 3].map(|k| float(&c[4 * k..4 * k + 4]))).collect())
     })
 }
 

@@ -78,7 +78,8 @@
 //!   picks (`DST_SEL` that same channel), unfiltered, in `Gather`'s order
 //!   (u0, v1), (u1, v1), (u1, v0), (u0, v0); 2D and 2D arrays (Table 43).
 //! - `image_sample` (implicit derivatives) is not modelled here: the level
-//!   of detail and the filtering are the hardware's own. It is asked of
+//!   of detail and the filtering are the hardware's own (and `image_get_lod`'s
+//!   level). It is asked of
 //!   [`Memory::sample`](super::Memory::sample) ([`Sample`]), with each
 //!   lane's derivatives as the texture unit takes them from its quad: lanes
 //!   4q..4q+3 are a quad, lane k of it column k & 1 and row k >> 1 (ISA
@@ -293,7 +294,7 @@ impl Machine {
             "image_sample_l" => (true, false, false),
             "image_sample_c_lz" => (false, true, false),
             "image_gather4_lz" => (false, false, true),
-            "image_sample" | "image_sample_d" | "image_sample_b" if !offset => return self.implicit(w, name, f, mem),
+            "image_sample" | "image_sample_d" | "image_sample_b" | "image_get_lod" if !offset => return self.implicit(w, name, f, mem),
             _ => return unsupported(name),
         };
         let n = dmask.count_ones();
@@ -317,7 +318,9 @@ impl Machine {
         if self.probe {
             return Ok(());
         }
-        let d = self.view(w, name, rsrc, *r128, *dim)?;
+        let Some(d) = self.view(w, name, rsrc, *r128, *dim)? else {
+            return self.null_image(w, vdata, if gather { 4 } else { n as usize }, *d16);
+        };
         let words = self.sgprs(w, sampler)?;
         let s = decode_sampler_descriptor(words[..4].try_into().expect("an S# of 4 dwords"))
             .map_err(|e| Stop::Unsupported(format!("{name} through {e}")))?;
@@ -376,7 +379,7 @@ impl Machine {
         } else {
             let at = |c: &Vec<f64>| std::array::from_fn(|k| c.get(k).map_or(0.0, |&x| x as f32));
             let lanes = coords.iter().map(|c| SampleLane { at: at(c), ..SampleLane::default() }).collect();
-            mem.inner.sample(&Sample { image: d, sampler: s, lanes }).and_then(Result::ok).filter(|v| v.len() == active.len())
+            mem.inner.sample(&Sample { image: d, sampler: s, lanes, lod: false }).and_then(Result::ok).filter(|v| v.len() == active.len())
         };
         let float = |x: u32| if *d16 { f16_to_f64(x as u16) } else { f64::from(f32::from_bits(x)) };
         'lanes: for (n, (&lane, c)) in active.iter().zip(&coords).enumerate() {
@@ -516,11 +519,12 @@ impl Machine {
     /// derivatives of its quad (the module's notes), or `image_sample_d`'s
     /// with its own; `image_sample_b`'s times 2 to the power of its bias
     /// (the address's first dword), which adds the bias to the level of
-    /// detail, their log2. What the sampler answers is the hardware's own,
-    /// so it is not nudged.
+    /// detail, their log2; `image_get_lod`'s the level of detail it would
+    /// sample at, clamped then not. What the sampler answers is the
+    /// hardware's own, so it is not nudged.
     fn implicit(&self, w: &mut Wave, name: &str, f: &Fields, mem: &mut Mem) -> R<()> {
-        let (given, biased) = (name == "image_sample_d", name == "image_sample_b");
-        let name = if given || biased { name } else { "image_sample (implicit derivatives)" };
+        let (given, biased, lod) = (name == "image_sample_d", name == "image_sample_b", name == "image_get_lod");
+        let name = if given || biased || lod { name } else { "image_sample (implicit derivatives)" };
         let Fields::Image { rsrc, sampler: Some(sampler), dmask, dim, unorm, r128, a16, d16, .. } = f else { unreachable!() };
         let why = if *unorm {
             "unnormalized coordinates"
@@ -528,6 +532,8 @@ impl Machine {
             "a cube"
         } else if (given || biased) && *a16 {
             "a16"
+        } else if lod && dmask & !3 != 0 {
+            "a dmask past its two levels"
         } else {
             ""
         };
@@ -545,7 +551,10 @@ impl Machine {
         if self.probe {
             return Ok(());
         }
-        let d = self.view(w, name, rsrc, *r128, *dim)?;
+        let Some(d) = self.view(w, name, rsrc, *r128, *dim)? else {
+            // (a level of detail through a null T#: not said)
+            return if lod { unsupported(format!("{name} through a null T#")) } else { self.null_image(w, vdata, dmask.count_ones() as usize, *d16) };
+        };
         let words = self.sgprs(w, sampler)?;
         let s = decode_sampler_descriptor(words[..4].try_into().expect("an S# of 4 dwords"))
             .map_err(|e| Stop::Unsupported(format!("{name} through {e}")))?;
@@ -584,7 +593,7 @@ impl Machine {
         if biased && active.iter().any(|&lane| !f32::from_bits(w.vgpr(grads[0], lane)).is_finite()) {
             return unsupported(format!("{name} with a bias not finite"));
         }
-        let values = match mem.inner.sample(&Sample { image: d, sampler: s, lanes }) {
+        let values = match mem.inner.sample(&Sample { image: d, sampler: s, lanes, lod }) {
             Some(Ok(v)) if v.len() == active.len() => v,
             Some(Ok(_)) => return unsupported(format!("{name}: the sampler answered for other lanes")),
             Some(Err(e)) => return unsupported(format!("{name}: {e}")),
@@ -594,7 +603,7 @@ impl Machine {
             let channel = |c: usize| Ok(float_register(f64::from(v[c]), *d16));
             let out = (0..4)
                 .filter(|k| dmask >> k & 1 == 1)
-                .map(|k| dst_select(name, d.dst_sel[k], fmt.channels(), fmt.f.one(*d16), channel))
+                .map(|k| if lod { channel(k) } else { dst_select(name, d.dst_sel[k], fmt.channels(), fmt.f.one(*d16), channel) })
                 .collect::<R<Vec<u32>>>()?;
             self.image_write(w, vdata, lane, &out, *d16);
         }
@@ -610,6 +619,9 @@ pub struct Sample {
     pub image: ImageDescriptor,
     pub sampler: SamplerDescriptor,
     pub lanes: Vec<SampleLane>,
+    /// In place of the texels, the level of detail the lane's derivatives
+    /// give (`image_get_lod`): clamped, then not.
+    pub lod: bool,
 }
 
 /// A lane of a [`Sample`]: its coordinates (x, then y, then the slice or z,
@@ -1110,6 +1122,43 @@ mod tests {
         match run_asking(&b, 16, &user, &mut none) {
             Err(Error::Unsupported { what, .. }) => assert_eq!(what, "image_sample (implicit derivatives)"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_level_of_detail_asks_the_callers_sampler_with_each_quads_derivatives() {
+        // x = t^2 / 64, y = t / 4: v4 and v5 the sampler's first two answers, v6 and v7 kept.
+        let mut b = vec![vop1("v_cvt_f32_u32", 1, v(0)), vop2("v_mul_f32", 1, v(1), 1), vop2("v_mul_f32", 1, LIT, 1), (1.0f32 / 64.0).to_bits()];
+        b.extend(ramp(2, 0.25, 0.0));
+        b.extend(ramp(6, 0.0, 7.0));
+        b.extend(ramp(7, 0.0, 9.0));
+        b.extend(sample("image_get_lod", 4, 1, 0x3, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        run_asking(&b, 8, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
+        assert!(asked.lod);
+        let x = |t: u32| (t * t) as f32 / 64.0;
+        for t in 0..8 {
+            let q = t & !3;
+            let got: Vec<f32> = (0..4).map(|slot| f32::from_bits(out(&mem.mem, slot, t))).collect();
+            assert_eq!(got, [x(t), x(q + 1) - x(q), 7.0, 9.0], "thread {t}");
+        }
+    }
+
+    #[test]
+    fn a_null_t_samples_0_without_asking_the_sampler() {
+        // v4..v7 7 to begin with; v8, v9 the coordinates. Each sample through a T# of 0s.
+        let mut b: Vec<u32> = (4..10).flat_map(|r| ramp(r, 0.25, 7.0)).collect();
+        b.extend(sample("image_sample", 4, 8, 0x7, 1));
+        b.extend(sample("image_sample_lz", 7, 8, 0x1, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        let user: Vec<u32> = [0; 8].into_iter().chain(encode_sampler_descriptor(&sampler(true, 2))).collect();
+        run_asking(&b, 8, &user, &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        assert!(mem.asked.is_empty(), "{:?}", mem.asked);
+        for t in 0..8 {
+            assert_eq!((0..4).map(|slot| out(&mem.mem, slot, t)).collect::<Vec<_>>(), [0; 4], "thread {t}");
         }
     }
 

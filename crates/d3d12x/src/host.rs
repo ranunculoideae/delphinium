@@ -1199,6 +1199,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            crate::hostmem::trace::start(&host);
             Some(host)
         }
         Err(e) => {
@@ -6792,7 +6793,6 @@ impl Host {
                 retired_shadows.push(send.copy);
             }
         }
-        let had_heap = heap.is_some();
         for q in heap.into_iter().flat_map(|(batch, _)| batch) {
             if q.arena.is_none() {
                 retired_bytes = retired_bytes.saturating_add(q.len as usize);
@@ -6806,7 +6806,7 @@ impl Host {
                 .iter()
                 .map(|c| CopyRef { class: c.class, to: &c.to, from: &c.from, offset: c.offset, at: c.at, len: c.len })
                 .collect();
-            if self.record_and_send_copies(number, &copies) && !had_heap {
+            if self.record_and_send_copies(number, &copies) {
                 self.note_copy_batch(true, std::iter::empty());
             }
             drop(copies);
@@ -7683,6 +7683,7 @@ impl Host {
         // Order sends behind live compute flights BEFORE taking `QUEUE_ORDER`
         // (`LINE` must never be locked under `QUEUE_ORDER`).
         let needs_before = back.iter().any(|(s, _)| s.card_state().is_some_and(|(b, _)| b.is_none()));
+        let mut ordered_send = false;
         if has_dirty || !copies.is_empty() || needs_before {
             let mut keys: Vec<usize> = copies
                 .iter()
@@ -7697,13 +7698,22 @@ impl Host {
                 crate::shadow::dirty_card_keys(&mut keys);
             }
             self.graphics_send(crate::queues::SEND_COPIES, |t| keys.iter().any(|&k| t.names(k)));
+            ordered_send = true;
         }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        if !ordered_send && crate::shadow::has_card_dirty() {
+            drop(order);
+            let mut keys = Vec::new();
+            crate::shadow::dirty_card_keys(&mut keys);
+            self.graphics_send(crate::queues::SEND_COPIES, |t| keys.iter().any(|&k| t.names(k)));
+            ordered_send = true;
+            order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        }
         *order += 1;
         let sent_as = *order;
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let mut dirty = if ordered_send { crate::shadow::card_dirty(sent_as) } else { Vec::new() };
         if !has_declared && dirty.is_empty() && copies.is_empty() {
             return None;
         }
@@ -12812,6 +12822,7 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
+        crate::hostmem::trace::mark(when, own[1], shared[1]);
         tracing::debug!(
             "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be \
              reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be \

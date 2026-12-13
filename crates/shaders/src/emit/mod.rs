@@ -103,7 +103,7 @@
 //!   as above (the root constants visible to the geometry stage).
 
 mod alike;
-pub(crate) mod bitcode;
+pub mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(any(test, feature = "testing"))]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
@@ -129,7 +129,7 @@ mod made;
 mod own_bits;
 mod rect;
 mod sampler;
-mod shader;
+pub mod shader;
 mod threading;
 pub mod validator;
 mod wave;

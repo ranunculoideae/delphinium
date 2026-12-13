@@ -207,7 +207,7 @@ pub const USER_VIEW_HOST_SLOT: u32 = 0x10b;
 pub const USER_VIEW_AT: u32 = 0x10c;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
-pub(crate) mod flags {
+pub mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
@@ -230,7 +230,7 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
-pub(crate) struct Types {
+pub struct Types {
     pub void: Ty,
     pub i1: Ty,
     pub i32: Ty,
@@ -301,7 +301,7 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) struct Shader {
+pub struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
@@ -310,9 +310,9 @@ pub(crate) struct Shader {
     /// A mesh shader's per-primitive outputs.
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
-    pub mesh: Option<Mesh>,
+    pub(crate) mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
-    pub geometry: Option<Geometry>,
+    pub(crate) geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -339,7 +339,7 @@ pub(crate) struct Shader {
     pub entry: usize,
     /// View indices known to lie in the host's view heap, which [`Self::heap_handle`] takes as
     /// they are: an index clamped once already, or one the host bounds on the CPU.
-    pub in_heap: FxHashSet<V>,
+    pub(crate) in_heap: FxHashSet<V>,
 }
 
 impl Shader {

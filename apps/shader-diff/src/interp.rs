@@ -95,8 +95,8 @@
 //!   `image` module's docs say; with the S# as [`SamplerDescriptor`]
 //!   decodes it, `image_sample_lz`, `image_sample_l`, `image_sample_c_lz`
 //!   and `image_gather4_lz`, as the `sample` module's docs say; and
-//!   `image_sample` (implicit derivatives) through the caller's sampler
-//!   ([`Memory::sample`]), the derivatives from each lane's quad.
+//!   `image_sample` (implicit derivatives) and `image_get_lod` through the
+//!   caller's sampler ([`Memory::sample`]), the derivatives from each lane's quad.
 //! - One wave of any stage ([`run_wave`]) starts with the registers its
 //!   caller gives, and leaves what it exported (`exp`, uncompressed) and
 //!   the messages it sent (`s_sendmsg`) for the caller to give them their
@@ -167,6 +167,15 @@ pub trait Memory {
     /// The reads that follow are the plain buffer loads of the lane numbered `lane` in
     /// the dispatch (`None`: of no lane, from then on).
     fn loading(&mut self, _lane: Option<u64>) {}
+
+    /// The waves that run next are of the group numbered `group` (a number no other group
+    /// of the run has), past `barriers` of its `s_barrier`s: what one stores, another of the
+    /// group reads in order only past a later one.
+    fn phase(&mut self, _group: u64, _barriers: u32) {}
+
+    /// The accesses that follow are through base address `base`: a scalar load's SGPR pair,
+    /// a buffer access's descriptor (`None`: of none, from then on).
+    fn based(&mut self, _base: Option<u64>) {}
 
     /// Each byte of a group's LDS as the group starts: what a program reads
     /// there before a lane writes it is not said (the hardware's is what an
@@ -295,9 +304,10 @@ pub trait Memory {
 
     /// The channels (x, y, z, w of the image's format, filtered, before
     /// `DST_SEL`) of each lane of `s`, an `image_sample` with implicit
-    /// derivatives (or an `image_sample_lz`'s, derivatives 0): its level of
-    /// detail and filtering are the hardware's own, which a caller with a
-    /// GPU answers from that GPU's sampler.
+    /// derivatives (or an `image_sample_lz`'s, derivatives 0; or with
+    /// [`Sample::lod`], its level of detail): its level of detail and
+    /// filtering are the hardware's own, which a caller with a GPU answers
+    /// from that GPU's sampler.
     /// `None`, the default, refuses it; a sampler answers a [`Sample`] of no
     /// lanes at once.
     fn sample(&mut self, s: &Sample) -> Option<Result<Vec<[f32; 4]>, String>> {
@@ -572,7 +582,10 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
                     Order::Reversed => group.reverse(),
                     _ => {}
                 }
+                let mut barriers = 0;
                 loop {
+                    mem.inner.phase(groups_before, barriers);
+                    barriers += 1;
                     for w in group.iter_mut() {
                         while w.state == State::Ready {
                             stats.instructions += 1;
@@ -844,7 +857,10 @@ pub fn run_group(program: &NativeProgram, starts: &[Start], lds: &mut [u8], mem:
         _ => {}
     }
     let mut steps = 0;
+    let (group, mut barriers) = (starts.first().map_or(0, |s| s.first_lane), 0);
     while waves.iter().any(|w| w.state != State::Done) {
+        mem.inner.phase(group, barriers);
+        barriers += 1;
         for &k in &order {
             let w = &mut waves[k];
             while w.state == State::Ready {
@@ -2095,10 +2111,13 @@ impl Machine {
         } else {
             let b = self.sgprs(w, base)?;
             let parts = (i64::from(*offset) & !3) + i64::from(soff & !3);
-            let addr = ((u64::from(b[0]) | u64::from(b[1] & 0xFFFF) << 32) & !3).wrapping_add(parts as u64) & 0xFFFF_FFFF_FFFC;
+            let base = (u64::from(b[0]) | u64::from(b[1] & 0xFFFF) << 32) & !3;
+            let addr = base.wrapping_add(parts as u64) & 0xFFFF_FFFF_FFFC;
+            mem.inner.based(Some(base));
             for (i, o) in out.iter_mut().enumerate() {
                 *o = mem.read_u32(addr + 4 * i as u64)?;
             }
+            mem.inner.based(None);
         }
         if dst != NULL {
             w.s[dst..dst + n].copy_from_slice(&out);
@@ -4053,11 +4072,15 @@ impl Machine {
             ok.then(|| d.base.wrapping_add(u64::from(soff)).wrapping_add(index * stride + off + k) & 0xFFFF_FFFF_FFFF)
         };
         let op = name.strip_prefix("tbuffer_").or(name.strip_prefix("buffer_")).unwrap_or(name);
-        if op.contains("format") {
+        mem.inner.based(Some(d.base));
+        let done = if op.contains("format") {
             let code = format.unwrap_or(d.format);
-            return self.typed(w, name, op, data, code, (format.is_none()).then_some(d.dst_sel), &raw, &locate, mem);
-        }
-        self.untyped(w, name, op, *data, *data, *data, cache.glc, &raw, &locate, mem)
+            self.typed(w, name, op, data, code, (format.is_none()).then_some(d.dst_sel), &raw, &locate, mem)
+        } else {
+            self.untyped(w, name, op, *data, *data, *data, cache.glc, &raw, &locate, mem)
+        };
+        mem.inner.based(None);
+        done
     }
 
     /// `buffer_load_format_*`, `tbuffer_*`: `dst_sel` the descriptor's

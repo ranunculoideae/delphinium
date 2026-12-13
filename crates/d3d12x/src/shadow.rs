@@ -4670,8 +4670,15 @@ fn lookup_span(address: u64, len: u64, end: u64) -> Option<(Arc<Shadow>, u64, u6
             if let Some(old) = old {
                 crate::host::retire_release(0, old);
             }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+            if let Some(card) = &copy.card {
+                {
+                    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+                }
+                // `copy` was published in `BUFFERS` above before entering `CARDED`; if another
+                // thread dirtied it and a submission drained `CARD_DIRTY` before the push, re-arm.
+                if card.has_dirty.load(Ordering::Acquire) {
+                    CARD_DIRTY.store(true, Ordering::Release);
+                }
             }
             note_small(&copy);
             return Some((copy, address, address.saturating_add(1), end));

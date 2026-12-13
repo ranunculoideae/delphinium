@@ -85,7 +85,7 @@ pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub(crate) type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub struct Ty(u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeDef {
@@ -104,7 +104,7 @@ enum TypeDef {
 /// A value: a global variable, a function, a module constant, or an
 /// instruction result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum V {
+pub enum V {
     Global(u32),
     Func(u32),
     Const(u32),
@@ -132,7 +132,7 @@ enum Const {
 
 /// LLVM binary opcodes (the same codes serve the float forms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Bin {
+pub enum Bin {
     Add = 0,
     Sub = 1,
     Mul = 2,
@@ -163,7 +163,7 @@ pub(crate) enum Rmw {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Cast {
+pub enum Cast {
     Trunc = 0,
     ZExt = 1,
     SExt = 2,
@@ -175,7 +175,7 @@ pub(crate) enum Cast {
 }
 
 /// Compare predicates: floats 0-15, integers 32-41.
-pub(crate) mod pred {
+pub mod pred {
     // FALSE and TRUE are not emitted: WARP removes its device on them (and
     // DXC folds them away), so constant compares lower as constants.
     #[allow(dead_code)]
@@ -240,7 +240,7 @@ struct Inst {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Term {
+pub enum Term {
     Br(usize),
     CondBr(V, usize, usize),
     Ret,
@@ -255,7 +255,7 @@ struct Block {
 
 /// Function attributes of a `dx.op` declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Attr {
+pub enum Attr {
     ReadNone = 1,
     NoUnwind = 2,
     ReadOnly = 3,
@@ -281,7 +281,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
-pub(crate) struct Module {
+pub struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
     /// Cached primitive type ids, populated on first insertion so `types` order
@@ -698,7 +698,7 @@ impl Module {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
     }
-    pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
+    pub(crate) fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
         self.push(block, ty, Op::AtomicRmw(op, ptr, value))
     }
@@ -723,20 +723,20 @@ impl Module {
         self.blocks[block].term
     }
 
-    pub fn md_str(&mut self, s: &str) -> Md {
+    pub(crate) fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
     }
-    pub fn md_value(&mut self, v: V) -> Md {
+    pub(crate) fn md_value(&mut self, v: V) -> Md {
         let ty = self.type_of(v);
         self.mds.push(MdDef::Value(ty, v));
         Md(self.mds.len() as u32 - 1)
     }
-    pub fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
+    pub(crate) fn md_node(&mut self, ops: Vec<Option<Md>>) -> Md {
         self.mds.push(MdDef::Node(ops));
         Md(self.mds.len() as u32 - 1)
     }
-    pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
+    pub(crate) fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
     }
 

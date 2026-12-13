@@ -44,8 +44,8 @@ pub struct Fuzzed {
 /// meet a second that gates a branch with the first), writes within a buffer or image by a store
 /// that had not, or reads a buffer that no world before did (a texel of an image, say, that
 /// it read out of before), and reads no dword of the view heap, a table or the sampler heap
-/// the world it copies did not
-/// (so that it picks only views the world made, as they are read). A copy's seed is 1000
+/// the world it copies did not but of a descriptor the world made, through the address of the
+/// one that holds it (so that it picks only views the world made, as they are read). A copy's seed is 1000
 /// and its place.
 pub fn fuzzed(native: &shaders::NativeProgram, shape: &Shape, start: Vec<World>, kept: &(dyn Fn(&World) -> Vec<usize> + Sync)) -> Fuzzed {
     steered(native, shape, start, kept, &|_| true)

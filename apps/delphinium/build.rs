@@ -163,6 +163,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let fused_mads = Path::new(env!("CARGO_MANIFEST_DIR")).join("build_support").join("fused_mads.rs");
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut wide_copies: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (path, name) in &files {
         let (name, Some(kind)) = (name.as_str(), path.extension().and_then(|e| e.to_str())) else {
             continue;
@@ -196,6 +197,14 @@ fn replacements() {
         }
         let dir = path.parent().unwrap_or(Path::new(""));
         let uses_layout = shader_sources::includes_heap_layout(&source, dir, &|p| std::fs::read_to_string(p).ok());
+        if !uses_layout {
+            // Heap-size-independent replacements still need a wide-heap file so
+            // `shader_replace::missing_wide_variants()` stays 0 on 2M-view hosts.
+            wide_copies.push((
+                out.join(format!("{name}.dxil")),
+                out.join("heap-2097152").join(format!("{name}.dxil")),
+            ));
+        }
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         // A source written for both widths of host wave (it names `HOST_WAVE`, the console's
         // 64 unset) is also compiled for hosts of 32-lane waves, with the portable heap such hosts make.
@@ -246,6 +255,20 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    if failed.is_empty() && !wide_copies.is_empty() {
+        let wide_dir = out.join("heap-2097152");
+        std::fs::create_dir_all(&wide_dir).unwrap_or_else(|e| panic!("{}: {e}", wide_dir.display()));
+        for (src, dst) in wide_copies {
+            let src_mod = modified(&src);
+            if modified(&dst).is_some_and(|dst_mod| Some(dst_mod) >= src_mod) {
+                continue;
+            }
+            let part = dst.with_extension("dxil.part");
+            if let Err(e) = std::fs::copy(&src, &part).and_then(|_| std::fs::rename(&part, &dst)) {
+                failed.push(format!("{}: {e}", dst.display()));
+            }
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

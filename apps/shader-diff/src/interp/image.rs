@@ -448,11 +448,17 @@ fn locate(d: &ImageDescriptor, c: [u32; 3], mip: u32) -> R<Option<(u32, [u32; 3]
 
 impl Machine {
     /// The T# in `rsrc` (`r128`: 4 dwords) as an instruction of dimension
-    /// `dim` may use it.
-    pub(super) fn view(&self, w: &Wave, name: &str, rsrc: &Operand, r128: bool, dim: u8) -> R<ImageDescriptor> {
+    /// `dim` may use it; `None` for a null one, every dword 0 (what a heap slot
+    /// or table entry the world leaves empty holds, the host's a null
+    /// descriptor): its `dst_sel`s select 0, so what an instruction returns
+    /// through it is 0 ([`Self::null_image`]).
+    pub(super) fn view(&self, w: &Wave, name: &str, rsrc: &Operand, r128: bool, dim: u8) -> R<Option<ImageDescriptor>> {
         let mut words = [0u32; 8];
         let t = self.sgprs(w, rsrc)?;
         words[..t.len()].copy_from_slice(&t);
+        if words == [0; 8] {
+            return Ok(None);
+        }
         let d = decode_image_descriptor(words).map_err(|e| Stop::Unsupported(format!("{name} through {e}")))?;
         let arrayed = matches!(d.ty, 11..=13) || (d.ty == 10 && d.array_pitch & 1 == 1);
         let why = if r128 && d.ty > 9 {
@@ -464,9 +470,19 @@ impl Machine {
         } else if d.array_pitch & !u8::from(d.ty == 10) != 0 || (!arrayed && d.ty != 10 && d.base_array != 0) {
             "array pitch or base array set,"
         } else {
-            return Ok(d);
+            return Ok(Some(d));
         };
         unsupported(format!("{name} dim {dim} through a T# ({why} type {})", d.ty))
+    }
+
+    /// An instruction through a null T# ([`Self::view`]): each lane on gets 0 in the `n`
+    /// components it returns (none of a store).
+    pub(super) fn null_image(&self, w: &mut Wave, vdata: usize, n: usize, d16: bool) -> R<()> {
+        let exec = w.exec(self.lanes);
+        for lane in (0..self.lanes).filter(|lane| exec >> lane & 1 == 1) {
+            self.image_write(w, vdata, lane, &vec![0; n], d16);
+        }
+        Ok(())
     }
 
     /// The address VGPRs, the first data VGPR and the address components
@@ -528,7 +544,9 @@ impl Machine {
         if self.probe {
             return Ok(());
         }
-        let d = self.view(w, name, rsrc, *r128, *dim)?;
+        let Some(d) = self.view(w, name, rsrc, *r128, *dim)? else {
+            return self.null_image(w, vdata, if store { 0 } else { n }, *d16);
+        };
         let fmt = if resinfo {
             None
         } else {
@@ -616,7 +634,9 @@ impl Machine {
         if self.probe {
             return Ok(());
         }
-        let d = self.view(w, name, rsrc, *r128, *dim)?;
+        let Some(d) = self.view(w, name, rsrc, *r128, *dim)? else {
+            return self.null_image(w, vdata, usize::from(cache.glc), false);
+        };
         let fmt = image_format(d.format)?;
         if fmt.channels() != 1 || fmt.bytes() != 4 || !fmt.integer() {
             return unsupported(format!("{name} on image format {}", d.format));
