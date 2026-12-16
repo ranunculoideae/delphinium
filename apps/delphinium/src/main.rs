@@ -22,7 +22,6 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
-mod subrender;
 mod translate;
 mod window;
 mod ziplogs;

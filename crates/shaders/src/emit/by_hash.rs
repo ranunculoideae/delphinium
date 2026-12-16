@@ -554,13 +554,26 @@ pub(super) fn lowering(h: u64) -> Lowering {
             0x052a80146cc1b286
             | 0x05db8a177bb66526
             | 0x0c599e61fa4582ab
+            | 0x192c80f67b746956
+            | 0x1e44c0cc2ee23081
+            | 0x22e569172a071c2f
+            | 0x255521fd05391ece
+            | 0x2a41d0f8d45ecfc1
+            | 0x2e051b57acc689d1
+            | 0x2e08a590fb9b7748
+            | 0x321c06c964d563a0
+            | 0x35c7e4da770a7405
+            | 0x49f21687300c63e4
             | 0xd2aa6845b5aa168e
             | 0xd31e97fde671abe0
             | 0xdc71b12deb1427cd
             | 0xe4c62b64e7214e8c
+            | 0xe513b24aeaae6aeb
+            | 0xe6e3b0d21343808e
             | 0xeabc072e4b4f32ae
             | 0xf2870c65cf916da2
             | 0xf4813c7f045a7900
+            | 0xfa7e7cc07a9e4136
             | 0xfcaa91a837300204
         ) && super::lower::under_wine() && super::host_uses_wave32(),
         shadow_mask_rne: matches!(h, 0xa7ea75e2653e54d1 | 0x0ea6fac38d096770),

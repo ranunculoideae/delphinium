@@ -37,12 +37,6 @@ Setup can be repeated or combined with a game path. Downloads and the headless p
 
 Streaming and remote access are separate. Point your viewer's capture process at the same X display. Setup does not open a network listener or change the game's settings.
 
-### Experimental recording workers
-
-On the supported game build, set `DELPHINIUM_WORKERS=auto` to keep async compute enabled and size the recording pool from the CPU count visible to Delphinium. The count is limited to 5–15 because a task stores the worker number plus one in four bits. You can also request a count explicitly, for example `DELPHINIUM_WORKERS=8`. The render thread runs separately.
-
-Use `DELPHINIUM_WORKERS=5` for the game's original recording pool with async compute. Counts above five use an experimental context and queue layout that supports up to 254 subresources per tracked texture. Larger records stop the process to prevent length overflow. Unset the variable to return to the default eight workers with async compute disabled.
-
 ### Optional upload optimizations
 
 `DELPHINIUM_DMA_UPLOADS=1` sends large buffer copies to a dedicated D3D12 copy queue. The original upload queue waits for those transfers before signaling completion. If the dedicated queue cannot be created, uploads continue on the original queue.

@@ -204,6 +204,7 @@ static DEVICES: Mutex<Devices> = Mutex::new(Vec::new());
 #[cfg(windows)]
 pub fn on(warp: bool) -> Sampler {
     use crate::diff::{BUFFER_ADDRESS, Buffer, ImageUse, Kind, View, World, host};
+    let mut transfers = host::SampleTransfers::default();
     Box::new(move |s: &interp::Sample, image: &[u8]| {
         let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
         if !devices.iter().any(|d| d.0 == warp) {
@@ -261,7 +262,7 @@ pub fn on(warp: bool) -> Sampler {
             drawn: None,
             samplers: vec![(0, s.sampler)],
         };
-        let out = host::sample_output(host, shader, pipeline, &w)?;
+        let out = host::sample_output(host, shader, pipeline, &w, &mut transfers)?;
         let float = |b: &[u8]| f32::from_le_bytes(b.try_into().expect("4 bytes"));
         Ok(out.chunks(16).step_by(threads).take(s.lanes.len()).map(|c| [0, 1, 2, 3].map(|k| float(&c[4 * k..4 * k + 4]))).collect())
     })
@@ -308,10 +309,13 @@ mod tests {
         let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let image = interp::ImageDescriptor { base: 0xB0_0000, format: 22, ty: 9, width: 2, height: 2, dst_sel: [4, 5, 6, 7], ..Default::default() };
         let texels: Vec<u8> = [0.0f32, 1.0, 2.0, 3.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        for (texel_offset, expected) in [([0, 0, 0], 1.0), ([-1, 1, 0], 2.0), ([0, 1, 0], 3.0)] {
-            let lanes = vec![interp::SampleLane { at: [0.75, 0.25, 0.0], ..Default::default() }];
-            let got = on(true)(&interp::Sample { image, texel_offset, lanes, ..Default::default() }, &texels).unwrap();
-            assert_eq!(got[0][0], expected);
+        let mut sample = on(true);
+        // Grow both transfers past one thread group, then reuse them for a smaller request.
+        for (n, texel_offset, expected) in [(1, [0, 0, 0], 1.0), (65, [-1, 1, 0], 2.0), (3, [0, 1, 0], 3.0)] {
+            let lanes = vec![interp::SampleLane { at: [0.75, 0.25, 0.0], ..Default::default() }; n];
+            let got = sample(&interp::Sample { image, texel_offset, lanes, ..Default::default() }, &texels).unwrap();
+            assert_eq!(got.len(), n);
+            assert!(got.iter().all(|lane| lane[0] == expected));
         }
     }
 

@@ -1652,6 +1652,14 @@ fn verify(
             }
         }
     }
+    if matches!(key, "aeb93e0888250bd3" | "3592426e3e9142d8" | "a74a0746279f960d" | "b58eb3ca6ee46427") {
+        for (w, result) in &mut runs {
+            let Ok(c) = result else { continue };
+            if gather_counters(w, c).is_none() {
+                return skip("missing GatherVBuffer counters".into());
+            }
+        }
+    }
     let slot = |seed| mixed_slots.get(&seed).copied().or(heap_scene);
     let verdict = on_device(&host, &shader, early, traces, &selections, split, slot, &runs, shape.tolerance(), stats);
     (verdict.unwrap_or_else(Verdict::HostFailed), rays)
@@ -2181,6 +2189,21 @@ fn packed_hits(w: &World, c: &mut diff::Console, entry: usize) -> Option<usize> 
     if c.packed_output.is_some_and(|k| k != b) { return None; }
     c.packed_output = Some(b);
     Some(b)
+}
+
+// The four GatherVBuffer passes use integer atomic adds at byte offsets
+// 288, 352 and 384 in table 1. A single missed hit can look like a one-ULP
+// float difference when a scene-dependent word starts with random bits.
+fn gather_counters(w: &World, c: &mut diff::Console) -> Option<()> {
+    for entry in [9, 11, 12] {
+        let output = table_view(w, 1, entry)?;
+        if !output.uav || output.kind != diff::Kind::Structured(4) {
+            return None;
+        }
+        let b = output.buffer;
+        c.sums.extend((0..c.buffers.get(b)?.len() / 4).map(|i| (b, i)));
+    }
+    Some(())
 }
 
 fn packed_shadow_words(w: &World, c: &mut diff::Console) -> Option<()> {
@@ -3826,6 +3849,28 @@ mod tests {
         let loose = judge(w.clone(), c.clone());
         assert!(matches!(loose, Verdict::Differs { total: 2, .. }), "{loose:?}");
         packed_hits(&w, &mut c, entry).unwrap();
+        let verdict = judge(w, c);
+        assert!(matches!(verdict, Verdict::Differs { total: 3, .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn gather_counters_reject_one_missed_hit_even_in_approximate_words() {
+        let mut w = temporal_world();
+        let mut c = diff::Console::from(w.buffers.iter().map(|b| b.bytes.as_ref().clone()).collect::<Vec<_>>());
+        let mut gpu = c.buffers.iter().map(|b| b.as_ref().clone()).collect::<Vec<_>>();
+        for (entry, from) in [(9, 2), (11, 3), (12, 4)] {
+            let view = w.tables[1].entries[from].take().unwrap();
+            w.tables[1].entries[entry] = Some(view);
+            w.views[view].uav = true;
+            w.views[view].kind = diff::Kind::Structured(4);
+            let b = w.views[view].buffer;
+            let at = 224 * 4..225 * 4;
+            std::sync::Arc::make_mut(&mut c.buffers[b])[at.clone()].copy_from_slice(&0x3e38cbf1u32.to_le_bytes());
+            gpu[b][at].copy_from_slice(&0x3e38cbf2u32.to_le_bytes());
+        }
+        let judge = |w, c| diff::judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![gpu.clone()]), |_| Default::default(), Default::default());
+        assert!(matches!(judge(w.clone(), c.clone()), Verdict::Equal { approximate: 3, .. }));
+        gather_counters(&w, &mut c).unwrap();
         let verdict = judge(w, c);
         assert!(matches!(verdict, Verdict::Differs { total: 3, .. }), "{verdict:?}");
     }

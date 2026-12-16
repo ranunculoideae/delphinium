@@ -7,7 +7,6 @@ pub mod mips;
 pub mod prompts;
 pub mod settings;
 pub mod sgd5;
-pub mod subrender;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

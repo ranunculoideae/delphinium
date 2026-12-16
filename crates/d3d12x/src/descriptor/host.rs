@@ -87,7 +87,7 @@ pub(crate) struct HostHeap {
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
-    /// so all 8 recording threads do not serialize on one global mutex.
+    /// so recording threads do not serialize on one global mutex.
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)

@@ -1237,8 +1237,6 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/delphinium` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
-    /// More recording threads than the build's five (`crate::game::subrender`).
-    pub subrender: Option<&'static crate::game::subrender::Subrender>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
     /// return). Its callers: the structure arena's block (`xmem_bvh_arena_create_q`), each top
@@ -1571,7 +1569,6 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
     }),
-    subrender: Some(&crate::game::subrender::SUBRENDER),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
         wc_heap_allocator: 0x71C_2808,

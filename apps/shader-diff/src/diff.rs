@@ -13898,14 +13898,22 @@ pub mod host {
         heap_scene: Option<u32>,
         bind: &dyn Fn(u8, u8, D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
     ) -> Result<Vec<Arc<Vec<u8>>>, String> {
-        run_in_heap(host, shader, pipeline, w, heap_scene, bind, heap_layout)
+        run_in_heap(host, shader, pipeline, w, heap_scene, bind, heap_layout, None)
+    }
+
+    // The sampler issues many small, synchronous transfers on the same
+    // device. Keep one upload/readback pair only until this sampler is dropped.
+    #[derive(Default)]
+    pub(crate) struct SampleTransfers {
+        upload: Option<ID3D12Resource>,
+        readback: Option<ID3D12Resource>,
     }
 
     // The sampling oracle indexes only texture 0, input 1 and output 2.
     // Its cached pipelines need no reserved title or replacement slots.
-    pub(crate) fn sample_output(host: &Host, shader: &HostShader, pipeline: &Pipeline, w: &World) -> Result<Vec<u8>, String> {
+    pub(crate) fn sample_output(host: &Host, shader: &HostShader, pipeline: &Pipeline, w: &World, transfers: &mut SampleTransfers) -> Result<Vec<u8>, String> {
         let slots = |w: &World, n| super::layout_with_limits(w, n, 0, 0);
-        let mut out = run_in_heap(host, shader, pipeline, w, None, &|_, _, _| false, slots)?;
+        let mut out = run_in_heap(host, shader, pipeline, w, None, &|_, _, _| false, slots, Some(transfers))?;
         Ok(Arc::unwrap_or_clone(out.swap_remove(2)))
     }
 
@@ -13917,6 +13925,7 @@ pub mod host {
         heap_scene: Option<u32>,
         bind: &dyn Fn(u8, u8, D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
         heap_layout: fn(&World, u32) -> Result<HeapLayout, String>,
+        mut transfers: Option<&mut SampleTransfers>,
     ) -> Result<Vec<Arc<Vec<u8>>>, String> {
         let device = &host.device;
         let Pipeline { root, pso, spare } = pipeline;
@@ -14037,7 +14046,9 @@ pub mod host {
             }
             // Fill the upload allocation directly. Large structured views can
             // otherwise cost another full world's worth of host memory.
-            let staging = buffer(device, (upload_bytes as u64).max(256), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let staging = transfers.as_mut().and_then(|t| t.upload.take())
+                .filter(|r| r.GetDesc().Width >= upload_bytes as u64)
+                .unwrap_or_else(|| buffer(device, (upload_bytes as u64).max(256), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
             let mut mapped = std::ptr::null_mut();
             staging.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)).map_err(err)?;
             let dst = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), upload_bytes);
@@ -14199,10 +14210,14 @@ pub mod host {
                 }
             }
             // The lists, a raw view.
-            let lists_buffer = upload(device, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
-            let (lists_view, _) = raw_desc(words.len() as u32);
-            device.CreateShaderResourceView(&lists_buffer, Some(&lists_view), cpu(lists_slot));
-            keep.push(lists_buffer);
+            // The sampler shader indexes the three descriptors directly.
+            // It has no table lists to bind.
+            if transfers.is_none() {
+                let lists_buffer = upload(device, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
+                let (lists_view, _) = raw_desc(words.len() as u32);
+                device.CreateShaderResourceView(&lists_buffer, Some(&lists_view), cpu(lists_slot));
+                keep.push(lists_buffer);
+            }
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(sampler_heap.clone())]);
             list.SetPipelineState(pso);
             // The root arguments of a compute or a graphics pipeline.
@@ -14354,7 +14369,9 @@ pub mod host {
                 queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
                 list.Reset(&alloc, None).map_err(err)?;
             }
-            let back = buffer(device, (back_bytes as u64).max(256), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let back = transfers.as_mut().and_then(|t| t.readback.take())
+                .filter(|r| r.GetDesc().Width >= back_bytes as u64)
+                .unwrap_or_else(|| buffer(device, (back_bytes as u64).max(256), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
             for (r, print, state, ..) in &textures {
                 list.ResourceBarrier(&[transition(r, *state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let (texture, placed) = copy(r, &back, 0, std::slice::from_ref(print));
@@ -14373,7 +14390,13 @@ pub mod host {
                 }
             }
             execute(device, &queue, &list)?;
-            drop(staging);
+            // execute waits for the fence. Never return an in-flight allocation
+            // to the sampler, including on a failed submission.
+            if let Some(t) = transfers.as_mut() {
+                t.upload = (staging.GetDesc().Width <= 256 * 1024).then_some(staging);
+            } else {
+                drop(staging);
+            }
             for at in dirty {
                 device.CreateShaderResourceView(None, Some(&null), at);
             }
@@ -14412,6 +14435,9 @@ pub mod host {
                 }
             }
             back.Unmap(0, None);
+            if let Some(t) = transfers {
+                t.readback = (back.GetDesc().Width <= 256 * 1024).then_some(back);
+            }
             drop((keep, textures));
             Ok(out)
         }
