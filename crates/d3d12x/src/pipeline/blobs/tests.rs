@@ -86,7 +86,7 @@ struct Driver(RefCell<Vec<Call<Vec<u8>>>>);
 
 impl Driver {
     fn request(&self, store: &Store, own: &[u8], warmup: bool) -> bool {
-        let (result, skipped) = unless_on_disk(warmup, || {
+        let (result, action) = unless_on_disk(warmup, || {
             pipeline_in(
                 Some(store),
                 PSO,
@@ -108,6 +108,7 @@ impl Driver {
                 |pso| Ok(pso.clone()),
             )
         });
+        let skipped = action == WarmAction::Skip;
         if skipped {
             assert_eq!(result.unwrap_err().code(), E_ABORT);
         } else {
@@ -208,7 +209,7 @@ fn a_b_a(identity_b: WindowsIdentity) {
 
     let b = disk(&scratch.0, identity_b);
     assert!(
-        !b.on_disk(PSO),
+        b.cached_size(PSO).is_none(),
         "A's on-disk blob must not be a warmup hit for B"
     );
     assert!(!driver.request(&b, BLOB_B, true));
@@ -270,7 +271,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     drop(memory);
 
     let next_process = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
-    assert!(!next_process.on_disk(PSO));
+    assert!(next_process.cached_size(PSO).is_none());
     assert_eq!(
         fs::read_dir(&scratch.0).unwrap().count(),
         legacy_blobs.len()
@@ -310,7 +311,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     broken[HEADER] ^= 1;
     fs::write(&path, broken).unwrap();
     assert!(
-        a.on_disk(PSO),
+        a.cached_size(PSO).is_some(),
         "prewarm stat still sees a file of the expected size"
     );
     driver.request(&a, BLOB_A, false);
@@ -461,14 +462,14 @@ fn a_process_store_keeps_to_the_cap_it_is_given() {
     for _ in 0..2 {
         assert!(!driver.request(&none, BLOB_A, true), "nothing retained to pass over for");
         driver.assert_calls(&[Call::Compiled]);
-        assert!(!none.on_disk(PSO));
+        assert!(none.cached_size(PSO).is_none());
     }
     assert!(none.pending.lock().unwrap().is_empty());
 
     let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
     assert!(!driver.request(&room, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
-    assert!(room.on_disk(PSO));
+    assert!(room.cached_size(PSO).is_some());
     assert!(driver.request(&room, BLOB_A, true), "retained: passed over");
     assert!(!driver.request(&room, BLOB_A, false));
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);

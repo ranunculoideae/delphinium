@@ -17,7 +17,7 @@
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
-//! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
+//! that blob on the thread that asks ([`claim`]). Kept
 //! alive, each of the 95,000 held its own cache of the driver's code and
 //! its SPIR-V in the host's memory for the whole run (11.7 GB resident in
 //! one run, the size of the blobs on disk), for the few thousand a
@@ -177,16 +177,17 @@ impl Pending {
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
-        let skip = super::manifest::can_skip(
-            warming,
-            expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
-        );
+        use super::blobs::WarmAction;
+        let action = expected.as_deref().map_or(WarmAction::Create, super::blobs::warm_action);
+        let skip = super::manifest::can_skip(warming, expected.is_some(), action == WarmAction::Skip);
+        let mut preload = action == WarmAction::Preload;
         let warmed = warm_or_make(
             skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (made, decision) = super::blobs::unless_on_disk(warming && !preload, host);
+                preload |= decision == WarmAction::Preload;
+                let passed = decision == WarmAction::Skip;
                 let name = super::blobs::take_last_name();
                 if made.is_some() || passed {
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
@@ -216,10 +217,13 @@ impl Pending {
             notify_done();
             return;
         };
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        if made.is_none() || !self.release_if_unasked(keep_resident || preload) {
+            if preload && made.is_some() {
+                PRELOADED.fetch_add(1, Ordering::Relaxed);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            if (keep_drawn || keep_quad || preload) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
@@ -480,6 +484,34 @@ fn keep_drawn_pipeline(key: &str) -> bool {
     !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
+// NVIDIA under Wine can spend a frame or more restoring large graphics
+// PSOs even on a driver cache hit. Every sampled long stall had a blob
+// of at least 128 KiB. Size is only a proxy for both cost and residency.
+// Bound the bytes selected and independently check actual memory pressure.
+const PRELOAD_MIN: u64 = 128 * 1024;
+const PRELOAD_BUDGET: u64 = 4 << 30;
+static PRELOADED: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_bytes(used: &AtomicU64, bytes: u64, available: u64) -> bool {
+    bytes >= PRELOAD_MIN && available >= 16 << 30
+        && used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(bytes).filter(|&total| total <= PRELOAD_BUDGET)
+        }).is_ok()
+}
+
+pub(super) fn reserve_preload(bytes: u64) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    if bytes < PRELOAD_MIN || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        || !*ENABLED.get_or_init(|| crate::host::host().is_some_and(|h| h.is_nvidia_wine()))
+    {
+        return false;
+    }
+    SystemCommit::sample_with_available().is_some_and(|(commit, available)| {
+        reserve_bytes(&USED, bytes, available.min(commit.headroom()))
+    })
+}
+
 struct SystemCommit {
     used: u64,
     limit: u64,
@@ -487,6 +519,10 @@ struct SystemCommit {
 
 impl SystemCommit {
     fn sample() -> Option<Self> {
+        Self::sample_with_available().map(|(commit, _)| commit)
+    }
+
+    fn sample_with_available() -> Option<(Self, u64)> {
         use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
         let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
         let mut info = PERFORMANCE_INFORMATION {
@@ -497,10 +533,11 @@ impl SystemCommit {
         if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
             return None;
         }
-        Some(Self {
+        let available = (info.PhysicalAvailable as u64).saturating_mul(info.PageSize as u64);
+        Some((Self {
             used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
             limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-        })
+        }, available))
     }
 
     fn headroom(&self) -> u64 {
@@ -1335,6 +1372,7 @@ fn progress() {
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                     tracing::info!(
                         made,
+                        preloaded_graphics = PRELOADED.load(Ordering::Relaxed),
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -1953,6 +1991,7 @@ fn say_drained() {
             compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
             compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+            preloaded_graphics = PRELOADED.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
@@ -2065,6 +2104,17 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn speculative_preloads_respect_size_memory_and_total_budget() {
+        let used = AtomicU64::new(PRELOAD_BUDGET - PRELOAD_MIN);
+        assert!(!reserve_bytes(&used, PRELOAD_MIN - 1, 32 << 30));
+        assert!(!reserve_bytes(&used, PRELOAD_MIN, 15 << 30));
+        assert!(!reserve_bytes(&used, u64::MAX, 32 << 30));
+        assert!(reserve_bytes(&used, PRELOAD_MIN, 16 << 30));
+        assert!(!reserve_bytes(&used, PRELOAD_MIN, 32 << 30));
+        assert_eq!(used.load(Ordering::Relaxed), PRELOAD_BUDGET);
     }
 
     #[test]

@@ -333,6 +333,9 @@ fn probed(bytes: &[u8], at: usize, reg: Option<u8>) -> Result<Vec<u8>, String> {
         let blob = &dxil.data[word(entry + 4)..][..word(entry + 8)];
         let mut payload = shaders::native::unpack(blob).map_err(|e| e.to_string())?;
         let Some(start) = memchr::memmem::find(&payload, &native.code) else { continue };
+        if pixel {
+            shaders::native::clear_probe_exports(&mut payload, start).map_err(|e| e.to_string())?;
+        }
         payload[start..start + code.len()].copy_from_slice(&code);
         let mut packed = vec![0x78, 0x01];
         for (n, block) in payload.chunks(0xFFFF).enumerate() {

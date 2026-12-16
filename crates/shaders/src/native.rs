@@ -578,6 +578,51 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
+/// Disable the original render target patches in a pixel probe. Applying
+/// them after replacing the exports would turn null exports back into
+/// color writes on paths which never reach the probed instruction.
+pub fn clear_probe_exports(fssm: &mut [u8], code_offset: usize) -> Result<(), ShaderError> {
+    let payload = fssm.get_mut(FSSM_HEADER..).ok_or(Malformed("missing probe payload"))?;
+    let slot = SLOTS.iter().find(|s| s.0 == HwStage::Ps).unwrap().1;
+    let record = u64_at(payload, slot)?;
+    let start = usize::try_from(record).map_err(|_| Malformed("invalid pixel record"))?;
+    let data = payload.get(start..).ok_or(Malformed("missing pixel record"))?;
+    if code_offset.checked_sub(FSSM_HEADER).map(|at| at as u64) != Some(u64_at(data, 0)?) {
+        return Err(Malformed("probe is not in the pixel program"));
+    }
+    let at = start + RECORD_SIZE as usize + PS_PATCHES;
+    let patches = payload.get_mut(at..at + MRTS * PATCH_BYTES)
+        .ok_or(Malformed("missing pixel export patches"))?;
+    for patch in patches.chunks_exact_mut(PATCH_BYTES) {
+        patch[..4].fill(0xff);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_probe_disables_only_the_original_pixel_patches() {
+    let record = 0x80usize;
+    let code = record + RECORD_SIZE as usize + PS_PATCHES + MRTS * PATCH_BYTES;
+    let mut fssm = vec![0; FSSM_HEADER + code + 8];
+    let payload = &mut fssm[FSSM_HEADER..];
+    payload[0x30..0x38].copy_from_slice(&(record as u64).to_le_bytes());
+    payload[record..record + 8].copy_from_slice(&(code as u64).to_le_bytes());
+    let stage = record + RECORD_SIZE as usize;
+    payload[stage + PS_PATCH_SIZE] = 2;
+    payload[code..].fill(0x42);
+    let mut expected = fssm.clone();
+    for mrt in 0..MRTS {
+        let at = FSSM_HEADER + stage + PS_PATCHES + mrt * PATCH_BYTES;
+        expected[at..at + 4].fill(0xff);
+    }
+    assert!(clear_probe_exports(&mut fssm, code).is_err());
+    assert!(clear_probe_exports(&mut fssm[..FSSM_HEADER + code - 1], FSSM_HEADER + code).is_err());
+    clear_probe_exports(&mut fssm, FSSM_HEADER + code).unwrap();
+    assert_eq!(fssm, expected);
+    let StageIo::Ps { patches, .. } = ps_io(&fssm[FSSM_HEADER + stage..], 8).unwrap() else { unreachable!() };
+    assert!(patches.is_empty());
+}
+
 /// The program whose record is at `start` in the FSSM payload.
 fn program(payload: &[u8], stage: HwStage, start: u64) -> Result<NativeProgram, ShaderError> {
     let record =

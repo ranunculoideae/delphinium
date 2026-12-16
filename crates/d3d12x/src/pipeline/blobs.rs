@@ -159,13 +159,20 @@ impl Store {
         Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
-    fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
-            return true;
+    fn cached_size(&self, name: &str) -> Option<u64> {
+        if let Some(blob) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+            return Some(blob.len() as u64);
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        let m = std::fs::metadata(path_of(self.entries.as_ref()?, name)).ok()?;
+        (m.is_file() && m.len() > HEADER as u64).then(|| m.len() - HEADER as u64)
+    }
+
+    fn warm_action(&self, name: &str) -> WarmAction {
+        match self.cached_size(name) {
+            None => WarmAction::Create,
+            Some(bytes) if super::make::reserve_preload(bytes) => WarmAction::Preload,
+            Some(_) => WarmAction::Skip,
+        }
     }
 }
 
@@ -407,10 +414,17 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WarmAction {
+    Create,
+    Skip,
+    Preload,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static WARMING: std::cell::Cell<(bool, WarmAction)> = const { std::cell::Cell::new((false, WarmAction::Create)) };
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -432,30 +446,25 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
     store()?.entries.as_deref()
 }
 
-/// Whether the blob named `name` is queued for the writer or on disk
-/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
-pub(crate) fn on_disk(name: &str) -> bool {
-    store().is_some_and(|store| store.on_disk(name))
+/// Decide from the manifest without describing the pipeline.
+pub(super) fn warm_action(name: &str) -> WarmAction {
+    store().map_or(WarmAction::Create, |store| store.warm_action(name))
 }
 
-/// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
-/// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
-/// nothing of it ([`passed_over`]). For a pipeline made at the menu for
-/// its blob alone (`super::make`): at a start after the first, every one.
-pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+/// Without a manifest hit the name becomes known only inside `make`.
+/// Return the same decision to the caller so it keeps any preloaded PSO.
+pub(super) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, WarmAction) {
+    let previous = WARMING.replace((warming, WarmAction::Create));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
+    let (_, action) = WARMING.replace(previous);
+    (made, action)
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
 pub(crate) fn passed_over() -> bool {
-    WARMING.get().1
+    WARMING.get().1 == WarmAction::Skip
 }
 
 /// Runs `f` counting the pipelines it creates as in play: made by a title
@@ -680,8 +689,11 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    if WARMING.get().0 && kind != "compute" && let Some(store) = store {
+        let action = store.warm_action(name);
+        WARMING.set((false, action));
+    }
+    if passed_over() {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);

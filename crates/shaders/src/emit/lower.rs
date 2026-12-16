@@ -5701,6 +5701,12 @@ impl<'a> Lower<'a> {
     // in clip position can change which pixels the star covers.
     fn guest_mad(&mut self, offset: usize, a: V, b: V, c: V) -> V {
         let rules = super::by_hash::current_lowering();
+        // Mixed fusion in the vertex decode and transforms shifts clip
+        // position and the previous frame projection. Only two variants also need a row
+        // of the previous frame matrix for the software rasterizer.
+        if rules.mesh_projection.contains(&offset) {
+            return self.wide_mad(a, b, c);
+        }
         // All three initial coordinates feed the mirror projection. Leaving
         // 0x274 split changed both projected components on input 44.
         if rules.mirror_frame && matches!(offset,
@@ -5724,10 +5730,10 @@ impl<'a> Lower<'a> {
         let double = self.s.m.double();
         let [x, y, z] = [a, b, c].map(|v| self.s.m.cast(self.cur, Cast::FpExt, v, double));
         // The product of two f32 operands fits exactly in f64. Fma
-        // preserves the rounded sum for skin, star and mirror transforms
+        // preserves the rounded sum for skin, star, mirror and mesh transforms
         // while saving one double operation per guest multiply-add.
         let rules = super::by_hash::current_lowering();
-        let r = if (rules.skin_roots || rules.star_hash || rules.mirror_frame) && !under_wine() {
+        let r = if (rules.skin_roots || rules.star_hash || rules.mirror_frame || !rules.mesh_projection.is_empty()) && !under_wine() {
             self.s.op(self.cur, "tertiary.f64", Attr::ReadNone, double, 47, &[x, y, z])
         } else {
             let p = self.s.m.bin(self.cur, Bin::Mul, x, y);
@@ -5923,13 +5929,14 @@ impl<'a> Lower<'a> {
     /// `f` as an f16 in the low bits, toward zero: DXIL `legacyF32ToF16` (an overflow is
     /// the largest half, `0x7BFF`).
     fn f16_bits(&mut self, f: V) -> V {
-        // On NVIDIA under Wine vertex arithmetic can keep the entire
+        // On NVIDIA under Wine vertex and mesh arithmetic can keep the entire
         // f32 mantissa through a narrow/widen pair. Make RTZ explicit
         // for all finite inputs. The native conversion can round
         // finite overflow to infinity. Saturate the magnitude before
         // restoring the sign, leaving infinities and NaNs
         // to the native conversion.
-        if !(under_wine() && host_uses_wave32() && matches!(&self.x.native.io, StageIo::Vs { .. }))
+        if !(under_wine() && host_uses_wave32()
+            && matches!(&self.x.native.io, StageIo::Vs { .. } | StageIo::Ms(_)))
         {
             return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
@@ -12242,6 +12249,8 @@ impl<'a> Lower<'a> {
                     // At 0x109c a low reciprocal shifts the skin blend
                     // across 1, changing sqrt(1 - blend) from NaN to finite.
                     || (lowering.dust_skin && matches!(inst.machine.offset, 0x109c | 0x2a6c | 0x2ae8 | 0x2b48 | 0x2bb0 | 0x2c10))
+                    // The weight from 0x8e8 moves the final blend across 1.
+                    || (lowering.default_decal && matches!(inst.machine.offset, 0x8e8 | 0x19cc | 0x1a48 | 0x1aa8 | 0x1b10 | 0x1b70))
                     || (lowering.wet_decal && matches!(inst.machine.offset, 0x488c | 0x4908 | 0x4968 | 0x49d0 | 0x4a30));
                 // One ULP in the cube reciprocal changes the sine hash
                 // by a third of a turn on the second star of seed 3.
@@ -12259,7 +12268,13 @@ impl<'a> Lower<'a> {
                 let mirror = (lowering.mirror_frame && matches!(offset, 0x8cc | 0x8e4))
                     || matches!(lowering.mirror_scale, Some(MirrorScale::Wide(sites)) if sites.contains(&offset));
                 let mirror_float = matches!(lowering.mirror_scale, Some(MirrorScale::Float(sites)) if sites.contains(&offset));
-                let r = if (star || spline || water || mirror || decal_reciprocal || lowering.dynamic_particle || lowering.skin_roots) && !under_wine() {
+                // Both decal normals are packed to 12 bits and read on later draws.
+                // A one-step packing error can grow even with unchanged inputs.
+                let normal_feedback = (lowering.wet_decal && matches!(inst.machine.offset, 0x164 | 0x4f08 | 0x5254))
+                    || (lowering.dust_skin && matches!(inst.machine.offset, 0x16c | 0x30f4 | 0x48f4));
+                let r = if normal_feedback
+                    || ((star || spline || water || mirror || decal_reciprocal || lowering.dynamic_particle || lowering.skin_roots) && !under_wine())
+                {
                     self.wide_inverse(a, r, false)
                 } else if self.cascade.is_some() || lowering.mesh_depth || lowering.caustics || lowering.skinning || lowering.histogram_luminance || lowering.occlusion_depth || depth_scale || timestep || waveform || interior || attenuation || weather || mirror_float || decal_reciprocal || transmission || lowering.dissolve || bloom || lowering.temporal_static || star || spline || water || lowering.ray_prepass || lowering.octa_projection || lowering.skin_roots || lowering.particle_roots || lowering.skin_frame.is_some() {
                     let zero = self.s.m.f32(0);
@@ -12291,6 +12306,12 @@ impl<'a> Lower<'a> {
                     _ => 12,
                 };
                 let rules = super::by_hash::current_lowering();
+                // The two decals decode and re-encode sRGB in place. Small log2 and
+                // exp2 errors darken even unchanged texels over repeated draws.
+                let decal_color = (rules.wet_decal && matches!(inst.machine.offset,
+                    600 | 612 | 660 | 672 | 720 | 732 | 19920 | 19940 | 19984 | 20004 | 20048 | 20068))
+                    || (rules.dust_skin && matches!(inst.machine.offset,
+                        472 | 484 | 532 | 544 | 592 | 604 | 12208 | 12228 | 12272 | 12292 | 12336 | 12356));
                 // Octa subtracts dot(p, axis) / dot(normalize(p), axis)
                 // from length(p). Errors in the basis and either length
                 // can dominate the small residual exported in parameter 6.
@@ -12332,7 +12353,11 @@ impl<'a> Lower<'a> {
                         let inv = self.s.m.bin(c, Bin::SDiv, half, denom);
                         self.fmad(inv, error, r)
                     }
-                    24 if rules.length_sqrt == Some(inst.machine.offset) || rules.ray_prepass || rules.octa_projection || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || (rules.spline_estimate && inst.machine.offset == 0x10c4) => {
+                    // Dust encodes entry 15 with paired square roots before reading
+                    // it on the next draw. On RTX PRO 6000 a five-ULP error here
+                    // shifts the color in entry 11 by 53 ULP after sixteen draws.
+                    24 if (rules.dust_skin && (18008..=18440).contains(&inst.machine.offset))
+                        || rules.length_sqrt == Some(inst.machine.offset) || rules.ray_prepass || rules.octa_projection || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || (rules.spline_estimate && inst.machine.offset == 0x10c4) => {
                         // One Newton step for the length. The residual a-r*r
                         // needs a fused product even on native Windows.
                         let r = self.unary(24, a);
@@ -12340,11 +12365,10 @@ impl<'a> Lower<'a> {
                         let neg = self.s.m.bin(c, Bin::Sub, zero, r);
                         let error = if under_wine() { self.fmad(neg, r, a) } else { self.wide_mad(neg, r, a) };
                         let half = self.s.m.f32(0.5f32.to_bits());
-                        // A zero-length ray makes the Newton correction
-                        // inf * 0. Avoid forming it, since a NaN can change
-                        // the hit mask on Wine. Every positive f32 input
-                        // has a square root greater than this floor.
-                        let denom = if rules.ray_prepass {
+                        // Zero is valid for both ray lengths and decal channels.
+                        // Avoid inf * 0 in the correction, which can survive the
+                        // NaN check on Wine. All positive f32 roots exceed this floor.
+                        let denom = if rules.ray_prepass || rules.dust_skin {
                             let floor = self.s.m.f32(1e-30f32.to_bits());
                             self.max_min(true, r, floor)
                         } else { r };
@@ -12367,7 +12391,7 @@ impl<'a> Lower<'a> {
                         let valid = self.s.m.cmp(c, pred::OEQ, result, result);
                         self.s.m.select(c, valid, result, r)
                     }
-                    23 if rules.histogram_luminance || (rules.skin_frame.is_some() && inst.machine.offset == 0x112f4)
+                    23 if decal_color || rules.histogram_luminance || (rules.skin_frame.is_some() && inst.machine.offset == 0x112f4)
                         || (rules.water_seed && matches!(inst.machine.offset, 2304 | 2348))
                         || (rules.probe_endpoints && inst.machine.offset == 1948) => {
                         // The secondary skin position uses pow(abs(cos), k).
@@ -12390,13 +12414,13 @@ impl<'a> Lower<'a> {
                         let power = self.s.m.bin(c, Bin::AShr, e, shift);
                         let power = self.s.m.cast(c, Cast::SiToFp, power, self.s.t.f32);
                         let r = self.water_curve(x, power, true);
-                        if rules.histogram_luminance || rules.skin_frame.is_some() || rules.probe_endpoints {
+                        if decal_color || rules.histogram_luminance || rules.skin_frame.is_some() || rules.probe_endpoints {
                             // Preserve native log2 for zero and subnormal inputs.
                             let min = self.s.m.f32(f32::MIN_POSITIVE.to_bits());
                             let normal = self.s.m.cmp(c, pred::OGE, a, min);
                             let native = self.unary(23, a);
                             // A histogram range can overflow when divided by a tiny minimum.
-                            let normal = if rules.histogram_luminance || rules.probe_endpoints {
+                            let normal = if decal_color || rules.histogram_luminance || rules.probe_endpoints {
                                 self.s.m.bin(c, Bin::And, normal, finite)
                             } else {
                                 normal
@@ -12411,7 +12435,7 @@ impl<'a> Lower<'a> {
                     // Both water prepasses multiply the ray weight
                     // by exp2. A low estimate biases the result.
                     21 if (rules.ray_prepass && matches!(inst.machine.offset, 0x848 | 0x974))
-                        || rules.histogram_luminance || (rules.skin_frame.is_some() && matches!(inst.machine.offset, 0xe740 | 0x10558 | 0x11200))
+                        || decal_color || rules.histogram_luminance || (rules.skin_frame.is_some() && matches!(inst.machine.offset, 0xe740 | 0x10558 | 0x11200))
                         || (rules.water_seed && matches!(inst.machine.offset, 2316 | 2360)) => {
                         let n = self.unary(26, a);
                         let x = self.s.m.bin(c, Bin::Sub, a, n);
@@ -12425,7 +12449,7 @@ impl<'a> Lower<'a> {
                         let native = self.unary(21, a);
                         // A zero input can send log2(0) into exp2. Subtracting
                         // round(-inf) from -inf would turn zero into a NaN.
-                        let regular = if rules.histogram_luminance || rules.ray_prepass {
+                        let regular = if decal_color || rules.histogram_luminance || rules.ray_prepass {
                             let low = self.s.m.f32((-126.0f32).to_bits());
                             let normal = self.s.m.cmp(c, pred::OGE, a, low);
                             self.s.m.bin(c, Bin::And, regular, normal)
@@ -12434,10 +12458,12 @@ impl<'a> Lower<'a> {
                         };
                         self.s.m.select(c, regular, y, native)
                     }
-                    25 if (rules.wet_decal && matches!(inst.machine.offset, 0x150 | 0x4b74 | 0x4bf4))
-                        || (rules.dust_skin && matches!(inst.machine.offset, 0x128 | 0x2d54 | 0x2dd4)) => {
-                        // The comparison at 0x4c78 or 0x2e58 consumes a near-zero
-                        // projection. Round the inverse length only once.
+                    25 if (rules.wet_decal && matches!(inst.machine.offset, 0x150 | 0x5f4 | 0x2798 | 0x2d24 | 0x2d64 | 0x3e58 | 0x4b74 | 0x4bf4))
+                        || (rules.default_decal && matches!(inst.machine.offset, 0x128 | 0x1cb0 | 0x1d30))
+                        || (rules.dust_skin && matches!(inst.machine.offset, 0x128 | 0x5a8 | 0x144c | 0x2d54 | 0x2dd4)) => {
+                        // The comparison at 0x4c78, 0x2e58 or 0x1db4 consumes a near-zero
+                        // projection. The earlier inverse lengths also affect the packed
+                        // normals carried between draws. Round only once.
                         let r = self.unary(25, a);
                         let refined = self.wide_inverse(a, r, true);
                         // At 1 - 2^-23 the first Newton step from 1 lands
@@ -13956,7 +13982,21 @@ impl<'a> Lower<'a> {
                 let bits = self.as_int(f);
                 let bias = self.s.m.i32(0x1000);
                 let rounded = self.s.m.bin(self.cur, Bin::Add, bits, bias);
+                // NVIDIA can retain the biased f32 through a half round trip.
+                // Clear the discarded bits so both paths see the same sample.
+                let keep = self.s.m.i32(0xffff_e000);
+                let rounded = self.s.m.bin(self.cur, Bin::And, rounded, keep);
                 f = self.as_float(rounded);
+            }
+            if super::by_hash::current_lowering().ped_uv_rtz {
+                // These prepasses convert just the two interpolated UVs. NVIDIA
+                // under Wine can fold the half round trip into the A16 sample,
+                // shifting the normal used by the dependent lookup. Discard the
+                // low mantissa bits explicitly before the native RTZ conversion.
+                let bits = self.as_int(f);
+                let keep = self.s.m.i32(0xffff_e000);
+                let bits = self.s.m.bin(self.cur, Bin::And, bits, keep);
+                f = self.as_float(bits);
             }
             return float_result(self, f);
         }

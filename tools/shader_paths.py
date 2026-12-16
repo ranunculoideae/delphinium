@@ -15,8 +15,8 @@ import sys
 from shader_report import REVIEW, read_results
 
 # Rejected heap moves read unwritten LDS. The comparison excludes the
-# page bucket where the interpreter and GPU diverge. See the heap audit
-# in docs/shader-difference-audit.md and the heap_check example.
+# page bucket where the interpreter and GPU diverge. See the heap_check
+# example.
 HEAP_REJECTION = {
     "39998898c90889b2", "c042a10ed3428758", "d89ff746914b8cf7", "e5d3e62bd4dfc1fb",
 }

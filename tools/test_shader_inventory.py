@@ -1,54 +1,62 @@
-"""Reconcile the published snapshot even without the local device logs."""
-import re
+"""Reconcile shader inventory totals directly from the report."""
+import csv
+import io
+import tempfile
 import unittest
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-
-AUDIT = Path(__file__).resolve().parents[1] / "docs" / "shader-difference-audit.md"
-ARCHIVE_KEYS = 25_889
-
-
-def counts(heading, columns):
-    lines = iter(AUDIT.read_text(encoding="utf-8").splitlines())
-    next(line for line in lines if line.startswith(f"| {heading} |"))
-    next(lines)  # Markdown alignment row
-    for line in lines:
-        if not line.startswith("|"):
-            break
-        fields = [field.strip() for field in line.strip("|").split("|")]
-        yield fields[0], [int(value.replace(",", "")) for value in fields[1:1 + columns]]
+import shader_paths
 
 
 class InventoryTests(unittest.TestCase):
-    def test_each_snapshot_column_covers_the_archive_once(self):
-        for heading, width in (("Selected implementation", 3), ("Verdict", 2)):
-            with self.subTest(table=heading):
-                rows = [values for _, values in counts(heading, width)]
-                self.assertEqual([sum(col) for col in zip(*rows, strict=True)], [ARCHIVE_KEYS] * width)
+    def setUp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            keys = [f"{n:016x}" for n in range(5)]
+            (root / f"{keys[0]}.compute.hlsl").touch()
+            (root / "inventory").write_text("".join(f"{key}\n" for key in keys))
+            (root / "scenes").touch()
+            for name, verdicts in {
+                "windows": ["differs", "narrowed", "fusion-sensitive", None, None],
+                "linux": ["equal", "equal", "equal", "equal", "no-coverage"],
+                "hand": ["equal"],
+            }.items():
+                (root / name).write_text("".join(
+                    f"{keys[i]}\t{verdict}\tshader\tdetail\n"
+                    for i, verdict in enumerate(verdicts) if verdict
+                ))
+            files = ["inventory", "windows", "linux", "hand", "hand", "scenes", "."]
+            args = ["shader_paths", *(str(root / name) for name in files)]
+            out, err = io.StringIO(), io.StringIO()
+            with patch("sys.argv", args), redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(shader_paths.main(), 1)
+            self.rows = list(csv.DictReader(io.StringIO(out.getvalue()), delimiter="\t"))
+            self.totals = {(device, status): int(n) for device, status, n in
+                           csv.reader(io.StringIO(err.getvalue()), delimiter="\t")}
+            self.keys = keys
 
-    def test_windows_breakdown_accounts_for_every_unresolved_path(self):
-        rows = dict(counts("Selected implementation", 3))
-        reasons = counts("Reason the selected Windows path remained unresolved", 1)
-        self.assertEqual(sum(values[0] for _, values in reasons), rows["Unresolved"][0])
+    def test_each_device_reports_every_key_once(self):
+        for device in ("windows", "linux"):
+            rows = [row for row in self.rows if row["device"] == device]
+            self.assertCountEqual([row["program"] for row in rows], self.keys)
+            counts = Counter(row["status"] for row in rows)
+            self.assertEqual(counts, {s: n for (d, s), n in self.totals.items() if d == device})
 
-    def test_pending_stages_match_selected_windows_paths(self):
-        pending = dict(counts("Selected implementation", 3))["Pending"][0]
-        match = re.search(
-            r"At the ([\d,]+) pending checkpoint, ([\d,]+) pixel translations and ([\d,]+)\s+mesh translations",
-            AUDIT.read_text(encoding="utf-8"),
-        )
-        self.assertIsNotNone(match)
-        reported, pixel, mesh = (int(n.replace(",", "")) for n in match.groups())
-        self.assertEqual(reported, pending)
-        self.assertEqual(pixel + mesh, pending)
+    def test_combined_totals_count_each_key_once(self):
+        self.assertEqual({s: n for (d, s), n in self.totals.items() if d == "combined"}, {
+            "exact on compared words": 1, "conditional": 1, "unresolved": 2, "pending": 1,
+        })
 
-    def test_translation_conditional_totals_exclude_open_fusion_cases(self):
-        rows = dict(counts("Verdict", 2))
-        excluded = {"Equal on compared words", "Unresolved", "Fusion-sensitive", "Pending"}
-        self.assertTrue(excluded <= rows.keys())
-        conditional = [v for label, v in rows.items() if label not in excluded]
-        windows, linux = (sum(col) for col in zip(*conditional, strict=True))
-        self.assertIn(
-            f"{windows:,} Windows and {linux:,} Linux conditional results",
-            AUDIT.read_text(encoding="utf-8"),
-        )
+    def test_missing_windows_results_remain_visible(self):
+        pending = [row["program"] for row in self.rows
+                   if row["device"] == "windows" and row["status"] == "pending"]
+        self.assertCountEqual(pending, self.keys[3:])
+
+    def test_fusion_sensitive_is_excluded_from_conditional(self):
+        self.assertEqual(self.totals["windows", "conditional"], 1)
+        self.assertEqual(self.totals["windows", "unresolved"], 1)
+        self.assertEqual([r["translation"] for r in self.rows if r["status"] == "conditional"],
+                         ["narrowed"])

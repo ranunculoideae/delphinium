@@ -5,6 +5,9 @@
 // - each walk of the console's ray-tracing structure (`// site N`) is a host ray query of the structure view
 //   the walk reads (ffd9788ba9fec033.compute.views); the root load before it (header +48) is the constant 1, so the
 //   root test's skip is gone and an empty structure is a miss of the query;
+// - each near walk and its optional continuation share one inline query in shadow_near.hlsli.
+//   The continuation advances the origin past a close back face when material flag 13 is set.
+//   Its result is consumed at the original continuation site, before the independent far walk;
 // - each walk's candidate body, the alpha test of a non-opaque shadow caster, is shadow_alpha_commits()
 //   (shadow_alpha_test.hlsli, one function for the sites of every RTShadowTrace32 program: each site's
 //   body was that function): the translation's block from the opaque test to J, the decision
@@ -166,6 +169,7 @@ uint spvPackHalf2x16(float2 value)
 }
 
 #include "shadow_alpha_test.hlsli"
+#include "shadow_near.hlsli"
 
 // A quad permutation with FI set sees the register an inactive lane
 // last wrote. Never issue WaveReadLaneAt with an inactive source.
@@ -2364,60 +2368,27 @@ void comp_main()
                             uint _7524;
                             bool _180951;
                             bool _190985;
+                            NearResult continuation0 = (NearResult)0;
+                            bool continuation0Enabled = false;
                             if (_3966)
                             {
                                 // site 0 (console E 0x1fc8, X 0x2ea8): the walk is a host ray query of scene0; the root load before
                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                 {
-                                    float3 rq_origin = float3(asfloat(_3856), asfloat(_3857), asfloat(_3858));
-                                    float3 rq_direction = float3(_2068, _2082, _2072);
-                                    float rq_tmin = max(_3901, 0.0f);
-                                    float rq_tmax = asfloat(1166016512u);
-                                    bool rq_hit = false;
-                                    float rq_t = 0.0f;
-                                    float2 rq_bary = 0.0f.xx;
-                                    bool rq_front = false;
-                                    uint rq_count = 0u;
-                                    if ((rq_tmin < rq_tmax) && !isnan(_3901) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    NearResult nearHit = trace_near(casters, _68, float3(asfloat(_3856), asfloat(_3857), asfloat(_3858)), float3(_2068, _2082, _2072), _3901, asfloat(1166016512u), continuation0Enabled, continuation0);
+                                    if (nearHit.hit)
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                        while (rq.Proceed())
-                                        {
-                                            // the walk's stop (console 0x2dcc): the lane leaves where 65535u > its count of passes fails
-                                            if (!(65535u > rq_count))
-                                            {
-                                                rq.Abort();
-                                                break;
-                                            }
-                                            rq_count = rq_count + 1u;
-                                            // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                            {
-                                                rq.CommitNonOpaqueTriangleHit();
-                                                break;
-                                            }
-                                        }
-                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                        {
-                                            rq_hit = true;
-                                            rq_t = rq.CommittedRayT();
-                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                            rq_front = rq.CommittedTriangleFrontFace();
-                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                            rt_geometry = rq.CommittedGeometryIndex();
-                                            rt_primitive = rq.CommittedPrimitiveIndex();
-                                        }
+                                        rt_contribution = nearHit.contribution;
+                                        rt_geometry = nearHit.geometry;
+                                        rt_primitive = nearHit.primitive;
                                     }
-                                    _7507 = rq_hit ? asuint(rq_bary.y) : 0u; // v25 BaryJ
-                                    _7508 = rq_hit ? asuint(rq_bary.x) : 0u; // v26 BaryI
-                                    _7509 = rq_hit ? (rq_front ? 254u : 255u) : 0u; // v28 HitKind
-                                    _7510 = rq_count; // v41 count
-                                    _7511 = rq_hit ? 1u : 0u; // v42 Hit
-                                    _7512 = rq_hit ? 1u : 0u; // v43 Instance
-                                    _7513 = rq_hit ? asuint(rq_t) : 1166016512u; // v45 CommittedTOrEntry
+                                    _7507 = nearHit.hit ? asuint(nearHit.bary.y) : 0u; // v25 BaryJ
+                                    _7508 = nearHit.hit ? asuint(nearHit.bary.x) : 0u; // v26 BaryI
+                                    _7509 = nearHit.hit ? (nearHit.front ? 254u : 255u) : 0u; // v28 HitKind
+                                    _7510 = nearHit.count; // v41 count
+                                    _7511 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                    _7512 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                    _7513 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v45 CommittedTOrEntry
                                     _7514 = _3390; // the walk's scratch: its value at E
                                     _7515 = _2548; // the walk's scratch: its value at E
                                     _7516 = _3391; // the walk's scratch: its value at E
@@ -2518,17 +2489,10 @@ void comp_main()
                                 if (0u != _7511)
                                 {
                                     uint _7527 = _148 & 4294967040u;
-                                    uint _7528 = _3859 & 255u;
                                     uint64_t _7530 = uint64_t(_7512 >> 3u) << 6ull;
                                     uint _7531 = uint(_7530);
                                     uint _7534 = _7531 + _7527;
                                     uint _7540 = 52u | _7534;
-                                    uint _7543 = (((_7528 + uint(_7530 >> 32ull)) + uint(_7534 < _7531)) & 255u) << 16u;
-                                    uint _7545 = min(((_7540 >> 16u) | _7543), 2097151u);
-                                    uint _7548 = min((_7545 << 3u), 2147483584u) >> 2u;
-                                    float2 _7555 = asfloat(uint2(0u, 0u));
-                                    uint _7558 = asuint(_7555.x);
-                                    uint _7568 = min((_153 + _7558), NULL_SLOT);
                                     uint _7575 = rt_contribution;
                                     uint _7671;
                                     uint _7672;
@@ -2541,12 +2505,6 @@ void comp_main()
                                     }
                                     else
                                     {
-                                        uint _7580 = 60u | _7534;
-                                        uint _7583 = min(((_7580 >> 16u) | _7543), 2097151u);
-                                        uint _7586 = min((_7583 << 3u), 2147483584u) >> 2u;
-                                        float2 _7593 = asfloat(uint2(0u, 0u));
-                                        uint _7596 = asuint(_7593.x);
-                                        uint _7606 = min((_153 + _7596), NULL_SLOT);
                                         uint _7613 = 0u;
                                         uint64_t _7618 = uint64_t(_7511 >> 3u) << 6ull;
                                         uint _7621 = uint(_7618 >> 32ull);
@@ -2554,12 +2512,6 @@ void comp_main()
                                         uint _7624 = uint(_7623);
                                         uint _7627 = _7624 + uint(_7618);
                                         uint _7631 = (uint(_7623 >> 32ull) + _7621) + uint(_7627 < _7624);
-                                        uint _7632 = 48u | _7627;
-                                        uint _7637 = min(((_7632 >> 16u) | ((_7631 & 255u) << 16u)), 2097151u);
-                                        uint _7640 = min((_7637 << 3u), 2147483584u) >> 2u;
-                                        float2 _7647 = asfloat(uint2(0u, 0u));
-                                        uint _7650 = asuint(_7647.x);
-                                        uint _7660 = min((_153 + _7650), NULL_SLOT);
                                         _7671 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                         _7672 = _7631;
                                         _7673 = _7621;
@@ -2621,12 +2573,6 @@ void comp_main()
                                     }
                                     else
                                     {
-                                        uint _7684 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                        uint _7689 = asuint(asfloat(table_lists.Load<uint>((_7684 >> 2u) * 4 + 0)));
-                                        uint _7690 = min(_7689, NULL_SLOT);
-                                        uint _7699 = asuint(asfloat(view_shifts.Load<uint>((min((min(_7689, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                        uint _7700 = _7678 * 116u;
-                                        uint _7701 = _7700 + _7699;
                                         uint _190493;
                                         uint _190496;
                                         uint _190499;
@@ -2651,29 +2597,10 @@ void comp_main()
                                         uint _190556;
                                         bool _190989;
                                         bool _191221;
-                                        if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_7690).Load<uint>((min(((_7701 < _7699) ? _7700 : _7701), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                        if (continuation0Enabled)
                                         {
-                                            bool _7713 = _7674 && _7676;
-                                            uint4 _7714 = WaveActiveBallot(_7713);
-                                            uint _7717 = WaveReadLaneAt(_3866, firstbitlow(_7714.x));
-                                            precise float _7718 = 0.001000000047497451305389404296875f + _7675;
-                                            uint64_t _7720 = uint64_t(_7717) << 8ull;
-                                            precise float _7725 = _2072 * _7718;
-                                            precise float _7726 = _7725 + asfloat(_3858);
-                                            uint _7727 = uint(_7720) | 48u;
-                                            precise float _7729 = _2082 * _7718;
-                                            precise float _7730 = _7729 + asfloat(_3857);
-                                            uint _7735 = min(((_7727 >> 16u) | ((uint(_7720 >> 32ull) & 255u) << 16u)), 2097151u);
-                                            uint _7738 = min((_7735 << 3u), 2147483584u) >> 2u;
-                                            float2 _7745 = asfloat(uint2(0u, 0u));
-                                            uint _7748 = asuint(_7745.x);
-                                            uint _7758 = min((_153 + _7748), NULL_SLOT);
                                             uint _7767 = 1u;
-                                            precise float _7769 = _2068 * _7718;
-                                            precise float _7770 = _7769 + asfloat(_3856);
                                             bool _7771 = int(_7767) > int(0u);
-                                            uint4 _7774 = WaveActiveBallot(_7674 && (_7676 && _7771));
-                                            uint _7775 = _7774.x;
                                             uint _11258;
                                             uint _11259;
                                             uint _11260;
@@ -2700,55 +2627,20 @@ void comp_main()
                                                 // site 1 (console E 0x3098, X 0x3f60): the walk is a host ray query of scene0; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
-                                                    float3 rq_origin = float3(_7770, _7730, _7726);
-                                                    float3 rq_direction = float3(_2068, _2082, _2072);
-                                                    float rq_tmin = max(_3901, 0.0f);
-                                                    float rq_tmax = asfloat(1166016512u);
-                                                    bool rq_hit = false;
-                                                    float rq_t = 0.0f;
-                                                    float2 rq_bary = 0.0f.xx;
-                                                    bool rq_front = false;
-                                                    uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_3901) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    NearResult nearHit = continuation0;
+                                                    if (nearHit.hit)
                                                     {
-                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                        rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                        while (rq.Proceed())
-                                                        {
-                                                            // the walk's stop (console 0x3e8c): the lane leaves where 65535u > its count of passes fails
-                                                            if (!(65535u > rq_count))
-                                                            {
-                                                                rq.Abort();
-                                                                break;
-                                                            }
-                                                            rq_count = rq_count + 1u;
-                                                            // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                            {
-                                                                rq.CommitNonOpaqueTriangleHit();
-                                                                break;
-                                                            }
-                                                        }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                        {
-                                                            rq_hit = true;
-                                                            rq_t = rq.CommittedRayT();
-                                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                                            rq_front = rq.CommittedTriangleFrontFace();
-                                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                            rt_geometry = rq.CommittedGeometryIndex();
-                                                            rt_primitive = rq.CommittedPrimitiveIndex();
-                                                        }
+                                                        rt_contribution = nearHit.contribution;
+                                                        rt_geometry = nearHit.geometry;
+                                                        rt_primitive = nearHit.primitive;
                                                     }
-                                                    _11258 = rq_hit ? asuint(rq_bary.y) : _7507; // v25 BaryJ
-                                                    _11259 = rq_hit ? asuint(rq_bary.x) : _7508; // v26 BaryI
-                                                    _11260 = rq_hit ? (rq_front ? 254u : 255u) : _7509; // v28 HitKind
-                                                    _11261 = rq_count; // v41 count
-                                                    _11262 = rq_hit ? 1u : 0u; // v42 Hit
-                                                    _11263 = rq_hit ? 1u : 0u; // v43 Instance
-                                                    _11265 = rq_hit ? asuint(rq_t) : 1166016512u; // v49 CommittedTOrEntry
+                                                    _11258 = nearHit.hit ? asuint(nearHit.bary.y) : _7507; // v25 BaryJ
+                                                    _11259 = nearHit.hit ? asuint(nearHit.bary.x) : _7508; // v26 BaryI
+                                                    _11260 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _7509; // v28 HitKind
+                                                    _11261 = nearHit.count; // v41 count
+                                                    _11262 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                                    _11263 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                                    _11265 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v49 CommittedTOrEntry
                                                     _11264 = 0u; // the walk's scratch: its value at E
                                                     _11266 = _7673; // the walk's scratch: its value at E
                                                     _11267 = _7517; // the walk's scratch: its value at E
@@ -4423,60 +4315,27 @@ void comp_main()
                                     uint _19933;
                                     bool _180986;
                                     bool _191001;
+                                    NearResult continuation3 = (NearResult)0;
+                                    bool continuation3Enabled = false;
                                     if (_16443)
                                     {
                                         // site 3 (console E 0x5e00, X 0x6cf8): the walk is a host ray query of scene0; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
-                                            float3 rq_origin = float3(asfloat(_16341), asfloat(_16342), asfloat(_16343));
-                                            float3 rq_direction = float3(_15941, _15936, _15945);
-                                            float rq_tmin = max(_16382, 0.0f);
-                                            float rq_tmax = asfloat(1166016512u);
-                                            bool rq_hit = false;
-                                            float rq_t = 0.0f;
-                                            float2 rq_bary = 0.0f.xx;
-                                            bool rq_front = false;
-                                            uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_16382) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            NearResult nearHit = trace_near(casters, _68, float3(asfloat(_16341), asfloat(_16342), asfloat(_16343)), float3(_15941, _15936, _15945), _16382, asfloat(1166016512u), continuation3Enabled, continuation3);
+                                            if (nearHit.hit)
                                             {
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                while (rq.Proceed())
-                                                {
-                                                    // the walk's stop (console 0x6c14): the lane leaves where 65535u > its count of passes fails
-                                                    if (!(65535u > rq_count))
-                                                    {
-                                                        rq.Abort();
-                                                        break;
-                                                    }
-                                                    rq_count = rq_count + 1u;
-                                                    // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                    {
-                                                        rq.CommitNonOpaqueTriangleHit();
-                                                        break;
-                                                    }
-                                                }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                {
-                                                    rq_hit = true;
-                                                    rq_t = rq.CommittedRayT();
-                                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                                    rq_front = rq.CommittedTriangleFrontFace();
-                                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                    rt_geometry = rq.CommittedGeometryIndex();
-                                                    rt_primitive = rq.CommittedPrimitiveIndex();
-                                                }
+                                                rt_contribution = nearHit.contribution;
+                                                rt_geometry = nearHit.geometry;
+                                                rt_primitive = nearHit.primitive;
                                             }
-                                            _19923 = rq_hit ? asuint(rq_bary.y) : 0u; // v25 BaryJ
-                                            _19924 = rq_hit ? asuint(rq_bary.x) : 0u; // v26 BaryI
-                                            _19925 = rq_hit ? (rq_front ? 254u : 255u) : 0u; // v28 HitKind
-                                            _19926 = rq_count; // v41 count
-                                            _19927 = rq_hit ? 1u : 0u; // v42 Hit
-                                            _19928 = rq_hit ? 1u : 0u; // v43 Instance
-                                            _19929 = rq_hit ? asuint(rq_t) : 1166016512u; // v45 CommittedTOrEntry
+                                            _19923 = nearHit.hit ? asuint(nearHit.bary.y) : 0u; // v25 BaryJ
+                                            _19924 = nearHit.hit ? asuint(nearHit.bary.x) : 0u; // v26 BaryI
+                                            _19925 = nearHit.hit ? (nearHit.front ? 254u : 255u) : 0u; // v28 HitKind
+                                            _19926 = nearHit.count; // v41 count
+                                            _19927 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                            _19928 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                            _19929 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v45 CommittedTOrEntry
                                             _19930 = _15925; // the walk's scratch: its value at E
                                             _19931 = _15926; // the walk's scratch: its value at E
                                             _19932 = _15931; // the walk's scratch: its value at E
@@ -4534,18 +4393,6 @@ void comp_main()
                                         bool _191007;
                                         if (0u != _19927)
                                         {
-                                            uint _19936 = _148 & 4294967040u;
-                                            uint _19937 = _16344 & 255u;
-                                            uint64_t _19939 = uint64_t(_19928 >> 3u) << 6ull;
-                                            uint _19940 = uint(_19939);
-                                            uint _19943 = _19940 + _19936;
-                                            uint _19949 = 52u | _19943;
-                                            uint _19952 = (((_19937 + uint(_19939 >> 32ull)) + uint(_19943 < _19940)) & 255u) << 16u;
-                                            uint _19954 = min(((_19949 >> 16u) | _19952), 2097151u);
-                                            uint _19957 = min((_19954 << 3u), 2147483584u) >> 2u;
-                                            float2 _19964 = asfloat(uint2(0u, 0u));
-                                            uint _19967 = asuint(_19964.x);
-                                            uint _19977 = min((_153 + _19967), NULL_SLOT);
                                             uint _19984 = rt_contribution;
                                             uint _20080;
                                             if (!(0u != _19928))
@@ -4554,23 +4401,6 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _19989 = 60u | _19943;
-                                                uint _19992 = min(((_19989 >> 16u) | _19952), 2097151u);
-                                                uint _19995 = min((_19992 << 3u), 2147483584u) >> 2u;
-                                                float2 _20002 = asfloat(uint2(0u, 0u));
-                                                uint _20005 = asuint(_20002.x);
-                                                uint _20015 = min((_153 + _20005), NULL_SLOT);
-                                                uint _20022 = 0u;
-                                                uint64_t _20027 = uint64_t(_19927 >> 3u) << 6ull;
-                                                uint64_t _20032 = uint64_t(asuint(asfloat(_20022))) << 8ull;
-                                                uint _20033 = uint(_20032);
-                                                uint _20036 = _20033 + uint(_20027);
-                                                uint _20041 = 48u | _20036;
-                                                uint _20046 = min(((_20041 >> 16u) | ((((uint(_20032 >> 32ull) + uint(_20027 >> 32ull)) + uint(_20036 < _20033)) & 255u) << 16u)), 2097151u);
-                                                uint _20049 = min((_20046 << 3u), 2147483584u) >> 2u;
-                                                float2 _20056 = asfloat(uint2(0u, 0u));
-                                                uint _20059 = asuint(_20056.x);
-                                                uint _20069 = min((_153 + _20059), NULL_SLOT);
                                                 _20080 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                             }
                                             bool _20081 = 254u != _19925;
@@ -4614,12 +4444,6 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _20090 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                uint _20095 = asuint(asfloat(table_lists.Load<uint>((_20090 >> 2u) * 4 + 0)));
-                                                uint _20096 = min(_20095, NULL_SLOT);
-                                                uint _20105 = asuint(asfloat(view_shifts.Load<uint>((min((min(_20095, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                uint _20106 = _20084 * 116u;
-                                                uint _20107 = _20106 + _20105;
                                                 uint _189850;
                                                 uint _189853;
                                                 uint _189856;
@@ -4636,29 +4460,10 @@ void comp_main()
                                                 uint _189889;
                                                 bool _191005;
                                                 bool _191237;
-                                                if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_20096).Load<uint>((min(((_20107 < _20105) ? _20106 : _20107), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                if (continuation3Enabled)
                                                 {
-                                                    bool _20119 = _20081 && _20083;
-                                                    uint4 _20120 = WaveActiveBallot(_20119);
-                                                    uint _20123 = WaveReadLaneAt(_16350, firstbitlow(_20120.x));
-                                                    precise float _20124 = 0.001000000047497451305389404296875f + _20082;
-                                                    uint64_t _20126 = uint64_t(_20123) << 8ull;
-                                                    precise float _20131 = _15945 * _20124;
-                                                    precise float _20132 = _20131 + asfloat(_16343);
-                                                    uint _20133 = uint(_20126) | 48u;
-                                                    precise float _20135 = _15936 * _20124;
-                                                    precise float _20136 = _20135 + asfloat(_16342);
-                                                    uint _20141 = min(((_20133 >> 16u) | ((uint(_20126 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                    uint _20144 = min((_20141 << 3u), 2147483584u) >> 2u;
-                                                    float2 _20151 = asfloat(uint2(0u, 0u));
-                                                    uint _20154 = asuint(_20151.x);
-                                                    uint _20164 = min((_153 + _20154), NULL_SLOT);
                                                     uint _20173 = 1u;
-                                                    precise float _20175 = _15941 * _20124;
-                                                    precise float _20176 = _20175 + asfloat(_16341);
                                                     bool _20177 = int(_20173) > int(0u);
-                                                    uint4 _20180 = WaveActiveBallot(_20081 && (_20083 && _20177));
-                                                    uint _20181 = _20180.x;
                                                     uint _23644;
                                                     uint _23645;
                                                     uint _23646;
@@ -4678,55 +4483,20 @@ void comp_main()
                                                         // site 4 (console E 0x6ee8, X 0x7db0): the walk is a host ray query of scene0; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
-                                                            float3 rq_origin = float3(_20176, _20136, _20132);
-                                                            float3 rq_direction = float3(_15941, _15936, _15945);
-                                                            float rq_tmin = max(_16382, 0.0f);
-                                                            float rq_tmax = asfloat(1166016512u);
-                                                            bool rq_hit = false;
-                                                            float rq_t = 0.0f;
-                                                            float2 rq_bary = 0.0f.xx;
-                                                            bool rq_front = false;
-                                                            uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_16382) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            NearResult nearHit = continuation3;
+                                                            if (nearHit.hit)
                                                             {
-                                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                while (rq.Proceed())
-                                                                {
-                                                                    // the walk's stop (console 0x7cdc): the lane leaves where 65535u > its count of passes fails
-                                                                    if (!(65535u > rq_count))
-                                                                    {
-                                                                        rq.Abort();
-                                                                        break;
-                                                                    }
-                                                                    rq_count = rq_count + 1u;
-                                                                    // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                    {
-                                                                        rq.CommitNonOpaqueTriangleHit();
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                {
-                                                                    rq_hit = true;
-                                                                    rq_t = rq.CommittedRayT();
-                                                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                    rq_front = rq.CommittedTriangleFrontFace();
-                                                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                    rt_geometry = rq.CommittedGeometryIndex();
-                                                                    rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                }
+                                                                rt_contribution = nearHit.contribution;
+                                                                rt_geometry = nearHit.geometry;
+                                                                rt_primitive = nearHit.primitive;
                                                             }
-                                                            _23644 = rq_hit ? asuint(rq_bary.y) : _19923; // v25 BaryJ
-                                                            _23645 = rq_hit ? asuint(rq_bary.x) : _19924; // v26 BaryI
-                                                            _23646 = rq_hit ? (rq_front ? 254u : 255u) : _19925; // v28 HitKind
-                                                            _23647 = rq_count; // v41 count
-                                                            _23648 = rq_hit ? 1u : 0u; // v42 Hit
-                                                            _23649 = rq_hit ? 1u : 0u; // v43 Instance
-                                                            _23650 = rq_hit ? asuint(rq_t) : 1166016512u; // v49 CommittedTOrEntry
+                                                            _23644 = nearHit.hit ? asuint(nearHit.bary.y) : _19923; // v25 BaryJ
+                                                            _23645 = nearHit.hit ? asuint(nearHit.bary.x) : _19924; // v26 BaryI
+                                                            _23646 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _19925; // v28 HitKind
+                                                            _23647 = nearHit.count; // v41 count
+                                                            _23648 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                                            _23649 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                                            _23650 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v49 CommittedTOrEntry
                                                             _23651 = _19930; // the walk's scratch: its value at E
                                                             _23652 = _19932; // the walk's scratch: its value at E
                                                             _23653 = _19933; // the walk's scratch: its value at E
@@ -7575,60 +7345,27 @@ void comp_main()
                                         uint _34648;
                                         bool _181028;
                                         bool _191018;
+                                        NearResult continuation6 = (NearResult)0;
+                                        bool continuation6Enabled = false;
                                         if (_31092)
                                         {
                                             // site 6 (console E 0xb1e0, X 0xc0b8): the walk is a host ray query of scene0; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
-                                                float3 rq_origin = float3(asfloat(_30992), asfloat(_30993), asfloat(_30994));
-                                                float3 rq_direction = float3(_29380, _29393, _29383);
-                                                float rq_tmin = max(_31078, 0.0f);
-                                                float rq_tmax = asfloat(1166016512u);
-                                                bool rq_hit = false;
-                                                float rq_t = 0.0f;
-                                                float2 rq_bary = 0.0f.xx;
-                                                bool rq_front = false;
-                                                uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_31078) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                NearResult nearHit = trace_near(casters, _68, float3(asfloat(_30992), asfloat(_30993), asfloat(_30994)), float3(_29380, _29393, _29383), _31078, asfloat(1166016512u), continuation6Enabled, continuation6);
+                                                if (nearHit.hit)
                                                 {
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                    while (rq.Proceed())
-                                                    {
-                                                        // the walk's stop (console 0xbfe4): the lane leaves where 65535u > its count of passes fails
-                                                        if (!(65535u > rq_count))
-                                                        {
-                                                            rq.Abort();
-                                                            break;
-                                                        }
-                                                        rq_count = rq_count + 1u;
-                                                        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                        {
-                                                            rq.CommitNonOpaqueTriangleHit();
-                                                            break;
-                                                        }
-                                                    }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                    {
-                                                        rq_hit = true;
-                                                        rq_t = rq.CommittedRayT();
-                                                        rq_bary = rq.CommittedTriangleBarycentrics();
-                                                        rq_front = rq.CommittedTriangleFrontFace();
-                                                        rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                        rt_geometry = rq.CommittedGeometryIndex();
-                                                        rt_primitive = rq.CommittedPrimitiveIndex();
-                                                    }
+                                                    rt_contribution = nearHit.contribution;
+                                                    rt_geometry = nearHit.geometry;
+                                                    rt_primitive = nearHit.primitive;
                                                 }
-                                                _34628 = rq_hit ? asuint(rq_bary.y) : _28178; // v25 BaryJ
-                                                _34629 = rq_hit ? asuint(rq_bary.x) : _28179; // v26 BaryI
-                                                _34630 = rq_hit ? (rq_front ? 254u : 255u) : _28181; // v28 HitKind
-                                                _34631 = rq_count; // v46 count
-                                                _34632 = rq_hit ? 1u : 0u; // v49 Hit
-                                                _34633 = rq_hit ? 1u : 0u; // v50 Instance
-                                                _34634 = rq_hit ? asuint(rq_t) : 1166016512u; // v52 CommittedTOrEntry
+                                                _34628 = nearHit.hit ? asuint(nearHit.bary.y) : _28178; // v25 BaryJ
+                                                _34629 = nearHit.hit ? asuint(nearHit.bary.x) : _28179; // v26 BaryI
+                                                _34630 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _28181; // v28 HitKind
+                                                _34631 = nearHit.count; // v46 count
+                                                _34632 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                _34633 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                _34634 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v52 CommittedTOrEntry
                                                 _34635 = _30995; // the walk's scratch: its value at E
                                                 _34636 = _29397; // the walk's scratch: its value at E
                                                 _34637 = _30996; // the walk's scratch: its value at E
@@ -7748,13 +7485,6 @@ void comp_main()
                                                 uint _34655 = uint(_34654);
                                                 uint _34658 = _34655 + _34651;
                                                 uint _34662 = (_34652 + uint(_34654 >> 32ull)) + uint(_34658 < _34655);
-                                                uint _34664 = 52u | _34658;
-                                                uint _34667 = (_34662 & 255u) << 16u;
-                                                uint _34669 = min(((_34664 >> 16u) | _34667), 2097151u);
-                                                uint _34672 = min((_34669 << 3u), 2147483584u) >> 2u;
-                                                float2 _34679 = asfloat(uint2(0u, 0u));
-                                                uint _34682 = asuint(_34679.x);
-                                                uint _34692 = min((_153 + _34682), NULL_SLOT);
                                                 uint _34699 = rt_contribution;
                                                 uint _34795;
                                                 uint _34796;
@@ -7767,25 +7497,9 @@ void comp_main()
                                                 }
                                                 else
                                                 {
-                                                    uint _34704 = 60u | _34658;
-                                                    uint _34707 = min(((_34704 >> 16u) | _34667), 2097151u);
-                                                    uint _34710 = min((_34707 << 3u), 2147483584u) >> 2u;
-                                                    float2 _34717 = asfloat(uint2(0u, 0u));
-                                                    uint _34720 = asuint(_34717.x);
-                                                    uint _34730 = min((_153 + _34720), NULL_SLOT);
-                                                    uint _34737 = 0u;
                                                     uint64_t _34742 = uint64_t(_34632 >> 3u) << 6ull;
                                                     uint _34743 = uint(_34742);
                                                     uint _34745 = uint(_34742 >> 32ull);
-                                                    uint64_t _34747 = uint64_t(asuint(asfloat(_34737))) << 8ull;
-                                                    uint _34748 = uint(_34747);
-                                                    uint _34751 = _34748 + _34743;
-                                                    uint _34756 = 48u | _34751;
-                                                    uint _34761 = min(((_34756 >> 16u) | ((((uint(_34747 >> 32ull) + _34745) + uint(_34751 < _34748)) & 255u) << 16u)), 2097151u);
-                                                    uint _34764 = min((_34761 << 3u), 2147483584u) >> 2u;
-                                                    float2 _34771 = asfloat(uint2(0u, 0u));
-                                                    uint _34774 = asuint(_34771.x);
-                                                    uint _34784 = min((_153 + _34774), NULL_SLOT);
                                                     _34795 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                                     _34796 = _34743;
                                                     _34797 = _34745;
@@ -7851,12 +7565,6 @@ void comp_main()
                                                 }
                                                 else
                                                 {
-                                                    uint _34807 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                    uint _34812 = asuint(asfloat(table_lists.Load<uint>((_34807 >> 2u) * 4 + 0)));
-                                                    uint _34813 = min(_34812, NULL_SLOT);
-                                                    uint _34822 = asuint(asfloat(view_shifts.Load<uint>((min((min(_34812, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                    uint _34823 = _34801 * 116u;
-                                                    uint _34824 = _34823 + _34822;
                                                     uint _189101;
                                                     uint _189104;
                                                     uint _189107;
@@ -7883,29 +7591,10 @@ void comp_main()
                                                     uint _189170;
                                                     bool _191022;
                                                     bool _191254;
-                                                    if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_34813).Load<uint>((min(((_34824 < _34822) ? _34823 : _34824), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                    if (continuation6Enabled)
                                                     {
-                                                        bool _34836 = _34798 && _34800;
-                                                        uint4 _34837 = WaveActiveBallot(_34836);
-                                                        uint _34840 = WaveReadLaneAt(_31003, firstbitlow(_34837.x));
-                                                        precise float _34841 = 0.001000000047497451305389404296875f + _34799;
-                                                        uint64_t _34843 = uint64_t(_34840) << 8ull;
-                                                        precise float _34848 = _29383 * _34841;
-                                                        precise float _34849 = _34848 + asfloat(_30994);
-                                                        uint _34850 = uint(_34843) | 48u;
-                                                        precise float _34852 = _29393 * _34841;
-                                                        precise float _34853 = _34852 + asfloat(_30993);
-                                                        uint _34858 = min(((_34850 >> 16u) | ((uint(_34843 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                        uint _34861 = min((_34858 << 3u), 2147483584u) >> 2u;
-                                                        float2 _34868 = asfloat(uint2(0u, 0u));
-                                                        uint _34871 = asuint(_34868.x);
-                                                        uint _34881 = min((_153 + _34871), NULL_SLOT);
                                                         uint _34890 = 1u;
-                                                        precise float _34892 = _29380 * _34841;
-                                                        precise float _34893 = _34892 + asfloat(_30992);
                                                         bool _34894 = int(_34890) > int(0u);
-                                                        uint4 _34897 = WaveActiveBallot(_34798 && (_34800 && _34894));
-                                                        uint _34898 = _34897.x;
                                                         uint _38371;
                                                         uint _38372;
                                                         uint _38373;
@@ -7934,54 +7623,19 @@ void comp_main()
                                                             // site 7 (console E 0xc2a8, X 0xd140): the walk is a host ray query of scene0; the root load before
                                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                                             {
-                                                                float3 rq_origin = float3(_34893, _34853, _34849);
-                                                                float3 rq_direction = float3(_29380, _29393, _29383);
-                                                                float rq_tmin = max(_31078, 0.0f);
-                                                                float rq_tmax = asfloat(1166016512u);
-                                                                bool rq_hit = false;
-                                                                float rq_t = 0.0f;
-                                                                float2 rq_bary = 0.0f.xx;
-                                                                bool rq_front = false;
-                                                                uint rq_count = 0u;
-                                                                if ((rq_tmin < rq_tmax) && !isnan(_31078) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                NearResult nearHit = continuation6;
+                                                                if (nearHit.hit)
                                                                 {
-                                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                    while (rq.Proceed())
-                                                                    {
-                                                                        // the walk's stop (console 0xd06c): the lane leaves where 65535u > its count of passes fails
-                                                                        if (!(65535u > rq_count))
-                                                                        {
-                                                                            rq.Abort();
-                                                                            break;
-                                                                        }
-                                                                        rq_count = rq_count + 1u;
-                                                                        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                        {
-                                                                            rq.CommitNonOpaqueTriangleHit();
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                    {
-                                                                        rq_hit = true;
-                                                                        rq_t = rq.CommittedRayT();
-                                                                        rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                        rq_front = rq.CommittedTriangleFrontFace();
-                                                                        rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                        rt_geometry = rq.CommittedGeometryIndex();
-                                                                        rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                    }
+                                                                    rt_contribution = nearHit.contribution;
+                                                                    rt_geometry = nearHit.geometry;
+                                                                    rt_primitive = nearHit.primitive;
                                                                 }
-                                                                _38371 = rq_hit ? asuint(rq_bary.y) : _34628; // v25 BaryJ
-                                                                _38372 = rq_hit ? asuint(rq_bary.x) : _34629; // v26 BaryI
-                                                                _38373 = rq_count; // v46 count
-                                                                _38374 = rq_hit ? 1u : 0u; // v49 Hit
-                                                                _38375 = rq_hit ? 1u : 0u; // v50 Instance
-                                                                _38376 = rq_hit ? asuint(rq_t) : 1166016512u; // v55 CommittedTOrEntry
+                                                                _38371 = nearHit.hit ? asuint(nearHit.bary.y) : _34628; // v25 BaryJ
+                                                                _38372 = nearHit.hit ? asuint(nearHit.bary.x) : _34629; // v26 BaryI
+                                                                _38373 = nearHit.count; // v46 count
+                                                                _38374 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                                _38375 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                                _38376 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v55 CommittedTOrEntry
                                                                 _38377 = _34796; // the walk's scratch: its value at E
                                                                 _38378 = _34797; // the walk's scratch: its value at E
                                                                 _38379 = _34638; // the walk's scratch: its value at E
@@ -9796,60 +9450,27 @@ void comp_main()
                                                 uint _47065;
                                                 bool _181062;
                                                 bool _191034;
+                                                NearResult continuation9 = (NearResult)0;
+                                                bool continuation9Enabled = false;
                                                 if (_43597)
                                                 {
                                                     // site 9 (console E 0xef20, X 0xfe00): the walk is a host ray query of scene0; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
-                                                        float3 rq_origin = float3(asfloat(_43497), asfloat(_43498), asfloat(_43499));
-                                                        float3 rq_direction = float3(_43109, _43104, _43113);
-                                                        float rq_tmin = max(_43583, 0.0f);
-                                                        float rq_tmax = asfloat(1166016512u);
-                                                        bool rq_hit = false;
-                                                        float rq_t = 0.0f;
-                                                        float2 rq_bary = 0.0f.xx;
-                                                        bool rq_front = false;
-                                                        uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_43583) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        NearResult nearHit = trace_near(casters, _68, float3(asfloat(_43497), asfloat(_43498), asfloat(_43499)), float3(_43109, _43104, _43113), _43583, asfloat(1166016512u), continuation9Enabled, continuation9);
+                                                        if (nearHit.hit)
                                                         {
-                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                            rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                            while (rq.Proceed())
-                                                            {
-                                                                // the walk's stop (console 0xfd2c): the lane leaves where 65535u > its count of passes fails
-                                                                if (!(65535u > rq_count))
-                                                                {
-                                                                    rq.Abort();
-                                                                    break;
-                                                                }
-                                                                rq_count = rq_count + 1u;
-                                                                // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                {
-                                                                    rq.CommitNonOpaqueTriangleHit();
-                                                                    break;
-                                                                }
-                                                            }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                            {
-                                                                rq_hit = true;
-                                                                rq_t = rq.CommittedRayT();
-                                                                rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                rq_front = rq.CommittedTriangleFrontFace();
-                                                                rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                rt_geometry = rq.CommittedGeometryIndex();
-                                                                rt_primitive = rq.CommittedPrimitiveIndex();
-                                                            }
+                                                            rt_contribution = nearHit.contribution;
+                                                            rt_geometry = nearHit.geometry;
+                                                            rt_primitive = nearHit.primitive;
                                                         }
-                                                        _47053 = rq_hit ? asuint(rq_bary.y) : _43067; // v25 BaryJ
-                                                        _47054 = rq_hit ? asuint(rq_bary.x) : _43068; // v26 BaryI
-                                                        _47055 = rq_hit ? (rq_front ? 254u : 255u) : _43069; // v28 HitKind
-                                                        _47056 = rq_count; // v46 count
-                                                        _47057 = rq_hit ? 1u : 0u; // v49 Hit
-                                                        _47058 = rq_hit ? 1u : 0u; // v50 Instance
-                                                        _47059 = rq_hit ? asuint(rq_t) : 1166016512u; // v52 CommittedTOrEntry
+                                                        _47053 = nearHit.hit ? asuint(nearHit.bary.y) : _43067; // v25 BaryJ
+                                                        _47054 = nearHit.hit ? asuint(nearHit.bary.x) : _43068; // v26 BaryI
+                                                        _47055 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _43069; // v28 HitKind
+                                                        _47056 = nearHit.count; // v46 count
+                                                        _47057 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                        _47058 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                        _47059 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v52 CommittedTOrEntry
                                                         _47060 = _43500; // the walk's scratch: its value at E
                                                         _47061 = _43090; // the walk's scratch: its value at E
                                                         _47062 = _43096; // the walk's scratch: its value at E
@@ -9910,18 +9531,6 @@ void comp_main()
                                                     bool _191040;
                                                     if (0u != _47057)
                                                     {
-                                                        uint _47068 = _148 & 4294967040u;
-                                                        uint _47069 = _43501 & 255u;
-                                                        uint64_t _47071 = uint64_t(_47058 >> 3u) << 6ull;
-                                                        uint _47072 = uint(_47071);
-                                                        uint _47075 = _47072 + _47068;
-                                                        uint _47081 = 52u | _47075;
-                                                        uint _47084 = (((_47069 + uint(_47071 >> 32ull)) + uint(_47075 < _47072)) & 255u) << 16u;
-                                                        uint _47086 = min(((_47081 >> 16u) | _47084), 2097151u);
-                                                        uint _47089 = min((_47086 << 3u), 2147483584u) >> 2u;
-                                                        float2 _47096 = asfloat(uint2(0u, 0u));
-                                                        uint _47099 = asuint(_47096.x);
-                                                        uint _47109 = min((_153 + _47099), NULL_SLOT);
                                                         uint _47116 = rt_contribution;
                                                         uint _47212;
                                                         uint _47213;
@@ -9932,24 +9541,8 @@ void comp_main()
                                                         }
                                                         else
                                                         {
-                                                            uint _47121 = 60u | _47075;
-                                                            uint _47124 = min(((_47121 >> 16u) | _47084), 2097151u);
-                                                            uint _47127 = min((_47124 << 3u), 2147483584u) >> 2u;
-                                                            float2 _47134 = asfloat(uint2(0u, 0u));
-                                                            uint _47137 = asuint(_47134.x);
-                                                            uint _47147 = min((_153 + _47137), NULL_SLOT);
-                                                            uint _47154 = 0u;
                                                             uint64_t _47159 = uint64_t(_47057 >> 3u) << 6ull;
                                                             uint _47162 = uint(_47159 >> 32ull);
-                                                            uint64_t _47164 = uint64_t(asuint(asfloat(_47154))) << 8ull;
-                                                            uint _47165 = uint(_47164);
-                                                            uint _47168 = _47165 + uint(_47159);
-                                                            uint _47173 = 48u | _47168;
-                                                            uint _47178 = min(((_47173 >> 16u) | ((((uint(_47164 >> 32ull) + _47162) + uint(_47168 < _47165)) & 255u) << 16u)), 2097151u);
-                                                            uint _47181 = min((_47178 << 3u), 2147483584u) >> 2u;
-                                                            float2 _47188 = asfloat(uint2(0u, 0u));
-                                                            uint _47191 = asuint(_47188.x);
-                                                            uint _47201 = min((_153 + _47191), NULL_SLOT);
                                                             _47212 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                                             _47213 = _47162;
                                                         }
@@ -9996,12 +9589,6 @@ void comp_main()
                                                         }
                                                         else
                                                         {
-                                                            uint _47223 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                            uint _47228 = asuint(asfloat(table_lists.Load<uint>((_47223 >> 2u) * 4 + 0)));
-                                                            uint _47229 = min(_47228, NULL_SLOT);
-                                                            uint _47238 = asuint(asfloat(view_shifts.Load<uint>((min((min(_47228, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                            uint _47239 = _47217 * 116u;
-                                                            uint _47240 = _47239 + _47238;
                                                             uint _188400;
                                                             uint _188403;
                                                             uint _188406;
@@ -10019,29 +9606,10 @@ void comp_main()
                                                             uint _188442;
                                                             bool _191038;
                                                             bool _191271;
-                                                            if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_47229).Load<uint>((min(((_47240 < _47238) ? _47239 : _47240), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                            if (continuation9Enabled)
                                                             {
-                                                                bool _47252 = _47214 && _47216;
-                                                                uint4 _47253 = WaveActiveBallot(_47252);
-                                                                uint _47256 = WaveReadLaneAt(_43507, firstbitlow(_47253.x));
-                                                                precise float _47257 = 0.001000000047497451305389404296875f + _47215;
-                                                                uint64_t _47259 = uint64_t(_47256) << 8ull;
-                                                                precise float _47264 = _43113 * _47257;
-                                                                precise float _47265 = _47264 + asfloat(_43499);
-                                                                uint _47266 = uint(_47259) | 48u;
-                                                                precise float _47268 = _43104 * _47257;
-                                                                precise float _47269 = _47268 + asfloat(_43498);
-                                                                uint _47274 = min(((_47266 >> 16u) | ((uint(_47259 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                                uint _47277 = min((_47274 << 3u), 2147483584u) >> 2u;
-                                                                float2 _47284 = asfloat(uint2(0u, 0u));
-                                                                uint _47287 = asuint(_47284.x);
-                                                                uint _47297 = min((_153 + _47287), NULL_SLOT);
                                                                 uint _47306 = 1u;
-                                                                precise float _47308 = _43109 * _47257;
-                                                                precise float _47309 = _47308 + asfloat(_43497);
                                                                 bool _47310 = int(_47306) > int(0u);
-                                                                uint4 _47313 = WaveActiveBallot(_47214 && (_47216 && _47310));
-                                                                uint _47314 = _47313.x;
                                                                 uint _50719;
                                                                 uint _50720;
                                                                 uint _50721;
@@ -10062,54 +9630,19 @@ void comp_main()
                                                                     // site 10 (console E 0xfff0, X 0x10e80): the walk is a host ray query of scene0; the root load before
                                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                                     {
-                                                                        float3 rq_origin = float3(_47309, _47269, _47265);
-                                                                        float3 rq_direction = float3(_43109, _43104, _43113);
-                                                                        float rq_tmin = max(_43583, 0.0f);
-                                                                        float rq_tmax = asfloat(1166016512u);
-                                                                        bool rq_hit = false;
-                                                                        float rq_t = 0.0f;
-                                                                        float2 rq_bary = 0.0f.xx;
-                                                                        bool rq_front = false;
-                                                                        uint rq_count = 0u;
-                                                                        if ((rq_tmin < rq_tmax) && !isnan(_43583) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                        NearResult nearHit = continuation9;
+                                                                        if (nearHit.hit)
                                                                         {
-                                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                            rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                            while (rq.Proceed())
-                                                                            {
-                                                                                // the walk's stop (console 0x10dac): the lane leaves where 65535u > its count of passes fails
-                                                                                if (!(65535u > rq_count))
-                                                                                {
-                                                                                    rq.Abort();
-                                                                                    break;
-                                                                                }
-                                                                                rq_count = rq_count + 1u;
-                                                                                // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                                {
-                                                                                    rq.CommitNonOpaqueTriangleHit();
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                            {
-                                                                                rq_hit = true;
-                                                                                rq_t = rq.CommittedRayT();
-                                                                                rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                                rq_front = rq.CommittedTriangleFrontFace();
-                                                                                rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                                rt_geometry = rq.CommittedGeometryIndex();
-                                                                                rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                            }
+                                                                            rt_contribution = nearHit.contribution;
+                                                                            rt_geometry = nearHit.geometry;
+                                                                            rt_primitive = nearHit.primitive;
                                                                         }
-                                                                        _50719 = rq_hit ? asuint(rq_bary.y) : _47053; // v25 BaryJ
-                                                                        _50720 = rq_hit ? asuint(rq_bary.x) : _47054; // v26 BaryI
-                                                                        _50721 = rq_count; // v46 count
-                                                                        _50722 = rq_hit ? 1u : 0u; // v49 Hit
-                                                                        _50723 = rq_hit ? 1u : 0u; // v50 Instance
-                                                                        _50724 = rq_hit ? asuint(rq_t) : 1166016512u; // v55 CommittedTOrEntry
+                                                                        _50719 = nearHit.hit ? asuint(nearHit.bary.y) : _47053; // v25 BaryJ
+                                                                        _50720 = nearHit.hit ? asuint(nearHit.bary.x) : _47054; // v26 BaryI
+                                                                        _50721 = nearHit.count; // v46 count
+                                                                        _50722 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                                        _50723 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                                        _50724 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v55 CommittedTOrEntry
                                                                         _50725 = _47213; // the walk's scratch: its value at E
                                                                         _50726 = _47062; // the walk's scratch: its value at E
                                                                         _50727 = _47063; // the walk's scratch: its value at E
@@ -14150,60 +13683,27 @@ void comp_main()
                             uint _64310;
                             bool _181102;
                             bool _191063;
+                            NearResult continuation12 = (NearResult)0;
+                            bool continuation12Enabled = false;
                             if (_60799)
                             {
                                 // site 12 (console E 0x15648, X 0x16528): the walk is a host ray query of scene0; the root load before
                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                 {
-                                    float3 rq_origin = float3(asfloat(_60697), asfloat(_60698), asfloat(_60699));
-                                    float3 rq_direction = float3(_58987, _59002, _58991);
-                                    float rq_tmin = max(_60738, 0.0f);
-                                    float rq_tmax = asfloat(1166016512u);
-                                    bool rq_hit = false;
-                                    float rq_t = 0.0f;
-                                    float2 rq_bary = 0.0f.xx;
-                                    bool rq_front = false;
-                                    uint rq_count = 0u;
-                                    if ((rq_tmin < rq_tmax) && !isnan(_60738) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                    NearResult nearHit = trace_near(casters, _68, float3(asfloat(_60697), asfloat(_60698), asfloat(_60699)), float3(_58987, _59002, _58991), _60738, asfloat(1166016512u), continuation12Enabled, continuation12);
+                                    if (nearHit.hit)
                                     {
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                        rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                        while (rq.Proceed())
-                                        {
-                                            // the walk's stop (console 0x1644c): the lane leaves where 65535u > its count of passes fails
-                                            if (!(65535u > rq_count))
-                                            {
-                                                rq.Abort();
-                                                break;
-                                            }
-                                            rq_count = rq_count + 1u;
-                                            // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                            {
-                                                rq.CommitNonOpaqueTriangleHit();
-                                                break;
-                                            }
-                                        }
-                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                        {
-                                            rq_hit = true;
-                                            rq_t = rq.CommittedRayT();
-                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                            rq_front = rq.CommittedTriangleFrontFace();
-                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                            rt_geometry = rq.CommittedGeometryIndex();
-                                            rt_primitive = rq.CommittedPrimitiveIndex();
-                                        }
+                                        rt_contribution = nearHit.contribution;
+                                        rt_geometry = nearHit.geometry;
+                                        rt_primitive = nearHit.primitive;
                                     }
-                                    _64294 = rq_hit ? asuint(rq_bary.y) : 0u; // v25 BaryJ
-                                    _64295 = rq_hit ? asuint(rq_bary.x) : 0u; // v26 BaryI
-                                    _64296 = rq_hit ? (rq_front ? 254u : 255u) : 0u; // v28 HitKind
-                                    _64297 = rq_count; // v41 count
-                                    _64298 = rq_hit ? 1u : 0u; // v42 Hit
-                                    _64299 = rq_hit ? 1u : 0u; // v43 Instance
-                                    _64300 = rq_hit ? asuint(rq_t) : 1166016512u; // v45 CommittedTOrEntry
+                                    _64294 = nearHit.hit ? asuint(nearHit.bary.y) : 0u; // v25 BaryJ
+                                    _64295 = nearHit.hit ? asuint(nearHit.bary.x) : 0u; // v26 BaryI
+                                    _64296 = nearHit.hit ? (nearHit.front ? 254u : 255u) : 0u; // v28 HitKind
+                                    _64297 = nearHit.count; // v41 count
+                                    _64298 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                    _64299 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                    _64300 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v45 CommittedTOrEntry
                                     _64301 = _59432; // the walk's scratch: its value at E
                                     _64302 = _60252; // the walk's scratch: its value at E
                                     _64303 = _60253; // the walk's scratch: its value at E
@@ -14305,13 +13805,6 @@ void comp_main()
                                     uint _64317 = uint(_64316);
                                     uint _64320 = _64317 + _64313;
                                     uint _64324 = (_64314 + uint(_64316 >> 32ull)) + uint(_64320 < _64317);
-                                    uint _64326 = 52u | _64320;
-                                    uint _64329 = (_64324 & 255u) << 16u;
-                                    uint _64331 = min(((_64326 >> 16u) | _64329), 2097151u);
-                                    uint _64334 = min((_64331 << 3u), 2147483584u) >> 2u;
-                                    float2 _64341 = asfloat(uint2(0u, 0u));
-                                    uint _64344 = asuint(_64341.x);
-                                    uint _64354 = min((_153 + _64344), NULL_SLOT);
                                     uint _64361 = rt_contribution;
                                     uint _64457;
                                     uint _64458;
@@ -14324,25 +13817,9 @@ void comp_main()
                                     }
                                     else
                                     {
-                                        uint _64366 = 60u | _64320;
-                                        uint _64369 = min(((_64366 >> 16u) | _64329), 2097151u);
-                                        uint _64372 = min((_64369 << 3u), 2147483584u) >> 2u;
-                                        float2 _64379 = asfloat(uint2(0u, 0u));
-                                        uint _64382 = asuint(_64379.x);
-                                        uint _64392 = min((_153 + _64382), NULL_SLOT);
-                                        uint _64399 = 0u;
                                         uint64_t _64404 = uint64_t(_64298 >> 3u) << 6ull;
                                         uint _64405 = uint(_64404);
                                         uint _64407 = uint(_64404 >> 32ull);
-                                        uint64_t _64409 = uint64_t(asuint(asfloat(_64399))) << 8ull;
-                                        uint _64410 = uint(_64409);
-                                        uint _64413 = _64410 + _64405;
-                                        uint _64418 = 48u | _64413;
-                                        uint _64423 = min(((_64418 >> 16u) | ((((uint(_64409 >> 32ull) + _64407) + uint(_64413 < _64410)) & 255u) << 16u)), 2097151u);
-                                        uint _64426 = min((_64423 << 3u), 2147483584u) >> 2u;
-                                        float2 _64433 = asfloat(uint2(0u, 0u));
-                                        uint _64436 = asuint(_64433.x);
-                                        uint _64446 = min((_153 + _64436), NULL_SLOT);
                                         _64457 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                         _64458 = _64405;
                                         _64459 = _64407;
@@ -14402,12 +13879,6 @@ void comp_main()
                                     }
                                     else
                                     {
-                                        uint _64469 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                        uint _64474 = asuint(asfloat(table_lists.Load<uint>((_64469 >> 2u) * 4 + 0)));
-                                        uint _64475 = min(_64474, NULL_SLOT);
-                                        uint _64484 = asuint(asfloat(view_shifts.Load<uint>((min((min(_64474, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                        uint _64485 = _64463 * 116u;
-                                        uint _64486 = _64485 + _64484;
                                         uint _187584;
                                         uint _187587;
                                         uint _187590;
@@ -14431,29 +13902,10 @@ void comp_main()
                                         uint _187644;
                                         bool _191067;
                                         bool _191291;
-                                        if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_64475).Load<uint>((min(((_64486 < _64484) ? _64485 : _64486), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                        if (continuation12Enabled)
                                         {
-                                            bool _64498 = _64460 && _64462;
-                                            uint4 _64499 = WaveActiveBallot(_64498);
-                                            uint _64502 = WaveReadLaneAt(_60706, firstbitlow(_64499.x));
-                                            precise float _64503 = 0.001000000047497451305389404296875f + _64461;
-                                            uint64_t _64505 = uint64_t(_64502) << 8ull;
-                                            precise float _64510 = _58991 * _64503;
-                                            precise float _64511 = _64510 + asfloat(_60699);
-                                            uint _64512 = uint(_64505) | 48u;
-                                            precise float _64514 = _59002 * _64503;
-                                            precise float _64515 = _64514 + asfloat(_60698);
-                                            uint _64520 = min(((_64512 >> 16u) | ((uint(_64505 >> 32ull) & 255u) << 16u)), 2097151u);
-                                            uint _64523 = min((_64520 << 3u), 2147483584u) >> 2u;
-                                            float2 _64530 = asfloat(uint2(0u, 0u));
-                                            uint _64533 = asuint(_64530.x);
-                                            uint _64543 = min((_153 + _64533), NULL_SLOT);
                                             uint _64552 = 1u;
-                                            precise float _64554 = _58987 * _64503;
-                                            precise float _64555 = _64554 + asfloat(_60697);
                                             bool _64556 = int(_64552) > int(0u);
-                                            uint4 _64559 = WaveActiveBallot(_64460 && (_64462 && _64556));
-                                            uint _64560 = _64559.x;
                                             uint _68037;
                                             uint _68038;
                                             uint _68039;
@@ -14479,55 +13931,20 @@ void comp_main()
                                                 // site 13 (console E 0x16718, X 0x175e0): the walk is a host ray query of scene0; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
-                                                    float3 rq_origin = float3(_64555, _64515, _64511);
-                                                    float3 rq_direction = float3(_58987, _59002, _58991);
-                                                    float rq_tmin = max(_60738, 0.0f);
-                                                    float rq_tmax = asfloat(1166016512u);
-                                                    bool rq_hit = false;
-                                                    float rq_t = 0.0f;
-                                                    float2 rq_bary = 0.0f.xx;
-                                                    bool rq_front = false;
-                                                    uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_60738) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    NearResult nearHit = continuation12;
+                                                    if (nearHit.hit)
                                                     {
-                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                        rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                        while (rq.Proceed())
-                                                        {
-                                                            // the walk's stop (console 0x1750c): the lane leaves where 65535u > its count of passes fails
-                                                            if (!(65535u > rq_count))
-                                                            {
-                                                                rq.Abort();
-                                                                break;
-                                                            }
-                                                            rq_count = rq_count + 1u;
-                                                            // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                            {
-                                                                rq.CommitNonOpaqueTriangleHit();
-                                                                break;
-                                                            }
-                                                        }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                        {
-                                                            rq_hit = true;
-                                                            rq_t = rq.CommittedRayT();
-                                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                                            rq_front = rq.CommittedTriangleFrontFace();
-                                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                            rt_geometry = rq.CommittedGeometryIndex();
-                                                            rt_primitive = rq.CommittedPrimitiveIndex();
-                                                        }
+                                                        rt_contribution = nearHit.contribution;
+                                                        rt_geometry = nearHit.geometry;
+                                                        rt_primitive = nearHit.primitive;
                                                     }
-                                                    _68037 = rq_hit ? asuint(rq_bary.y) : _64294; // v25 BaryJ
-                                                    _68038 = rq_hit ? asuint(rq_bary.x) : _64295; // v26 BaryI
-                                                    _68039 = rq_hit ? (rq_front ? 254u : 255u) : _64296; // v28 HitKind
-                                                    _68040 = rq_count; // v41 count
-                                                    _68041 = rq_hit ? 1u : 0u; // v42 Hit
-                                                    _68042 = rq_hit ? 1u : 0u; // v43 Instance
-                                                    _68043 = rq_hit ? asuint(rq_t) : 1166016512u; // v48 CommittedTOrEntry
+                                                    _68037 = nearHit.hit ? asuint(nearHit.bary.y) : _64294; // v25 BaryJ
+                                                    _68038 = nearHit.hit ? asuint(nearHit.bary.x) : _64295; // v26 BaryI
+                                                    _68039 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _64296; // v28 HitKind
+                                                    _68040 = nearHit.count; // v41 count
+                                                    _68041 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                                    _68042 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                                    _68043 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v48 CommittedTOrEntry
                                                     _68044 = 0u; // the walk's scratch: its value at E
                                                     _68045 = _64459; // the walk's scratch: its value at E
                                                     _68046 = _64304; // the walk's scratch: its value at E
@@ -16147,60 +15564,27 @@ void comp_main()
                                     uint _76682;
                                     bool _181136;
                                     bool _191079;
+                                    NearResult continuation15 = (NearResult)0;
+                                    bool continuation15Enabled = false;
                                     if (_73194)
                                     {
                                         // site 15 (console E 0x19480, X 0x1a360): the walk is a host ray query of scene0; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
-                                            float3 rq_origin = float3(asfloat(_73092), asfloat(_73093), asfloat(_73094));
-                                            float3 rq_direction = float3(_72692, _72687, _72696);
-                                            float rq_tmin = max(_73133, 0.0f);
-                                            float rq_tmax = asfloat(1166016512u);
-                                            bool rq_hit = false;
-                                            float rq_t = 0.0f;
-                                            float2 rq_bary = 0.0f.xx;
-                                            bool rq_front = false;
-                                            uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_73133) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            NearResult nearHit = trace_near(casters, _68, float3(asfloat(_73092), asfloat(_73093), asfloat(_73094)), float3(_72692, _72687, _72696), _73133, asfloat(1166016512u), continuation15Enabled, continuation15);
+                                            if (nearHit.hit)
                                             {
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                while (rq.Proceed())
-                                                {
-                                                    // the walk's stop (console 0x1a284): the lane leaves where 65535u > its count of passes fails
-                                                    if (!(65535u > rq_count))
-                                                    {
-                                                        rq.Abort();
-                                                        break;
-                                                    }
-                                                    rq_count = rq_count + 1u;
-                                                    // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                    {
-                                                        rq.CommitNonOpaqueTriangleHit();
-                                                        break;
-                                                    }
-                                                }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                {
-                                                    rq_hit = true;
-                                                    rq_t = rq.CommittedRayT();
-                                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                                    rq_front = rq.CommittedTriangleFrontFace();
-                                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                    rt_geometry = rq.CommittedGeometryIndex();
-                                                    rt_primitive = rq.CommittedPrimitiveIndex();
-                                                }
+                                                rt_contribution = nearHit.contribution;
+                                                rt_geometry = nearHit.geometry;
+                                                rt_primitive = nearHit.primitive;
                                             }
-                                            _76672 = rq_hit ? asuint(rq_bary.y) : 0u; // v25 BaryJ
-                                            _76673 = rq_hit ? asuint(rq_bary.x) : 0u; // v26 BaryI
-                                            _76674 = rq_hit ? (rq_front ? 254u : 255u) : 0u; // v28 HitKind
-                                            _76675 = rq_count; // v41 count
-                                            _76676 = rq_hit ? 1u : 0u; // v42 Hit
-                                            _76677 = rq_hit ? 1u : 0u; // v43 Instance
-                                            _76678 = rq_hit ? asuint(rq_t) : 1166016512u; // v45 CommittedTOrEntry
+                                            _76672 = nearHit.hit ? asuint(nearHit.bary.y) : 0u; // v25 BaryJ
+                                            _76673 = nearHit.hit ? asuint(nearHit.bary.x) : 0u; // v26 BaryI
+                                            _76674 = nearHit.hit ? (nearHit.front ? 254u : 255u) : 0u; // v28 HitKind
+                                            _76675 = nearHit.count; // v41 count
+                                            _76676 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                            _76677 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                            _76678 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v45 CommittedTOrEntry
                                             _76679 = _72677; // the walk's scratch: its value at E
                                             _76680 = _72678; // the walk's scratch: its value at E
                                             _76681 = _72682; // the walk's scratch: its value at E
@@ -16256,18 +15640,6 @@ void comp_main()
                                         bool _191085;
                                         if (0u != _76676)
                                         {
-                                            uint _76685 = _148 & 4294967040u;
-                                            uint _76686 = _73095 & 255u;
-                                            uint64_t _76688 = uint64_t(_76677 >> 3u) << 6ull;
-                                            uint _76689 = uint(_76688);
-                                            uint _76692 = _76689 + _76685;
-                                            uint _76698 = 52u | _76692;
-                                            uint _76701 = (((_76686 + uint(_76688 >> 32ull)) + uint(_76692 < _76689)) & 255u) << 16u;
-                                            uint _76703 = min(((_76698 >> 16u) | _76701), 2097151u);
-                                            uint _76706 = min((_76703 << 3u), 2147483584u) >> 2u;
-                                            float2 _76713 = asfloat(uint2(0u, 0u));
-                                            uint _76716 = asuint(_76713.x);
-                                            uint _76726 = min((_153 + _76716), NULL_SLOT);
                                             uint _76733 = rt_contribution;
                                             uint _76829;
                                             if (!(0u != _76677))
@@ -16276,23 +15648,6 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _76738 = 60u | _76692;
-                                                uint _76741 = min(((_76738 >> 16u) | _76701), 2097151u);
-                                                uint _76744 = min((_76741 << 3u), 2147483584u) >> 2u;
-                                                float2 _76751 = asfloat(uint2(0u, 0u));
-                                                uint _76754 = asuint(_76751.x);
-                                                uint _76764 = min((_153 + _76754), NULL_SLOT);
-                                                uint _76771 = 0u;
-                                                uint64_t _76776 = uint64_t(_76676 >> 3u) << 6ull;
-                                                uint64_t _76781 = uint64_t(asuint(asfloat(_76771))) << 8ull;
-                                                uint _76782 = uint(_76781);
-                                                uint _76785 = _76782 + uint(_76776);
-                                                uint _76790 = 48u | _76785;
-                                                uint _76795 = min(((_76790 >> 16u) | ((((uint(_76781 >> 32ull) + uint(_76776 >> 32ull)) + uint(_76785 < _76782)) & 255u) << 16u)), 2097151u);
-                                                uint _76798 = min((_76795 << 3u), 2147483584u) >> 2u;
-                                                float2 _76805 = asfloat(uint2(0u, 0u));
-                                                uint _76808 = asuint(_76805.x);
-                                                uint _76818 = min((_153 + _76808), NULL_SLOT);
                                                 _76829 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                             }
                                             bool _76830 = 254u != _76674;
@@ -16336,12 +15691,6 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _76839 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                uint _76844 = asuint(asfloat(table_lists.Load<uint>((_76839 >> 2u) * 4 + 0)));
-                                                uint _76845 = min(_76844, NULL_SLOT);
-                                                uint _76854 = asuint(asfloat(view_shifts.Load<uint>((min((min(_76844, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                uint _76855 = _76833 * 116u;
-                                                uint _76856 = _76855 + _76854;
                                                 uint _186929;
                                                 uint _186932;
                                                 uint _186935;
@@ -16358,29 +15707,10 @@ void comp_main()
                                                 uint _186968;
                                                 bool _191083;
                                                 bool _191306;
-                                                if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_76845).Load<uint>((min(((_76856 < _76854) ? _76855 : _76856), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                if (continuation15Enabled)
                                                 {
-                                                    bool _76868 = _76830 && _76832;
-                                                    uint4 _76869 = WaveActiveBallot(_76868);
-                                                    uint _76872 = WaveReadLaneAt(_73101, firstbitlow(_76869.x));
-                                                    precise float _76873 = 0.001000000047497451305389404296875f + _76831;
-                                                    uint64_t _76875 = uint64_t(_76872) << 8ull;
-                                                    precise float _76880 = _72696 * _76873;
-                                                    precise float _76881 = _76880 + asfloat(_73094);
-                                                    uint _76882 = uint(_76875) | 48u;
-                                                    precise float _76884 = _72687 * _76873;
-                                                    precise float _76885 = _76884 + asfloat(_73093);
-                                                    uint _76890 = min(((_76882 >> 16u) | ((uint(_76875 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                    uint _76893 = min((_76890 << 3u), 2147483584u) >> 2u;
-                                                    float2 _76900 = asfloat(uint2(0u, 0u));
-                                                    uint _76903 = asuint(_76900.x);
-                                                    uint _76913 = min((_153 + _76903), NULL_SLOT);
                                                     uint _76922 = 1u;
-                                                    precise float _76924 = _72692 * _76873;
-                                                    precise float _76925 = _76924 + asfloat(_73092);
                                                     bool _76926 = int(_76922) > int(0u);
-                                                    uint4 _76929 = WaveActiveBallot(_76830 && (_76832 && _76926));
-                                                    uint _76930 = _76929.x;
                                                     uint _80393;
                                                     uint _80394;
                                                     uint _80395;
@@ -16400,55 +15730,20 @@ void comp_main()
                                                         // site 16 (console E 0x1a550, X 0x1b418): the walk is a host ray query of scene0; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
-                                                            float3 rq_origin = float3(_76925, _76885, _76881);
-                                                            float3 rq_direction = float3(_72692, _72687, _72696);
-                                                            float rq_tmin = max(_73133, 0.0f);
-                                                            float rq_tmax = asfloat(1166016512u);
-                                                            bool rq_hit = false;
-                                                            float rq_t = 0.0f;
-                                                            float2 rq_bary = 0.0f.xx;
-                                                            bool rq_front = false;
-                                                            uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_73133) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            NearResult nearHit = continuation15;
+                                                            if (nearHit.hit)
                                                             {
-                                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                while (rq.Proceed())
-                                                                {
-                                                                    // the walk's stop (console 0x1b344): the lane leaves where 65535u > its count of passes fails
-                                                                    if (!(65535u > rq_count))
-                                                                    {
-                                                                        rq.Abort();
-                                                                        break;
-                                                                    }
-                                                                    rq_count = rq_count + 1u;
-                                                                    // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                    {
-                                                                        rq.CommitNonOpaqueTriangleHit();
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                {
-                                                                    rq_hit = true;
-                                                                    rq_t = rq.CommittedRayT();
-                                                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                    rq_front = rq.CommittedTriangleFrontFace();
-                                                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                    rt_geometry = rq.CommittedGeometryIndex();
-                                                                    rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                }
+                                                                rt_contribution = nearHit.contribution;
+                                                                rt_geometry = nearHit.geometry;
+                                                                rt_primitive = nearHit.primitive;
                                                             }
-                                                            _80393 = rq_hit ? asuint(rq_bary.y) : _76672; // v25 BaryJ
-                                                            _80394 = rq_hit ? asuint(rq_bary.x) : _76673; // v26 BaryI
-                                                            _80395 = rq_hit ? (rq_front ? 254u : 255u) : _76674; // v28 HitKind
-                                                            _80396 = rq_count; // v41 count
-                                                            _80397 = rq_hit ? 1u : 0u; // v42 Hit
-                                                            _80398 = rq_hit ? 1u : 0u; // v43 Instance
-                                                            _80399 = rq_hit ? asuint(rq_t) : 1166016512u; // v47 CommittedTOrEntry
+                                                            _80393 = nearHit.hit ? asuint(nearHit.bary.y) : _76672; // v25 BaryJ
+                                                            _80394 = nearHit.hit ? asuint(nearHit.bary.x) : _76673; // v26 BaryI
+                                                            _80395 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _76674; // v28 HitKind
+                                                            _80396 = nearHit.count; // v41 count
+                                                            _80397 = nearHit.hit ? 1u : 0u; // v42 Hit
+                                                            _80398 = nearHit.hit ? 1u : 0u; // v43 Instance
+                                                            _80399 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v47 CommittedTOrEntry
                                                             _80400 = _76679; // the walk's scratch: its value at E
                                                             _80401 = _76681; // the walk's scratch: its value at E
                                                             _80402 = _76682; // the walk's scratch: its value at E
@@ -19221,60 +18516,27 @@ void comp_main()
                                         uint _91320;
                                         bool _181172;
                                         bool _191096;
+                                        NearResult continuation18 = (NearResult)0;
+                                        bool continuation18Enabled = false;
                                         if (_87816)
                                         {
                                             // site 18 (console E 0x1e830, X 0x1f708): the walk is a host ray query of scene0; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
-                                                float3 rq_origin = float3(asfloat(_87716), asfloat(_87717), asfloat(_87718));
-                                                float3 rq_direction = float3(_86115, _86127, _86118);
-                                                float rq_tmin = max(_87802, 0.0f);
-                                                float rq_tmax = asfloat(1166016512u);
-                                                bool rq_hit = false;
-                                                float rq_t = 0.0f;
-                                                float2 rq_bary = 0.0f.xx;
-                                                bool rq_front = false;
-                                                uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_87802) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                NearResult nearHit = trace_near(casters, _68, float3(asfloat(_87716), asfloat(_87717), asfloat(_87718)), float3(_86115, _86127, _86118), _87802, asfloat(1166016512u), continuation18Enabled, continuation18);
+                                                if (nearHit.hit)
                                                 {
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                    while (rq.Proceed())
-                                                    {
-                                                        // the walk's stop (console 0x1f634): the lane leaves where 65535u > its count of passes fails
-                                                        if (!(65535u > rq_count))
-                                                        {
-                                                            rq.Abort();
-                                                            break;
-                                                        }
-                                                        rq_count = rq_count + 1u;
-                                                        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                        {
-                                                            rq.CommitNonOpaqueTriangleHit();
-                                                            break;
-                                                        }
-                                                    }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                    {
-                                                        rq_hit = true;
-                                                        rq_t = rq.CommittedRayT();
-                                                        rq_bary = rq.CommittedTriangleBarycentrics();
-                                                        rq_front = rq.CommittedTriangleFrontFace();
-                                                        rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                        rt_geometry = rq.CommittedGeometryIndex();
-                                                        rt_primitive = rq.CommittedPrimitiveIndex();
-                                                    }
+                                                    rt_contribution = nearHit.contribution;
+                                                    rt_geometry = nearHit.geometry;
+                                                    rt_primitive = nearHit.primitive;
                                                 }
-                                                _91300 = rq_hit ? asuint(rq_bary.y) : _84919; // v25 BaryJ
-                                                _91301 = rq_hit ? asuint(rq_bary.x) : _84920; // v26 BaryI
-                                                _91302 = rq_hit ? (rq_front ? 254u : 255u) : _84922; // v28 HitKind
-                                                _91303 = rq_count; // v46 count
-                                                _91304 = rq_hit ? 1u : 0u; // v49 Hit
-                                                _91305 = rq_hit ? 1u : 0u; // v50 Instance
-                                                _91306 = rq_hit ? asuint(rq_t) : 1166016512u; // v52 CommittedTOrEntry
+                                                _91300 = nearHit.hit ? asuint(nearHit.bary.y) : _84919; // v25 BaryJ
+                                                _91301 = nearHit.hit ? asuint(nearHit.bary.x) : _84920; // v26 BaryI
+                                                _91302 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _84922; // v28 HitKind
+                                                _91303 = nearHit.count; // v46 count
+                                                _91304 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                _91305 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                _91306 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v52 CommittedTOrEntry
                                                 _91307 = _87719; // the walk's scratch: its value at E
                                                 _91308 = _86132; // the walk's scratch: its value at E
                                                 _91309 = _87720; // the walk's scratch: its value at E
@@ -19395,12 +18657,6 @@ void comp_main()
                                                 uint _91330 = _91327 + _91323;
                                                 uint _91334 = (_91324 + uint(_91326 >> 32ull)) + uint(_91330 < _91327);
                                                 uint _91336 = 52u | _91330;
-                                                uint _91339 = (_91334 & 255u) << 16u;
-                                                uint _91341 = min(((_91336 >> 16u) | _91339), 2097151u);
-                                                uint _91344 = min((_91341 << 3u), 2147483584u) >> 2u;
-                                                float2 _91351 = asfloat(uint2(0u, 0u));
-                                                uint _91354 = asuint(_91351.x);
-                                                uint _91364 = min((_153 + _91354), NULL_SLOT);
                                                 uint _91371 = rt_contribution;
                                                 uint _91467;
                                                 uint _91468;
@@ -19415,12 +18671,6 @@ void comp_main()
                                                 }
                                                 else
                                                 {
-                                                    uint _91376 = 60u | _91330;
-                                                    uint _91379 = min(((_91376 >> 16u) | _91339), 2097151u);
-                                                    uint _91382 = min((_91379 << 3u), 2147483584u) >> 2u;
-                                                    float2 _91389 = asfloat(uint2(0u, 0u));
-                                                    uint _91392 = asuint(_91389.x);
-                                                    uint _91402 = min((_153 + _91392), NULL_SLOT);
                                                     uint _91409 = 0u;
                                                     uint64_t _91414 = uint64_t(_91304 >> 3u) << 6ull;
                                                     uint _91415 = uint(_91414);
@@ -19429,12 +18679,6 @@ void comp_main()
                                                     uint _91420 = uint(_91419);
                                                     uint _91423 = _91420 + _91415;
                                                     uint _91427 = (uint(_91419 >> 32ull) + _91417) + uint(_91423 < _91420);
-                                                    uint _91428 = 48u | _91423;
-                                                    uint _91433 = min(((_91428 >> 16u) | ((_91427 & 255u) << 16u)), 2097151u);
-                                                    uint _91436 = min((_91433 << 3u), 2147483584u) >> 2u;
-                                                    float2 _91443 = asfloat(uint2(0u, 0u));
-                                                    uint _91446 = asuint(_91443.x);
-                                                    uint _91456 = min((_153 + _91446), NULL_SLOT);
                                                     _91467 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                                     _91468 = _91427;
                                                     _91469 = _91415;
@@ -19501,12 +18745,6 @@ void comp_main()
                                                 }
                                                 else
                                                 {
-                                                    uint _91480 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                    uint _91485 = asuint(asfloat(table_lists.Load<uint>((_91480 >> 2u) * 4 + 0)));
-                                                    uint _91486 = min(_91485, NULL_SLOT);
-                                                    uint _91495 = asuint(asfloat(view_shifts.Load<uint>((min((min(_91485, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                    uint _91496 = _91474 * 116u;
-                                                    uint _91497 = _91496 + _91495;
                                                     uint _186177;
                                                     uint _186180;
                                                     uint _186183;
@@ -19533,29 +18771,10 @@ void comp_main()
                                                     uint _186246;
                                                     bool _191100;
                                                     bool _191322;
-                                                    if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_91486).Load<uint>((min(((_91497 < _91495) ? _91496 : _91497), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                    if (continuation18Enabled)
                                                     {
-                                                        bool _91509 = _91471 && _91473;
-                                                        uint4 _91510 = WaveActiveBallot(_91509);
-                                                        uint _91513 = WaveReadLaneAt(_87727, firstbitlow(_91510.x));
-                                                        precise float _91514 = 0.001000000047497451305389404296875f + _91472;
-                                                        uint64_t _91516 = uint64_t(_91513) << 8ull;
-                                                        precise float _91521 = _86118 * _91514;
-                                                        precise float _91522 = _91521 + asfloat(_87718);
-                                                        uint _91523 = uint(_91516) | 48u;
-                                                        precise float _91525 = _86127 * _91514;
-                                                        precise float _91526 = _91525 + asfloat(_87717);
-                                                        uint _91531 = min(((_91523 >> 16u) | ((uint(_91516 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                        uint _91534 = min((_91531 << 3u), 2147483584u) >> 2u;
-                                                        float2 _91541 = asfloat(uint2(0u, 0u));
-                                                        uint _91544 = asuint(_91541.x);
-                                                        uint _91554 = min((_153 + _91544), NULL_SLOT);
                                                         uint _91563 = 1u;
-                                                        precise float _91565 = _86115 * _91514;
-                                                        precise float _91566 = _91565 + asfloat(_87716);
                                                         bool _91567 = int(_91563) > int(0u);
-                                                        uint4 _91570 = WaveActiveBallot(_91471 && (_91473 && _91567));
-                                                        uint _91571 = _91570.x;
                                                         uint _95048;
                                                         uint _95049;
                                                         uint _95050;
@@ -19585,54 +18804,19 @@ void comp_main()
                                                             // site 19 (console E 0x1f8f8, X 0x20790): the walk is a host ray query of scene0; the root load before
                                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                                             {
-                                                                float3 rq_origin = float3(_91566, _91526, _91522);
-                                                                float3 rq_direction = float3(_86115, _86127, _86118);
-                                                                float rq_tmin = max(_87802, 0.0f);
-                                                                float rq_tmax = asfloat(1166016512u);
-                                                                bool rq_hit = false;
-                                                                float rq_t = 0.0f;
-                                                                float2 rq_bary = 0.0f.xx;
-                                                                bool rq_front = false;
-                                                                uint rq_count = 0u;
-                                                                if ((rq_tmin < rq_tmax) && !isnan(_87802) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                NearResult nearHit = continuation18;
+                                                                if (nearHit.hit)
                                                                 {
-                                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                    while (rq.Proceed())
-                                                                    {
-                                                                        // the walk's stop (console 0x206bc): the lane leaves where 65535u > its count of passes fails
-                                                                        if (!(65535u > rq_count))
-                                                                        {
-                                                                            rq.Abort();
-                                                                            break;
-                                                                        }
-                                                                        rq_count = rq_count + 1u;
-                                                                        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                        {
-                                                                            rq.CommitNonOpaqueTriangleHit();
-                                                                            break;
-                                                                        }
-                                                                    }
-                                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                    {
-                                                                        rq_hit = true;
-                                                                        rq_t = rq.CommittedRayT();
-                                                                        rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                        rq_front = rq.CommittedTriangleFrontFace();
-                                                                        rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                        rt_geometry = rq.CommittedGeometryIndex();
-                                                                        rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                    }
+                                                                    rt_contribution = nearHit.contribution;
+                                                                    rt_geometry = nearHit.geometry;
+                                                                    rt_primitive = nearHit.primitive;
                                                                 }
-                                                                _95048 = rq_hit ? asuint(rq_bary.y) : _91300; // v25 BaryJ
-                                                                _95049 = rq_hit ? asuint(rq_bary.x) : _91301; // v26 BaryI
-                                                                _95050 = rq_hit ? asuint(rq_t) : 1166016512u; // v28 CommittedTOrEntry
-                                                                _95051 = rq_count; // v46 count
-                                                                _95052 = rq_hit ? 1u : 0u; // v49 Hit
-                                                                _95053 = rq_hit ? 1u : 0u; // v50 Instance
+                                                                _95048 = nearHit.hit ? asuint(nearHit.bary.y) : _91300; // v25 BaryJ
+                                                                _95049 = nearHit.hit ? asuint(nearHit.bary.x) : _91301; // v26 BaryI
+                                                                _95050 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v28 CommittedTOrEntry
+                                                                _95051 = nearHit.count; // v46 count
+                                                                _95052 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                                _95053 = nearHit.hit ? 1u : 0u; // v50 Instance
                                                                 _95054 = 0u; // the walk's scratch: its value at E
                                                                 _95055 = _91469; // the walk's scratch: its value at E
                                                                 _95056 = _91470; // the walk's scratch: its value at E
@@ -21446,60 +20630,27 @@ void comp_main()
                                                 uint _103669;
                                                 bool _181206;
                                                 bool _191112;
+                                                NearResult continuation21 = (NearResult)0;
+                                                bool continuation21Enabled = false;
                                                 if (_100228)
                                                 {
                                                     // site 21 (console E 0x22558, X 0x23430): the walk is a host ray query of scene0; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
-                                                        float3 rq_origin = float3(asfloat(_100128), asfloat(_100129), asfloat(_100130));
-                                                        float3 rq_direction = float3(_99740, _99735, _99744);
-                                                        float rq_tmin = max(_100214, 0.0f);
-                                                        float rq_tmax = asfloat(1166016512u);
-                                                        bool rq_hit = false;
-                                                        float rq_t = 0.0f;
-                                                        float2 rq_bary = 0.0f.xx;
-                                                        bool rq_front = false;
-                                                        uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_100214) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        NearResult nearHit = trace_near(casters, _68, float3(asfloat(_100128), asfloat(_100129), asfloat(_100130)), float3(_99740, _99735, _99744), _100214, asfloat(1166016512u), continuation21Enabled, continuation21);
+                                                        if (nearHit.hit)
                                                         {
-                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                            rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                            while (rq.Proceed())
-                                                            {
-                                                                // the walk's stop (console 0x2335c): the lane leaves where 65535u > its count of passes fails
-                                                                if (!(65535u > rq_count))
-                                                                {
-                                                                    rq.Abort();
-                                                                    break;
-                                                                }
-                                                                rq_count = rq_count + 1u;
-                                                                // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                {
-                                                                    rq.CommitNonOpaqueTriangleHit();
-                                                                    break;
-                                                                }
-                                                            }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                            {
-                                                                rq_hit = true;
-                                                                rq_t = rq.CommittedRayT();
-                                                                rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                rq_front = rq.CommittedTriangleFrontFace();
-                                                                rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                rt_geometry = rq.CommittedGeometryIndex();
-                                                                rt_primitive = rq.CommittedPrimitiveIndex();
-                                                            }
+                                                            rt_contribution = nearHit.contribution;
+                                                            rt_geometry = nearHit.geometry;
+                                                            rt_primitive = nearHit.primitive;
                                                         }
-                                                        _103659 = rq_hit ? asuint(rq_bary.y) : _99698; // v25 BaryJ
-                                                        _103660 = rq_hit ? asuint(rq_bary.x) : _99699; // v26 BaryI
-                                                        _103661 = rq_hit ? (rq_front ? 254u : 255u) : _99700; // v28 HitKind
-                                                        _103662 = rq_count; // v46 count
-                                                        _103663 = rq_hit ? 1u : 0u; // v49 Hit
-                                                        _103664 = rq_hit ? 1u : 0u; // v50 Instance
-                                                        _103665 = rq_hit ? asuint(rq_t) : 1166016512u; // v52 CommittedTOrEntry
+                                                        _103659 = nearHit.hit ? asuint(nearHit.bary.y) : _99698; // v25 BaryJ
+                                                        _103660 = nearHit.hit ? asuint(nearHit.bary.x) : _99699; // v26 BaryI
+                                                        _103661 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _99700; // v28 HitKind
+                                                        _103662 = nearHit.count; // v46 count
+                                                        _103663 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                        _103664 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                        _103665 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v52 CommittedTOrEntry
                                                         _103666 = _100131; // the walk's scratch: its value at E
                                                         _103667 = _99721; // the walk's scratch: its value at E
                                                         _103668 = _99726; // the walk's scratch: its value at E
@@ -21551,18 +20702,6 @@ void comp_main()
                                                     bool _191118;
                                                     if (0u != _103663)
                                                     {
-                                                        uint _103672 = _148 & 4294967040u;
-                                                        uint _103673 = _100132 & 255u;
-                                                        uint64_t _103675 = uint64_t(_103664 >> 3u) << 6ull;
-                                                        uint _103676 = uint(_103675);
-                                                        uint _103679 = _103676 + _103672;
-                                                        uint _103685 = 52u | _103679;
-                                                        uint _103688 = (((_103673 + uint(_103675 >> 32ull)) + uint(_103679 < _103676)) & 255u) << 16u;
-                                                        uint _103690 = min(((_103685 >> 16u) | _103688), 2097151u);
-                                                        uint _103693 = min((_103690 << 3u), 2147483584u) >> 2u;
-                                                        float2 _103700 = asfloat(uint2(0u, 0u));
-                                                        uint _103703 = asuint(_103700.x);
-                                                        uint _103713 = min((_153 + _103703), NULL_SLOT);
                                                         uint _103720 = rt_contribution;
                                                         uint _103816;
                                                         uint _103817;
@@ -21573,24 +20712,8 @@ void comp_main()
                                                         }
                                                         else
                                                         {
-                                                            uint _103725 = 60u | _103679;
-                                                            uint _103728 = min(((_103725 >> 16u) | _103688), 2097151u);
-                                                            uint _103731 = min((_103728 << 3u), 2147483584u) >> 2u;
-                                                            float2 _103738 = asfloat(uint2(0u, 0u));
-                                                            uint _103741 = asuint(_103738.x);
-                                                            uint _103751 = min((_153 + _103741), NULL_SLOT);
-                                                            uint _103758 = 0u;
                                                             uint64_t _103763 = uint64_t(_103663 >> 3u) << 6ull;
                                                             uint _103766 = uint(_103763 >> 32ull);
-                                                            uint64_t _103768 = uint64_t(asuint(asfloat(_103758))) << 8ull;
-                                                            uint _103769 = uint(_103768);
-                                                            uint _103772 = _103769 + uint(_103763);
-                                                            uint _103777 = 48u | _103772;
-                                                            uint _103782 = min(((_103777 >> 16u) | ((((uint(_103768 >> 32ull) + _103766) + uint(_103772 < _103769)) & 255u) << 16u)), 2097151u);
-                                                            uint _103785 = min((_103782 << 3u), 2147483584u) >> 2u;
-                                                            float2 _103792 = asfloat(uint2(0u, 0u));
-                                                            uint _103795 = asuint(_103792.x);
-                                                            uint _103805 = min((_153 + _103795), NULL_SLOT);
                                                             _103816 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                                             _103817 = _103766;
                                                         }
@@ -21633,12 +20756,6 @@ void comp_main()
                                                         }
                                                         else
                                                         {
-                                                            uint _103827 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                            uint _103832 = asuint(asfloat(table_lists.Load<uint>((_103827 >> 2u) * 4 + 0)));
-                                                            uint _103833 = min(_103832, NULL_SLOT);
-                                                            uint _103842 = asuint(asfloat(view_shifts.Load<uint>((min((min(_103832, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                            uint _103843 = _103821 * 116u;
-                                                            uint _103844 = _103843 + _103842;
                                                             uint _185485;
                                                             uint _185488;
                                                             uint _185491;
@@ -21654,29 +20771,10 @@ void comp_main()
                                                             uint _185521;
                                                             bool _191116;
                                                             bool _191337;
-                                                            if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_103833).Load<uint>((min(((_103844 < _103842) ? _103843 : _103844), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                            if (continuation21Enabled)
                                                             {
-                                                                bool _103856 = _103818 && _103820;
-                                                                uint4 _103857 = WaveActiveBallot(_103856);
-                                                                uint _103860 = WaveReadLaneAt(_100138, firstbitlow(_103857.x));
-                                                                precise float _103861 = 0.001000000047497451305389404296875f + _103819;
-                                                                uint64_t _103863 = uint64_t(_103860) << 8ull;
-                                                                precise float _103868 = _99744 * _103861;
-                                                                precise float _103869 = _103868 + asfloat(_100130);
-                                                                uint _103870 = uint(_103863) | 48u;
-                                                                precise float _103872 = _99735 * _103861;
-                                                                precise float _103873 = _103872 + asfloat(_100129);
-                                                                uint _103878 = min(((_103870 >> 16u) | ((uint(_103863 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                                uint _103881 = min((_103878 << 3u), 2147483584u) >> 2u;
-                                                                float2 _103888 = asfloat(uint2(0u, 0u));
-                                                                uint _103891 = asuint(_103888.x);
-                                                                uint _103901 = min((_153 + _103891), NULL_SLOT);
                                                                 uint _103910 = 1u;
-                                                                precise float _103912 = _99740 * _103861;
-                                                                precise float _103913 = _103912 + asfloat(_100128);
                                                                 bool _103914 = int(_103910) > int(0u);
-                                                                uint4 _103917 = WaveActiveBallot(_103818 && (_103820 && _103914));
-                                                                uint _103918 = _103917.x;
                                                                 uint _107314;
                                                                 uint _107315;
                                                                 uint _107316;
@@ -21695,54 +20793,19 @@ void comp_main()
                                                                     // site 22 (console E 0x23620, X 0x244b0): the walk is a host ray query of scene0; the root load before
                                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                                     {
-                                                                        float3 rq_origin = float3(_103913, _103873, _103869);
-                                                                        float3 rq_direction = float3(_99740, _99735, _99744);
-                                                                        float rq_tmin = max(_100214, 0.0f);
-                                                                        float rq_tmax = asfloat(1166016512u);
-                                                                        bool rq_hit = false;
-                                                                        float rq_t = 0.0f;
-                                                                        float2 rq_bary = 0.0f.xx;
-                                                                        bool rq_front = false;
-                                                                        uint rq_count = 0u;
-                                                                        if ((rq_tmin < rq_tmax) && !isnan(_100214) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                        NearResult nearHit = continuation21;
+                                                                        if (nearHit.hit)
                                                                         {
-                                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                            rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                            while (rq.Proceed())
-                                                                            {
-                                                                                // the walk's stop (console 0x243dc): the lane leaves where 65535u > its count of passes fails
-                                                                                if (!(65535u > rq_count))
-                                                                                {
-                                                                                    rq.Abort();
-                                                                                    break;
-                                                                                }
-                                                                                rq_count = rq_count + 1u;
-                                                                                // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                                {
-                                                                                    rq.CommitNonOpaqueTriangleHit();
-                                                                                    break;
-                                                                                }
-                                                                            }
-                                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                            {
-                                                                                rq_hit = true;
-                                                                                rq_t = rq.CommittedRayT();
-                                                                                rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                                rq_front = rq.CommittedTriangleFrontFace();
-                                                                                rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                                rt_geometry = rq.CommittedGeometryIndex();
-                                                                                rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                            }
+                                                                            rt_contribution = nearHit.contribution;
+                                                                            rt_geometry = nearHit.geometry;
+                                                                            rt_primitive = nearHit.primitive;
                                                                         }
-                                                                        _107314 = rq_hit ? asuint(rq_bary.y) : _103659; // v25 BaryJ
-                                                                        _107315 = rq_hit ? asuint(rq_bary.x) : _103660; // v26 BaryI
-                                                                        _107316 = rq_count; // v46 count
-                                                                        _107317 = rq_hit ? 1u : 0u; // v49 Hit
-                                                                        _107318 = rq_hit ? 1u : 0u; // v50 Instance
-                                                                        _107319 = rq_hit ? asuint(rq_t) : 1166016512u; // v55 CommittedTOrEntry
+                                                                        _107314 = nearHit.hit ? asuint(nearHit.bary.y) : _103659; // v25 BaryJ
+                                                                        _107315 = nearHit.hit ? asuint(nearHit.bary.x) : _103660; // v26 BaryI
+                                                                        _107316 = nearHit.count; // v46 count
+                                                                        _107317 = nearHit.hit ? 1u : 0u; // v49 Hit
+                                                                        _107318 = nearHit.hit ? 1u : 0u; // v50 Instance
+                                                                        _107319 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v55 CommittedTOrEntry
                                                                         _107320 = _103817; // the walk's scratch: its value at E
                                                                         _107321 = _103668; // the walk's scratch: its value at E
                                                                         _107322 = _103669; // the walk's scratch: its value at E
@@ -25508,60 +24571,27 @@ void comp_main()
                         uint _120790;
                         bool _181240;
                         bool _191136;
+                        NearResult continuation24 = (NearResult)0;
+                        bool continuation24Enabled = false;
                         if (_117286)
                         {
                             // site 24 (console E 0x28bd8, X 0x29ab8): the walk is a host ray query of scene0; the root load before
                             // it (header +48) is the constant 1. The header comment says what each value is.
                             {
-                                float3 rq_origin = float3(asfloat(_117184), asfloat(_117185), asfloat(_117186));
-                                float3 rq_direction = float3(_115477, _115492, _115481);
-                                float rq_tmin = max(_117225, 0.0f);
-                                float rq_tmax = asfloat(1166016512u);
-                                bool rq_hit = false;
-                                float rq_t = 0.0f;
-                                float2 rq_bary = 0.0f.xx;
-                                bool rq_front = false;
-                                uint rq_count = 0u;
-                                if ((rq_tmin < rq_tmax) && !isnan(_117225) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                NearResult nearHit = trace_near(casters, _68, float3(asfloat(_117184), asfloat(_117185), asfloat(_117186)), float3(_115477, _115492, _115481), _117225, asfloat(1166016512u), continuation24Enabled, continuation24);
+                                if (nearHit.hit)
                                 {
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                    while (rq.Proceed())
-                                    {
-                                        // the walk's stop (console 0x299dc): the lane leaves where 65535u > its count of passes fails
-                                        if (!(65535u > rq_count))
-                                        {
-                                            rq.Abort();
-                                            break;
-                                        }
-                                        rq_count = rq_count + 1u;
-                                        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                        {
-                                            rq.CommitNonOpaqueTriangleHit();
-                                            break;
-                                        }
-                                    }
-                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                    {
-                                        rq_hit = true;
-                                        rq_t = rq.CommittedRayT();
-                                        rq_bary = rq.CommittedTriangleBarycentrics();
-                                        rq_front = rq.CommittedTriangleFrontFace();
-                                        rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                        rt_geometry = rq.CommittedGeometryIndex();
-                                        rt_primitive = rq.CommittedPrimitiveIndex();
-                                    }
+                                    rt_contribution = nearHit.contribution;
+                                    rt_geometry = nearHit.geometry;
+                                    rt_primitive = nearHit.primitive;
                                 }
-                                _120775 = rq_hit ? asuint(rq_bary.y) : 0u; // v7 BaryJ
-                                _120776 = rq_hit ? asuint(rq_bary.x) : 0u; // v15 BaryI
-                                _120777 = rq_hit ? (rq_front ? 254u : 255u) : 0u; // v17 HitKind
-                                _120778 = rq_count; // v30 count
-                                _120779 = rq_hit ? 1u : 0u; // v31 Hit
-                                _120780 = rq_hit ? 1u : 0u; // v32 Instance
-                                _120781 = rq_hit ? asuint(rq_t) : 1166016512u; // v34 CommittedTOrEntry
+                                _120775 = nearHit.hit ? asuint(nearHit.bary.y) : 0u; // v7 BaryJ
+                                _120776 = nearHit.hit ? asuint(nearHit.bary.x) : 0u; // v15 BaryI
+                                _120777 = nearHit.hit ? (nearHit.front ? 254u : 255u) : 0u; // v17 HitKind
+                                _120778 = nearHit.count; // v30 count
+                                _120779 = nearHit.hit ? 1u : 0u; // v31 Hit
+                                _120780 = nearHit.hit ? 1u : 0u; // v32 Instance
+                                _120781 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v34 CommittedTOrEntry
                                 _120782 = _115920; // the walk's scratch: its value at E
                                 _120783 = _116739; // the walk's scratch: its value at E
                                 _120784 = _116740; // the walk's scratch: its value at E
@@ -25654,17 +24684,10 @@ void comp_main()
                             if (0u != _120779)
                             {
                                 uint _120793 = _148 & 4294967040u;
-                                uint _120794 = _117187 & 255u;
                                 uint64_t _120796 = uint64_t(_120780 >> 3u) << 6ull;
                                 uint _120797 = uint(_120796);
                                 uint _120800 = _120797 + _120793;
                                 uint _120806 = 52u | _120800;
-                                uint _120809 = (((_120794 + uint(_120796 >> 32ull)) + uint(_120800 < _120797)) & 255u) << 16u;
-                                uint _120811 = min(((_120806 >> 16u) | _120809), 2097151u);
-                                uint _120814 = min((_120811 << 3u), 2147483584u) >> 2u;
-                                float2 _120821 = asfloat(uint2(0u, 0u));
-                                uint _120824 = asuint(_120821.x);
-                                uint _120834 = min((_153 + _120824), NULL_SLOT);
                                 uint _120841 = rt_contribution;
                                 uint _120937;
                                 uint _120938;
@@ -25677,12 +24700,6 @@ void comp_main()
                                 }
                                 else
                                 {
-                                    uint _120846 = 60u | _120800;
-                                    uint _120849 = min(((_120846 >> 16u) | _120809), 2097151u);
-                                    uint _120852 = min((_120849 << 3u), 2147483584u) >> 2u;
-                                    float2 _120859 = asfloat(uint2(0u, 0u));
-                                    uint _120862 = asuint(_120859.x);
-                                    uint _120872 = min((_153 + _120862), NULL_SLOT);
                                     uint _120879 = 0u;
                                     uint64_t _120884 = uint64_t(_120779 >> 3u) << 6ull;
                                     uint _120887 = uint(_120884 >> 32ull);
@@ -25690,12 +24707,6 @@ void comp_main()
                                     uint _120890 = uint(_120889);
                                     uint _120893 = _120890 + uint(_120884);
                                     uint _120897 = (uint(_120889 >> 32ull) + _120887) + uint(_120893 < _120890);
-                                    uint _120898 = 48u | _120893;
-                                    uint _120903 = min(((_120898 >> 16u) | ((_120897 & 255u) << 16u)), 2097151u);
-                                    uint _120906 = min((_120903 << 3u), 2147483584u) >> 2u;
-                                    float2 _120913 = asfloat(uint2(0u, 0u));
-                                    uint _120916 = asuint(_120913.x);
-                                    uint _120926 = min((_153 + _120916), NULL_SLOT);
                                     _120937 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                     _120938 = _120897;
                                     _120939 = _120887;
@@ -25753,12 +24764,6 @@ void comp_main()
                                 }
                                 else
                                 {
-                                    uint _120949 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                    uint _120954 = asuint(asfloat(table_lists.Load<uint>((_120949 >> 2u) * 4 + 0)));
-                                    uint _120955 = min(_120954, NULL_SLOT);
-                                    uint _120964 = asuint(asfloat(view_shifts.Load<uint>((min((min(_120954, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                    uint _120965 = _120943 * 116u;
-                                    uint _120966 = _120965 + _120964;
                                     uint _184795;
                                     uint _184798;
                                     uint _184801;
@@ -25781,29 +24786,10 @@ void comp_main()
                                     uint _184852;
                                     bool _191140;
                                     bool _191351;
-                                    if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_120955).Load<uint>((min(((_120966 < _120964) ? _120965 : _120966), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                    if (continuation24Enabled)
                                     {
-                                        bool _120978 = _120940 && _120942;
-                                        uint4 _120979 = WaveActiveBallot(_120978);
-                                        uint _120982 = WaveReadLaneAt(_117193, firstbitlow(_120979.x));
-                                        precise float _120983 = 0.001000000047497451305389404296875f + _120941;
-                                        uint64_t _120985 = uint64_t(_120982) << 8ull;
-                                        precise float _120990 = _115481 * _120983;
-                                        precise float _120991 = _120990 + asfloat(_117186);
-                                        uint _120992 = uint(_120985) | 48u;
-                                        precise float _120994 = _115492 * _120983;
-                                        precise float _120995 = _120994 + asfloat(_117185);
-                                        uint _121000 = min(((_120992 >> 16u) | ((uint(_120985 >> 32ull) & 255u) << 16u)), 2097151u);
-                                        uint _121003 = min((_121000 << 3u), 2147483584u) >> 2u;
-                                        float2 _121010 = asfloat(uint2(0u, 0u));
-                                        uint _121013 = asuint(_121010.x);
-                                        uint _121023 = min((_153 + _121013), NULL_SLOT);
                                         uint _121032 = 1u;
-                                        precise float _121034 = _115477 * _120983;
-                                        precise float _121035 = _121034 + asfloat(_117184);
                                         bool _121036 = int(_121032) > int(0u);
-                                        uint4 _121039 = WaveActiveBallot(_120940 && (_120942 && _121036));
-                                        uint _121040 = _121039.x;
                                         uint _124517;
                                         uint _124518;
                                         uint _124519;
@@ -25828,55 +24814,20 @@ void comp_main()
                                             // site 25 (console E 0x29ca8, X 0x2ab70): the walk is a host ray query of scene0; the root load before
                                             // it (header +48) is the constant 1. The header comment says what each value is.
                                             {
-                                                float3 rq_origin = float3(_121035, _120995, _120991);
-                                                float3 rq_direction = float3(_115477, _115492, _115481);
-                                                float rq_tmin = max(_117225, 0.0f);
-                                                float rq_tmax = asfloat(1166016512u);
-                                                bool rq_hit = false;
-                                                float rq_t = 0.0f;
-                                                float2 rq_bary = 0.0f.xx;
-                                                bool rq_front = false;
-                                                uint rq_count = 0u;
-                                                if ((rq_tmin < rq_tmax) && !isnan(_117225) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                NearResult nearHit = continuation24;
+                                                if (nearHit.hit)
                                                 {
-                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                    while (rq.Proceed())
-                                                    {
-                                                        // the walk's stop (console 0x2aa9c): the lane leaves where 65535u > its count of passes fails
-                                                        if (!(65535u > rq_count))
-                                                        {
-                                                            rq.Abort();
-                                                            break;
-                                                        }
-                                                        rq_count = rq_count + 1u;
-                                                        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                        {
-                                                            rq.CommitNonOpaqueTriangleHit();
-                                                            break;
-                                                        }
-                                                    }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                    {
-                                                        rq_hit = true;
-                                                        rq_t = rq.CommittedRayT();
-                                                        rq_bary = rq.CommittedTriangleBarycentrics();
-                                                        rq_front = rq.CommittedTriangleFrontFace();
-                                                        rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                        rt_geometry = rq.CommittedGeometryIndex();
-                                                        rt_primitive = rq.CommittedPrimitiveIndex();
-                                                    }
+                                                    rt_contribution = nearHit.contribution;
+                                                    rt_geometry = nearHit.geometry;
+                                                    rt_primitive = nearHit.primitive;
                                                 }
-                                                _124517 = rq_hit ? asuint(rq_bary.y) : _120775; // v7 BaryJ
-                                                _124518 = rq_hit ? asuint(rq_bary.x) : _120776; // v15 BaryI
-                                                _124519 = rq_hit ? (rq_front ? 254u : 255u) : _120777; // v17 HitKind
-                                                _124520 = rq_count; // v30 count
-                                                _124521 = rq_hit ? 1u : 0u; // v31 Hit
-                                                _124522 = rq_hit ? 1u : 0u; // v32 Instance
-                                                _124524 = rq_hit ? asuint(rq_t) : 1166016512u; // v38 CommittedTOrEntry
+                                                _124517 = nearHit.hit ? asuint(nearHit.bary.y) : _120775; // v7 BaryJ
+                                                _124518 = nearHit.hit ? asuint(nearHit.bary.x) : _120776; // v15 BaryI
+                                                _124519 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _120777; // v17 HitKind
+                                                _124520 = nearHit.count; // v30 count
+                                                _124521 = nearHit.hit ? 1u : 0u; // v31 Hit
+                                                _124522 = nearHit.hit ? 1u : 0u; // v32 Instance
+                                                _124524 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v38 CommittedTOrEntry
                                                 _124523 = 0u; // the walk's scratch: its value at E
                                                 _124525 = _120939; // the walk's scratch: its value at E
                                                 _124526 = _120785; // the walk's scratch: its value at E
@@ -27487,61 +26438,28 @@ void comp_main()
                                 uint _133146;
                                 bool _181274;
                                 bool _191152;
+                                NearResult continuation27 = (NearResult)0;
+                                bool continuation27Enabled = false;
                                 if (_129670)
                                 {
                                     // site 27 (console E 0x2ca00, X 0x2d8e0): the walk is a host ray query of scene0; the root load before
                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                     {
-                                        float3 rq_origin = float3(asfloat(_129568), asfloat(_129569), asfloat(_129570));
-                                        float3 rq_direction = float3(_129168, _129163, _129172);
-                                        float rq_tmin = max(_129609, 0.0f);
-                                        float rq_tmax = asfloat(1166016512u);
-                                        bool rq_hit = false;
-                                        float rq_t = 0.0f;
-                                        float2 rq_bary = 0.0f.xx;
-                                        bool rq_front = false;
-                                        uint rq_count = 0u;
-                                        if ((rq_tmin < rq_tmax) && !isnan(_129609) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                        NearResult nearHit = trace_near(casters, _68, float3(asfloat(_129568), asfloat(_129569), asfloat(_129570)), float3(_129168, _129163, _129172), _129609, asfloat(1166016512u), continuation27Enabled, continuation27);
+                                        if (nearHit.hit)
                                         {
-                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                            rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                            while (rq.Proceed())
-                                            {
-                                                // the walk's stop (console 0x2d804): the lane leaves where 65535u > its count of passes fails
-                                                if (!(65535u > rq_count))
-                                                {
-                                                    rq.Abort();
-                                                    break;
-                                                }
-                                                rq_count = rq_count + 1u;
-                                                // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                {
-                                                    rq.CommitNonOpaqueTriangleHit();
-                                                    break;
-                                                }
-                                            }
-                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                            {
-                                                rq_hit = true;
-                                                rq_t = rq.CommittedRayT();
-                                                rq_bary = rq.CommittedTriangleBarycentrics();
-                                                rq_front = rq.CommittedTriangleFrontFace();
-                                                rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                rt_geometry = rq.CommittedGeometryIndex();
-                                                rt_primitive = rq.CommittedPrimitiveIndex();
-                                            }
+                                            rt_contribution = nearHit.contribution;
+                                            rt_geometry = nearHit.geometry;
+                                            rt_primitive = nearHit.primitive;
                                         }
                                         traversed = true;
-                                        _133138 = rq_hit ? asuint(rq_bary.y) : 0u; // v7 BaryJ
-                                        _133139 = rq_hit ? asuint(rq_bary.x) : 0u; // v15 BaryI
-                                        _133140 = rq_hit ? (rq_front ? 254u : 255u) : 0u; // v17 HitKind
-                                        _133141 = rq_count; // v30 count
-                                        _133142 = rq_hit ? 1u : 0u; // v31 Hit
-                                        _133143 = rq_hit ? 1u : 0u; // v32 Instance
-                                        _133144 = rq_hit ? asuint(rq_t) : 1166016512u; // v34 CommittedTOrEntry
+                                        _133138 = nearHit.hit ? asuint(nearHit.bary.y) : 0u; // v7 BaryJ
+                                        _133139 = nearHit.hit ? asuint(nearHit.bary.x) : 0u; // v15 BaryI
+                                        _133140 = nearHit.hit ? (nearHit.front ? 254u : 255u) : 0u; // v17 HitKind
+                                        _133141 = nearHit.count; // v30 count
+                                        _133142 = nearHit.hit ? 1u : 0u; // v31 Hit
+                                        _133143 = nearHit.hit ? 1u : 0u; // v32 Instance
+                                        _133144 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v34 CommittedTOrEntry
                                         _133145 = _129154; // the walk's scratch: its value at E
                                         _133146 = _129155; // the walk's scratch: its value at E
                                         _191152 = _191149; // as at a walk left normally
@@ -27589,18 +26507,6 @@ void comp_main()
                                     bool _191158;
                                     if (0u != _133142)
                                     {
-                                        uint _133149 = _148 & 4294967040u;
-                                        uint _133150 = _129571 & 255u;
-                                        uint64_t _133152 = uint64_t(_133143 >> 3u) << 6ull;
-                                        uint _133153 = uint(_133152);
-                                        uint _133156 = _133153 + _133149;
-                                        uint _133162 = 52u | _133156;
-                                        uint _133165 = (((_133150 + uint(_133152 >> 32ull)) + uint(_133156 < _133153)) & 255u) << 16u;
-                                        uint _133167 = min(((_133162 >> 16u) | _133165), 2097151u);
-                                        uint _133170 = min((_133167 << 3u), 2147483584u) >> 2u;
-                                        float2 _133177 = asfloat(uint2(0u, 0u));
-                                        uint _133180 = asuint(_133177.x);
-                                        uint _133190 = min((_153 + _133180), NULL_SLOT);
                                         uint _133197 = rt_contribution;
                                         uint _133293;
                                         if (!(0u != _133143))
@@ -27609,23 +26515,6 @@ void comp_main()
                                         }
                                         else
                                         {
-                                            uint _133202 = 60u | _133156;
-                                            uint _133205 = min(((_133202 >> 16u) | _133165), 2097151u);
-                                            uint _133208 = min((_133205 << 3u), 2147483584u) >> 2u;
-                                            float2 _133215 = asfloat(uint2(0u, 0u));
-                                            uint _133218 = asuint(_133215.x);
-                                            uint _133228 = min((_153 + _133218), NULL_SLOT);
-                                            uint _133235 = 0u;
-                                            uint64_t _133240 = uint64_t(_133142 >> 3u) << 6ull;
-                                            uint64_t _133245 = uint64_t(asuint(asfloat(_133235))) << 8ull;
-                                            uint _133246 = uint(_133245);
-                                            uint _133249 = _133246 + uint(_133240);
-                                            uint _133254 = 48u | _133249;
-                                            uint _133259 = min(((_133254 >> 16u) | ((((uint(_133245 >> 32ull) + uint(_133240 >> 32ull)) + uint(_133249 < _133246)) & 255u) << 16u)), 2097151u);
-                                            uint _133262 = min((_133259 << 3u), 2147483584u) >> 2u;
-                                            float2 _133269 = asfloat(uint2(0u, 0u));
-                                            uint _133272 = asuint(_133269.x);
-                                            uint _133282 = min((_153 + _133272), NULL_SLOT);
                                             _133293 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                         }
                                         bool _133294 = 254u != _133140;
@@ -27665,12 +26554,6 @@ void comp_main()
                                         }
                                         else
                                         {
-                                            uint _133303 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                            uint _133308 = asuint(asfloat(table_lists.Load<uint>((_133303 >> 2u) * 4 + 0)));
-                                            uint _133309 = min(_133308, NULL_SLOT);
-                                            uint _133318 = asuint(asfloat(view_shifts.Load<uint>((min((min(_133308, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                            uint _133319 = _133297 * 116u;
-                                            uint _133320 = _133319 + _133318;
                                             uint _184175;
                                             uint _184178;
                                             uint _184181;
@@ -27685,29 +26568,10 @@ void comp_main()
                                             uint _184208;
                                             bool _191156;
                                             bool _191366;
-                                            if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_133309).Load<uint>((min(((_133320 < _133318) ? _133319 : _133320), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                            if (continuation27Enabled)
                                             {
-                                                bool _133332 = _133294 && _133296;
-                                                uint4 _133333 = WaveActiveBallot(_133332);
-                                                uint _133336 = WaveReadLaneAt(_129577, firstbitlow(_133333.x));
-                                                precise float _133337 = 0.001000000047497451305389404296875f + _133295;
-                                                uint64_t _133339 = uint64_t(_133336) << 8ull;
-                                                precise float _133344 = _129172 * _133337;
-                                                precise float _133345 = _133344 + asfloat(_129570);
-                                                uint _133346 = uint(_133339) | 48u;
-                                                precise float _133348 = _129163 * _133337;
-                                                precise float _133349 = _133348 + asfloat(_129569);
-                                                uint _133354 = min(((_133346 >> 16u) | ((uint(_133339 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                uint _133357 = min((_133354 << 3u), 2147483584u) >> 2u;
-                                                float2 _133364 = asfloat(uint2(0u, 0u));
-                                                uint _133367 = asuint(_133364.x);
-                                                uint _133377 = min((_153 + _133367), NULL_SLOT);
                                                 uint _133386 = 1u;
-                                                precise float _133388 = _129168 * _133337;
-                                                precise float _133389 = _133388 + asfloat(_129568);
                                                 bool _133390 = int(_133386) > int(0u);
-                                                uint4 _133393 = WaveActiveBallot(_133294 && (_133296 && _133390));
-                                                uint _133394 = _133393.x;
                                                 uint _136848;
                                                 uint _136849;
                                                 uint _136850;
@@ -27725,55 +26589,20 @@ void comp_main()
                                                     // site 28 (console E 0x2dad0, X 0x2e998): the walk is a host ray query of scene0; the root load before
                                                     // it (header +48) is the constant 1. The header comment says what each value is.
                                                     {
-                                                        float3 rq_origin = float3(_133389, _133349, _133345);
-                                                        float3 rq_direction = float3(_129168, _129163, _129172);
-                                                        float rq_tmin = max(_129609, 0.0f);
-                                                        float rq_tmax = asfloat(1166016512u);
-                                                        bool rq_hit = false;
-                                                        float rq_t = 0.0f;
-                                                        float2 rq_bary = 0.0f.xx;
-                                                        bool rq_front = false;
-                                                        uint rq_count = 0u;
-                                                        if ((rq_tmin < rq_tmax) && !isnan(_129609) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                        NearResult nearHit = continuation27;
+                                                        if (nearHit.hit)
                                                         {
-                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                            rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                            while (rq.Proceed())
-                                                            {
-                                                                // the walk's stop (console 0x2e8c4): the lane leaves where 65535u > its count of passes fails
-                                                                if (!(65535u > rq_count))
-                                                                {
-                                                                    rq.Abort();
-                                                                    break;
-                                                                }
-                                                                rq_count = rq_count + 1u;
-                                                                // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                    rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                {
-                                                                    rq.CommitNonOpaqueTriangleHit();
-                                                                    break;
-                                                                }
-                                                            }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                            {
-                                                                rq_hit = true;
-                                                                rq_t = rq.CommittedRayT();
-                                                                rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                rq_front = rq.CommittedTriangleFrontFace();
-                                                                rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                rt_geometry = rq.CommittedGeometryIndex();
-                                                                rt_primitive = rq.CommittedPrimitiveIndex();
-                                                            }
+                                                            rt_contribution = nearHit.contribution;
+                                                            rt_geometry = nearHit.geometry;
+                                                            rt_primitive = nearHit.primitive;
                                                         }
-                                                        _136848 = rq_hit ? asuint(rq_bary.y) : _133138; // v7 BaryJ
-                                                        _136849 = rq_hit ? asuint(rq_bary.x) : _133139; // v15 BaryI
-                                                        _136850 = rq_hit ? (rq_front ? 254u : 255u) : _133140; // v17 HitKind
-                                                        _136851 = rq_count; // v30 count
-                                                        _136852 = rq_hit ? 1u : 0u; // v31 Hit
-                                                        _136853 = rq_hit ? 1u : 0u; // v32 Instance
-                                                        _136854 = rq_hit ? asuint(rq_t) : 1166016512u; // v37 CommittedTOrEntry
+                                                        _136848 = nearHit.hit ? asuint(nearHit.bary.y) : _133138; // v7 BaryJ
+                                                        _136849 = nearHit.hit ? asuint(nearHit.bary.x) : _133139; // v15 BaryI
+                                                        _136850 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _133140; // v17 HitKind
+                                                        _136851 = nearHit.count; // v30 count
+                                                        _136852 = nearHit.hit ? 1u : 0u; // v31 Hit
+                                                        _136853 = nearHit.hit ? 1u : 0u; // v32 Instance
+                                                        _136854 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v37 CommittedTOrEntry
                                                         _136855 = _133145; // the walk's scratch: its value at E
                                                         _136856 = _129160; // the walk's scratch: its value at E
                                                         _136857 = _129161; // the walk's scratch: its value at E
@@ -30450,60 +29279,27 @@ void comp_main()
                                     uint _147585;
                                     bool _181310;
                                     bool _191169;
+                                    NearResult continuation30 = (NearResult)0;
+                                    bool continuation30Enabled = false;
                                     if (_144235)
                                     {
                                         // site 30 (console E 0x31da8, X 0x32c58): the walk is a host ray query of scene0; the root load before
                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                         {
-                                            float3 rq_origin = float3(asfloat(_144135), asfloat(_144136), asfloat(_144137));
-                                            float3 rq_direction = float3(_142544, _142556, _142547);
-                                            float rq_tmin = max(_144224, 0.0f);
-                                            float rq_tmax = asfloat(1166016512u);
-                                            bool rq_hit = false;
-                                            float rq_t = 0.0f;
-                                            float2 rq_bary = 0.0f.xx;
-                                            bool rq_front = false;
-                                            uint rq_count = 0u;
-                                            if ((rq_tmin < rq_tmax) && !isnan(_144224) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                            NearResult nearHit = trace_near(casters, _68, float3(asfloat(_144135), asfloat(_144136), asfloat(_144137)), float3(_142544, _142556, _142547), _144224, asfloat(1166016512u), continuation30Enabled, continuation30);
+                                            if (nearHit.hit)
                                             {
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                while (rq.Proceed())
-                                                {
-                                                    // the walk's stop (console 0x32b84): the lane leaves where 65535u > its count of passes fails
-                                                    if (!(65535u > rq_count))
-                                                    {
-                                                        rq.Abort();
-                                                        break;
-                                                    }
-                                                    rq_count = rq_count + 1u;
-                                                    // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                    {
-                                                        rq.CommitNonOpaqueTriangleHit();
-                                                        break;
-                                                    }
-                                                }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                {
-                                                    rq_hit = true;
-                                                    rq_t = rq.CommittedRayT();
-                                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                                    rq_front = rq.CommittedTriangleFrontFace();
-                                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                    rt_geometry = rq.CommittedGeometryIndex();
-                                                    rt_primitive = rq.CommittedPrimitiveIndex();
-                                                }
+                                                rt_contribution = nearHit.contribution;
+                                                rt_geometry = nearHit.geometry;
+                                                rt_primitive = nearHit.primitive;
                                             }
-                                            _147567 = rq_hit ? asuint(rq_bary.y) : _141350; // v7 BaryJ
-                                            _147568 = rq_hit ? asuint(rq_bary.x) : _141351; // v15 BaryI
-                                            _147569 = rq_hit ? (rq_front ? 254u : 255u) : _141353; // v17 HitKind
-                                            _147570 = rq_count; // v35 count
-                                            _147571 = rq_hit ? 1u : 0u; // v38 Hit
-                                            _147572 = rq_hit ? 1u : 0u; // v39 Instance
-                                            _147573 = rq_hit ? asuint(rq_t) : 1166016512u; // v41 CommittedTOrEntry
+                                            _147567 = nearHit.hit ? asuint(nearHit.bary.y) : _141350; // v7 BaryJ
+                                            _147568 = nearHit.hit ? asuint(nearHit.bary.x) : _141351; // v15 BaryI
+                                            _147569 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _141353; // v17 HitKind
+                                            _147570 = nearHit.count; // v35 count
+                                            _147571 = nearHit.hit ? 1u : 0u; // v38 Hit
+                                            _147572 = nearHit.hit ? 1u : 0u; // v39 Instance
+                                            _147573 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v41 CommittedTOrEntry
                                             _147574 = _144138; // the walk's scratch: its value at E
                                             _147575 = _142561; // the walk's scratch: its value at E
                                             _147576 = _144139; // the walk's scratch: its value at E
@@ -30616,12 +29412,6 @@ void comp_main()
                                             uint _147595 = _147592 + _147588;
                                             uint _147599 = (_147589 + uint(_147591 >> 32ull)) + uint(_147595 < _147592);
                                             uint _147601 = 52u | _147595;
-                                            uint _147604 = (_147599 & 255u) << 16u;
-                                            uint _147606 = min(((_147601 >> 16u) | _147604), 2097151u);
-                                            uint _147609 = min((_147606 << 3u), 2147483584u) >> 2u;
-                                            float2 _147616 = asfloat(uint2(0u, 0u));
-                                            uint _147619 = asuint(_147616.x);
-                                            uint _147629 = min((_153 + _147619), NULL_SLOT);
                                             uint _147636 = rt_contribution;
                                             uint _147732;
                                             uint _147733;
@@ -30636,12 +29426,6 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _147641 = 60u | _147595;
-                                                uint _147644 = min(((_147641 >> 16u) | _147604), 2097151u);
-                                                uint _147647 = min((_147644 << 3u), 2147483584u) >> 2u;
-                                                float2 _147654 = asfloat(uint2(0u, 0u));
-                                                uint _147657 = asuint(_147654.x);
-                                                uint _147667 = min((_153 + _147657), NULL_SLOT);
                                                 uint _147674 = 0u;
                                                 uint64_t _147679 = uint64_t(_147571 >> 3u) << 6ull;
                                                 uint _147680 = uint(_147679);
@@ -30650,12 +29434,6 @@ void comp_main()
                                                 uint _147685 = uint(_147684);
                                                 uint _147688 = _147685 + _147680;
                                                 uint _147692 = (uint(_147684 >> 32ull) + _147682) + uint(_147688 < _147685);
-                                                uint _147693 = 48u | _147688;
-                                                uint _147698 = min(((_147693 >> 16u) | ((_147692 & 255u) << 16u)), 2097151u);
-                                                uint _147701 = min((_147698 << 3u), 2147483584u) >> 2u;
-                                                float2 _147708 = asfloat(uint2(0u, 0u));
-                                                uint _147711 = asuint(_147708.x);
-                                                uint _147721 = min((_153 + _147711), NULL_SLOT);
                                                 _147732 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                                 _147733 = _147692;
                                                 _147734 = _147680;
@@ -30718,12 +29496,6 @@ void comp_main()
                                             }
                                             else
                                             {
-                                                uint _147745 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                uint _147750 = asuint(asfloat(table_lists.Load<uint>((_147745 >> 2u) * 4 + 0)));
-                                                uint _147751 = min(_147750, NULL_SLOT);
-                                                uint _147760 = asuint(asfloat(view_shifts.Load<uint>((min((min(_147750, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                uint _147761 = _147739 * 116u;
-                                                uint _147762 = _147761 + _147760;
                                                 uint _183483;
                                                 uint _183486;
                                                 uint _183489;
@@ -30748,29 +29520,10 @@ void comp_main()
                                                 uint _183546;
                                                 bool _191173;
                                                 bool _191382;
-                                                if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_147751).Load<uint>((min(((_147762 < _147760) ? _147761 : _147762), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                if (continuation30Enabled)
                                                 {
-                                                    bool _147774 = _147736 && _147738;
-                                                    uint4 _147775 = WaveActiveBallot(_147774);
-                                                    uint _147778 = WaveReadLaneAt(_144146, firstbitlow(_147775.x));
-                                                    precise float _147779 = 0.001000000047497451305389404296875f + _147737;
-                                                    uint64_t _147781 = uint64_t(_147778) << 8ull;
-                                                    precise float _147786 = _142547 * _147779;
-                                                    precise float _147787 = _147786 + asfloat(_144137);
-                                                    uint _147788 = uint(_147781) | 48u;
-                                                    precise float _147790 = _142556 * _147779;
-                                                    precise float _147791 = _147790 + asfloat(_144136);
-                                                    uint _147796 = min(((_147788 >> 16u) | ((uint(_147781 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                    uint _147799 = min((_147796 << 3u), 2147483584u) >> 2u;
-                                                    float2 _147806 = asfloat(uint2(0u, 0u));
-                                                    uint _147809 = asuint(_147806.x);
-                                                    uint _147819 = min((_153 + _147809), NULL_SLOT);
                                                     uint _147828 = 1u;
-                                                    precise float _147830 = _142544 * _147779;
-                                                    precise float _147831 = _147830 + asfloat(_144135);
                                                     bool _147832 = int(_147828) > int(0u);
-                                                    uint4 _147835 = WaveActiveBallot(_147736 && (_147738 && _147832));
-                                                    uint _147836 = _147835.x;
                                                     uint _151253;
                                                     uint _151254;
                                                     uint _151255;
@@ -30798,54 +29551,19 @@ void comp_main()
                                                         // site 31 (console E 0x32e48, X 0x33cd8): the walk is a host ray query of scene0; the root load before
                                                         // it (header +48) is the constant 1. The header comment says what each value is.
                                                         {
-                                                            float3 rq_origin = float3(_147831, _147791, _147787);
-                                                            float3 rq_direction = float3(_142544, _142556, _142547);
-                                                            float rq_tmin = max(_144224, 0.0f);
-                                                            float rq_tmax = asfloat(1166016512u);
-                                                            bool rq_hit = false;
-                                                            float rq_t = 0.0f;
-                                                            float2 rq_bary = 0.0f.xx;
-                                                            bool rq_front = false;
-                                                            uint rq_count = 0u;
-                                                            if ((rq_tmin < rq_tmax) && !isnan(_144224) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                            NearResult nearHit = continuation30;
+                                                            if (nearHit.hit)
                                                             {
-                                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                while (rq.Proceed())
-                                                                {
-                                                                    // the walk's stop (console 0x33c04): the lane leaves where 65535u > its count of passes fails
-                                                                    if (!(65535u > rq_count))
-                                                                    {
-                                                                        rq.Abort();
-                                                                        break;
-                                                                    }
-                                                                    rq_count = rq_count + 1u;
-                                                                    // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                        rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                    {
-                                                                        rq.CommitNonOpaqueTriangleHit();
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                {
-                                                                    rq_hit = true;
-                                                                    rq_t = rq.CommittedRayT();
-                                                                    rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                    rq_front = rq.CommittedTriangleFrontFace();
-                                                                    rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                    rt_geometry = rq.CommittedGeometryIndex();
-                                                                    rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                }
+                                                                rt_contribution = nearHit.contribution;
+                                                                rt_geometry = nearHit.geometry;
+                                                                rt_primitive = nearHit.primitive;
                                                             }
-                                                            _151253 = rq_hit ? asuint(rq_bary.y) : _147567; // v7 BaryJ
-                                                            _151254 = rq_hit ? asuint(rq_bary.x) : _147568; // v15 BaryI
-                                                            _151255 = rq_count; // v35 count
-                                                            _151256 = rq_hit ? 1u : 0u; // v38 Hit
-                                                            _151257 = rq_hit ? 1u : 0u; // v39 Instance
-                                                            _151258 = rq_hit ? asuint(rq_t) : 1166016512u; // v43 CommittedTOrEntry
+                                                            _151253 = nearHit.hit ? asuint(nearHit.bary.y) : _147567; // v7 BaryJ
+                                                            _151254 = nearHit.hit ? asuint(nearHit.bary.x) : _147568; // v15 BaryI
+                                                            _151255 = nearHit.count; // v35 count
+                                                            _151256 = nearHit.hit ? 1u : 0u; // v38 Hit
+                                                            _151257 = nearHit.hit ? 1u : 0u; // v39 Instance
+                                                            _151258 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v43 CommittedTOrEntry
                                                             _151259 = 0u; // the walk's scratch: its value at E
                                                             _151260 = _147734; // the walk's scratch: its value at E
                                                             _151261 = _147735; // the walk's scratch: its value at E
@@ -32602,60 +31320,27 @@ void comp_main()
                                             uint _159706;
                                             bool _181344;
                                             bool _191185;
+                                            NearResult continuation33 = (NearResult)0;
+                                            bool continuation33Enabled = false;
                                             if (_156411)
                                             {
                                                 // site 33 (console E 0x35aa0, X 0x36950): the walk is a host ray query of scene0; the root load before
                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                 {
-                                                    float3 rq_origin = float3(asfloat(_156311), asfloat(_156312), asfloat(_156313));
-                                                    float3 rq_direction = float3(_155923, _155918, _155927);
-                                                    float rq_tmin = max(_156400, 0.0f);
-                                                    float rq_tmax = asfloat(1166016512u);
-                                                    bool rq_hit = false;
-                                                    float rq_t = 0.0f;
-                                                    float2 rq_bary = 0.0f.xx;
-                                                    bool rq_front = false;
-                                                    uint rq_count = 0u;
-                                                    if ((rq_tmin < rq_tmax) && !isnan(_156400) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                    NearResult nearHit = trace_near(casters, _68, float3(asfloat(_156311), asfloat(_156312), asfloat(_156313)), float3(_155923, _155918, _155927), _156400, asfloat(1166016512u), continuation33Enabled, continuation33);
+                                                    if (nearHit.hit)
                                                     {
-                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                        rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                        while (rq.Proceed())
-                                                        {
-                                                            // the walk's stop (console 0x3687c): the lane leaves where 65535u > its count of passes fails
-                                                            if (!(65535u > rq_count))
-                                                            {
-                                                                rq.Abort();
-                                                                break;
-                                                            }
-                                                            rq_count = rq_count + 1u;
-                                                            // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                            {
-                                                                rq.CommitNonOpaqueTriangleHit();
-                                                                break;
-                                                            }
-                                                        }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                        {
-                                                            rq_hit = true;
-                                                            rq_t = rq.CommittedRayT();
-                                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                                            rq_front = rq.CommittedTriangleFrontFace();
-                                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                            rt_geometry = rq.CommittedGeometryIndex();
-                                                            rt_primitive = rq.CommittedPrimitiveIndex();
-                                                        }
+                                                        rt_contribution = nearHit.contribution;
+                                                        rt_geometry = nearHit.geometry;
+                                                        rt_primitive = nearHit.primitive;
                                                     }
-                                                    _159698 = rq_hit ? asuint(rq_bary.y) : _155883; // v7 BaryJ
-                                                    _159699 = rq_hit ? asuint(rq_bary.x) : _155884; // v15 BaryI
-                                                    _159700 = rq_hit ? (rq_front ? 254u : 255u) : _155885; // v17 HitKind
-                                                    _159701 = rq_count; // v35 count
-                                                    _159702 = rq_hit ? 1u : 0u; // v38 Hit
-                                                    _159703 = rq_hit ? 1u : 0u; // v39 Instance
-                                                    _159704 = rq_hit ? asuint(rq_t) : 1166016512u; // v41 CommittedTOrEntry
+                                                    _159698 = nearHit.hit ? asuint(nearHit.bary.y) : _155883; // v7 BaryJ
+                                                    _159699 = nearHit.hit ? asuint(nearHit.bary.x) : _155884; // v15 BaryI
+                                                    _159700 = nearHit.hit ? (nearHit.front ? 254u : 255u) : _155885; // v17 HitKind
+                                                    _159701 = nearHit.count; // v35 count
+                                                    _159702 = nearHit.hit ? 1u : 0u; // v38 Hit
+                                                    _159703 = nearHit.hit ? 1u : 0u; // v39 Instance
+                                                    _159704 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v41 CommittedTOrEntry
                                                     _159705 = _156314; // the walk's scratch: its value at E
                                                     _159706 = _155906; // the walk's scratch: its value at E
                                                     _191185 = _191182; // as at a walk left normally
@@ -32699,18 +31384,6 @@ void comp_main()
                                                 bool _191191;
                                                 if (0u != _159702)
                                                 {
-                                                    uint _159709 = _148 & 4294967040u;
-                                                    uint _159710 = _156315 & 255u;
-                                                    uint64_t _159712 = uint64_t(_159703 >> 3u) << 6ull;
-                                                    uint _159713 = uint(_159712);
-                                                    uint _159716 = _159713 + _159709;
-                                                    uint _159722 = 52u | _159716;
-                                                    uint _159725 = (((_159710 + uint(_159712 >> 32ull)) + uint(_159716 < _159713)) & 255u) << 16u;
-                                                    uint _159727 = min(((_159722 >> 16u) | _159725), 2097151u);
-                                                    uint _159730 = min((_159727 << 3u), 2147483584u) >> 2u;
-                                                    float2 _159737 = asfloat(uint2(0u, 0u));
-                                                    uint _159740 = asuint(_159737.x);
-                                                    uint _159750 = min((_153 + _159740), NULL_SLOT);
                                                     uint _159757 = rt_contribution;
                                                     uint _159853;
                                                     uint _159854;
@@ -32721,24 +31394,8 @@ void comp_main()
                                                     }
                                                     else
                                                     {
-                                                        uint _159762 = 60u | _159716;
-                                                        uint _159765 = min(((_159762 >> 16u) | _159725), 2097151u);
-                                                        uint _159768 = min((_159765 << 3u), 2147483584u) >> 2u;
-                                                        float2 _159775 = asfloat(uint2(0u, 0u));
-                                                        uint _159778 = asuint(_159775.x);
-                                                        uint _159788 = min((_153 + _159778), NULL_SLOT);
-                                                        uint _159795 = 0u;
                                                         uint64_t _159800 = uint64_t(_159702 >> 3u) << 6ull;
                                                         uint _159803 = uint(_159800 >> 32ull);
-                                                        uint64_t _159805 = uint64_t(asuint(asfloat(_159795))) << 8ull;
-                                                        uint _159806 = uint(_159805);
-                                                        uint _159809 = _159806 + uint(_159800);
-                                                        uint _159814 = 48u | _159809;
-                                                        uint _159819 = min(((_159814 >> 16u) | ((((uint(_159805 >> 32ull) + _159803) + uint(_159809 < _159806)) & 255u) << 16u)), 2097151u);
-                                                        uint _159822 = min((_159819 << 3u), 2147483584u) >> 2u;
-                                                        float2 _159829 = asfloat(uint2(0u, 0u));
-                                                        uint _159832 = asuint(_159829.x);
-                                                        uint _159842 = min((_153 + _159832), NULL_SLOT);
                                                         _159853 = asuint(asfloat((rt_geometry << 8u))) >> 8u;
                                                         _159854 = _159803;
                                                     }
@@ -32777,12 +31434,6 @@ void comp_main()
                                                     }
                                                     else
                                                     {
-                                                        uint _159864 = min((((_142 + 256u) >> 5u) << 2u), 2147483584u);
-                                                        uint _159869 = asuint(asfloat(table_lists.Load<uint>((_159864 >> 2u) * 4 + 0)));
-                                                        uint _159870 = min(_159869, NULL_SLOT);
-                                                        uint _159879 = asuint(asfloat(view_shifts.Load<uint>((min((min(_159869, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                        uint _159880 = _159858 * 116u;
-                                                        uint _159881 = _159880 + _159879;
                                                         uint _182833;
                                                         uint _182836;
                                                         uint _182839;
@@ -32796,29 +31447,10 @@ void comp_main()
                                                         uint _182863;
                                                         bool _191189;
                                                         bool _191397;
-                                                        if (1u == (1u & (asuint(asfloat(heap_ByteAddressBuffer(_159870).Load<uint>((min(((_159881 < _159879) ? _159880 : _159881), 2147483584u) >> 2u) * 4 + 0))) >> 13u)))
+                                                        if (continuation33Enabled)
                                                         {
-                                                            bool _159893 = _159855 && _159857;
-                                                            uint4 _159894 = WaveActiveBallot(_159893);
-                                                            uint _159897 = WaveReadLaneAt(_156321, firstbitlow(_159894.x));
-                                                            precise float _159898 = 0.001000000047497451305389404296875f + _159856;
-                                                            uint64_t _159900 = uint64_t(_159897) << 8ull;
-                                                            precise float _159905 = _155927 * _159898;
-                                                            precise float _159906 = _159905 + asfloat(_156313);
-                                                            uint _159907 = uint(_159900) | 48u;
-                                                            precise float _159909 = _155918 * _159898;
-                                                            precise float _159910 = _159909 + asfloat(_156312);
-                                                            uint _159915 = min(((_159907 >> 16u) | ((uint(_159900 >> 32ull) & 255u) << 16u)), 2097151u);
-                                                            uint _159918 = min((_159915 << 3u), 2147483584u) >> 2u;
-                                                            float2 _159925 = asfloat(uint2(0u, 0u));
-                                                            uint _159928 = asuint(_159925.x);
-                                                            uint _159938 = min((_153 + _159928), NULL_SLOT);
                                                             uint _159947 = 1u;
-                                                            precise float _159949 = _155923 * _159898;
-                                                            precise float _159950 = _159949 + asfloat(_156311);
                                                             bool _159951 = int(_159947) > int(0u);
-                                                            uint4 _159954 = WaveActiveBallot(_159855 && (_159857 && _159951));
-                                                            uint _159955 = _159954.x;
                                                             uint _163340;
                                                             uint _163341;
                                                             uint _163342;
@@ -32835,54 +31467,19 @@ void comp_main()
                                                                 // site 34 (console E 0x36b40, X 0x379d0): the walk is a host ray query of scene0; the root load before
                                                                 // it (header +48) is the constant 1. The header comment says what each value is.
                                                                 {
-                                                                    float3 rq_origin = float3(_159950, _159910, _159906);
-                                                                    float3 rq_direction = float3(_155923, _155918, _155927);
-                                                                    float rq_tmin = max(_156400, 0.0f);
-                                                                    float rq_tmax = asfloat(1166016512u);
-                                                                    bool rq_hit = false;
-                                                                    float rq_t = 0.0f;
-                                                                    float2 rq_bary = 0.0f.xx;
-                                                                    bool rq_front = false;
-                                                                    uint rq_count = 0u;
-                                                                    if ((rq_tmin < rq_tmax) && !isnan(_156400) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
+                                                                    NearResult nearHit = continuation33;
+                                                                    if (nearHit.hit)
                                                                     {
-                                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
-                                                                        rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xE5u, rq_ray);
-                                                                        while (rq.Proceed())
-                                                                        {
-                                                                            // the walk's stop (console 0x378fc): the lane leaves where 65535u > its count of passes fails
-                                                                            if (!(65535u > rq_count))
-                                                                            {
-                                                                                rq.Abort();
-                                                                                break;
-                                                                            }
-                                                                            rq_count = rq_count + 1u;
-                                                                            // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
-                                                                                rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
-                                                                            {
-                                                                                rq.CommitNonOpaqueTriangleHit();
-                                                                                break;
-                                                                            }
-                                                                        }
-                                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-                                                                        {
-                                                                            rq_hit = true;
-                                                                            rq_t = rq.CommittedRayT();
-                                                                            rq_bary = rq.CommittedTriangleBarycentrics();
-                                                                            rq_front = rq.CommittedTriangleFrontFace();
-                                                                            rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-                                                                            rt_geometry = rq.CommittedGeometryIndex();
-                                                                            rt_primitive = rq.CommittedPrimitiveIndex();
-                                                                        }
+                                                                        rt_contribution = nearHit.contribution;
+                                                                        rt_geometry = nearHit.geometry;
+                                                                        rt_primitive = nearHit.primitive;
                                                                     }
-                                                                    _163340 = rq_hit ? asuint(rq_bary.y) : _159698; // v7 BaryJ
-                                                                    _163341 = rq_hit ? asuint(rq_bary.x) : _159699; // v15 BaryI
-                                                                    _163342 = rq_count; // v35 count
-                                                                    _163343 = rq_hit ? 1u : 0u; // v38 Hit
-                                                                    _163344 = rq_hit ? 1u : 0u; // v39 Instance
-                                                                    _163345 = rq_hit ? asuint(rq_t) : 1166016512u; // v43 CommittedTOrEntry
+                                                                    _163340 = nearHit.hit ? asuint(nearHit.bary.y) : _159698; // v7 BaryJ
+                                                                    _163341 = nearHit.hit ? asuint(nearHit.bary.x) : _159699; // v15 BaryI
+                                                                    _163342 = nearHit.count; // v35 count
+                                                                    _163343 = nearHit.hit ? 1u : 0u; // v38 Hit
+                                                                    _163344 = nearHit.hit ? 1u : 0u; // v39 Instance
+                                                                    _163345 = nearHit.hit ? asuint(nearHit.t) : 1166016512u; // v43 CommittedTOrEntry
                                                                     _163346 = _159854; // the walk's scratch: its value at E
                                                                     _163347 = _155915; // the walk's scratch: its value at E
                                                                     _163348 = _155916; // the walk's scratch: its value at E

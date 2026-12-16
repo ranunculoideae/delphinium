@@ -1,6 +1,6 @@
-//! Static samplers given to NVIDIA's Windows driver in one order in every run.
+//! Static samplers given to NVIDIA's driver in one order in every run.
 //!
-//! The driver gives each distinct static sampler a place in a table of the
+//! On native Windows the driver gives each distinct static sampler a place in a table of the
 //! device's when a root signature with it is made, first come first served,
 //! and a compiled pipeline holds its samplers' places. So does its cached
 //! blob (`super::blobs`), and the driver takes the blob in a later run
@@ -16,6 +16,11 @@
 //! So the title's samplers ([`TITLE`]) are made right after the device, in
 //! the table's order, and kept ([`prime`]). The places are part of a blob's
 //! name ([`places`]): blobs written before this are not read.
+//!
+//! On NVIDIA under Wine, Vulkan first sees VK_EXT_descriptor_heap embedded
+//! samplers with the pipeline. Their order affects the driver's cache key.
+//! Compile one empty pipeline per sampler in the same order before starting
+//! parallel creation. These pipelines never run.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
@@ -66,35 +71,85 @@ const TITLE: [Words; 25] = [
 struct Made {
     samplers: Vec<Words>,
     _roots: Vec<ID3D12RootSignature>,
+    _pipelines: Vec<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; these are only held.
 unsafe impl Send for Made {}
 
-/// Set by [`prime`] where the order matters (NVIDIA, native Windows).
+/// Set by [`prime`] where the order matters (NVIDIA).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if !nvidia(device) {
         return;
     }
+    // With VK_EXT_descriptor_heap, VKD3D passes embedded samplers to
+    // Vulkan at pipeline creation. A root signature alone never reaches
+    // the driver. Force that first use before the pipeline workers race.
+    let code = if crate::host::on_wine() {
+        match crate::host::compile(
+            "[numthreads(1,1,1)] void main() {}",
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_0"),
+        ) {
+            Ok(code) => Some(code),
+            Err(e) => {
+                tracing::warn!(error = %e, "static samplers: could not compile the priming shader");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut pipelines = Vec::new();
     let mut roots = Vec::with_capacity(TITLE.len());
     for w in &TITLE {
-        match root_with(device, w) {
+        match root_with(device, w).and_then(|root| {
+            if let Some(code) = &code {
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                };
+                // SAFETY: the root and bytecode live through the call. The
+                // pipeline is never dispatched.
+                let result =
+                    unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+                // SAFETY: release the reference cloned into the description once.
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                pipelines.push(result?);
+            }
+            Ok(root)
+        }) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 // The places after it would be off: [`places`] then names
                 // every blob for this run alone.
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made {
+                    samplers: Vec::new(),
+                    _roots: roots,
+                    _pipelines: pipelines,
+                }));
                 return;
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    tracing::info!(
+        samplers = roots.len(),
+        "static samplers: made first, in a fixed order (NVIDIA)"
+    );
+    let _ = MADE.set(Mutex::new(Made {
+        samplers: TITLE.to_vec(),
+        _roots: roots,
+        _pipelines: pipelines,
+    }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -241,19 +296,25 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
-    /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
+    /// Needs an NVIDIA card, where [`prime`] makes the
     /// list: every listed sampler is accepted and has its index as its place;
     /// one not listed gets a name of this run's own. Skipped elsewhere.
     #[test]
-    #[ignore = "needs an NVIDIA card on native Windows"]
+    #[ignore = "needs an NVIDIA card"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
-        if crate::host::on_wine() || !nvidia(device) {
+        if !nvidia(device) {
             assert_eq!(identity(), b"unordered");
-            eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+            eprintln!("not NVIDIA, static samplers are not primed; skipped");
             return;
         }
         assert_eq!(identity(), b"title places");
+        {
+            let made = MADE.get().unwrap().lock().unwrap();
+            assert_eq!(made._roots.len(), TITLE.len());
+            let expected = if crate::host::on_wine() { TITLE.len() } else { 0 };
+            assert_eq!(made._pipelines.len(), expected);
+        }
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);

@@ -12815,6 +12815,13 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
+    pub(crate) fn is_nvidia_wine(&self) -> bool {
+        on_wine() && self.adapter.as_ref().is_some_and(|adapter| {
+            // SAFETY: plain DXGI descriptor query on a live adapter.
+            unsafe { adapter.GetDesc1() }.is_ok_and(|desc| desc.VendorId == 0x10de)
+        })
+    }
+
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {

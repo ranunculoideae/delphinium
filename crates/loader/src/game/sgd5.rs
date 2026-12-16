@@ -87,10 +87,15 @@ pub fn is_sgd5(file: &[u8]) -> bool {
 
 /// Every record in an SGD5 file, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
-    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
+    let mut previous_end = 0;
+    memchr::memmem::find_iter(file, &MARKER).filter_map(move |at| {
+        let record = record(file, at, previous_end)?;
+        previous_end = at + 12 + record.packed.len();
+        Some(record)
+    })
 }
 
-fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
+fn record(file: &[u8], at: usize, previous_end: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
@@ -103,7 +108,9 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let nul = at.checked_sub(6)?;
     Some(Record {
         offset: at,
-        name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
+        name: (file[nul] == 0)
+            .then(|| name_before(file, nul, previous_end))
+            .flatten(),
         kind: file[at - 5],
         packed: file.get(at + 12..at + n)?,
         unpacked_size,
@@ -111,13 +118,56 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
 }
 
 /// The printable name that ends at `nul` and follows its length byte.
-fn name_before(file: &[u8], nul: usize) -> Option<&str> {
-    let run = file[..nul]
+fn name_before(file: &[u8], nul: usize, previous_end: usize) -> Option<&str> {
+    // A printable final byte of the preceding compressed stream can also
+    // match the length, incorrectly including the real length in the name.
+    let run = file
+        .get(previous_end..nul)?
         .iter()
         .rposition(|b| !b.is_ascii_graphic())
-        .map_or(0, |p| p + 1);
+        .map_or(previous_end, |p| previous_end + p);
     // From 32 characters on, the length byte is printable too.
-    (run.saturating_sub(1)..nul)
+    // The '5' in SGD5 can look like a length of 53 when a 51-character
+    // name immediately follows the magic and its own length byte.
+    let header = if file.starts_with(MAGIC) {
+        MAGIC.len()
+    } else {
+        0
+    };
+    (run.max(header)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_name_does_not_include_its_printable_length() {
+        let name = "MSNC_VS_TransformSkin_PositionOnly_74d32bcb_Wrapped";
+        let mut bytes = MAGIC.to_vec();
+        bytes.push((name.len() + 1) as u8);
+        bytes.extend_from_slice(name.as_bytes());
+        let nul = bytes.len();
+        bytes.push(0);
+        assert_eq!(name_before(&bytes, nul, 0), Some(name));
+    }
+
+    #[test]
+    fn previous_payload_cannot_supply_a_name_length() {
+        let name = "PS_MirrorReflectionDeferredDecalTextured_e3251b40_Wrapped";
+        let mut bytes = MAGIC.to_vec();
+        for label in ["first", name] {
+            bytes.push((label.len() + 1) as u8);
+            bytes.extend_from_slice(label.as_bytes());
+            bytes.extend_from_slice(&[0, 0x32]);
+            bytes.extend_from_slice(&13u32.to_le_bytes());
+            bytes.extend_from_slice(&MARKER);
+            bytes.extend_from_slice(&13u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.push((name.len() + 2) as u8);
+        }
+        assert_eq!(records(&bytes).nth(1).unwrap().name, Some(name));
+    }
 }

@@ -2880,6 +2880,14 @@ fn resolve_list(shape: &Shape) -> Option<ResolveList> {
     Some(ResolveList { hit, count, instances, dispatch, coordinates, tag })
 }
 
+// The 20 queued hits for this vehicle material only read the first
+// 256 records. Keep the original table sizes on ordinary inputs.
+fn vehicle_resolve_table(code: &[u8], entry: u32, stride: u32) -> bool {
+    code.get(16..24) == Some(&0xbeb652db03ff8163u64.to_le_bytes()[..])
+        && matches!((entry, stride), (0, 136) | (17, 32) | (36, 116) | (49, 2044)
+            | (52, 2048) | (57, 512) | (61, 16) | (83, 48))
+}
+
 fn resolve_hit(w: &mut World, ResolveList { hit, count, instances, dispatch, coordinates, tag }: ResolveList) {
     // Material group zero, resolve mode two. Only the first group has live lanes.
     set(w, &[], Word::Constant { slot: 2, dword: 0 }, 0);
@@ -6933,6 +6941,47 @@ fn cascade_shadow_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u
     ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
 }
 
+// The four controls and visible quad reach record 240 in the
+// 32-byte and 48-byte tables. Both fit in the first 256 records.
+fn glass_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !matches!(seed, 1..=4 | VISIBLE_QUAD) { return None; }
+    let textured = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x0ec7067a03ff1768 | 0x632ac72803fefb7a => true,
+        0x07acf27d03ffc531 | 0x6cc3dc2203ff932f | 0x6d30d04f03ff997d | 0x8fba902d03fec591
+        | 0xcd4b94cb03fee5a2 | 0xdc15f84103ff9772 | 0xe0380d0903ff1f0f => false,
+        _ => return None,
+    };
+    match (slot, entry, stride) {
+        (0, 0, 136) | (0, 14, 32) | (0, 15, 8) | (0, 48, 2044)
+        | (0, 53, 2048) | (0, 60, 512) | (0, 89, 48) => {}
+        (0, 33, 8) if textured => {}
+        (1, 2, 24) if !textured => {}
+        _ => return None,
+    }
+    Some((stride * ELEMENTS).max(4096) as usize)
+}
+
+// Deferred vehicle draws also index 64-byte records past 255.
+// Keep the larger range only for those views on the measured inputs.
+fn vehicle_deferred_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !(1..=4).contains(&seed) { return None; }
+    let records = match (slot, entry, stride) {
+        (1, 4..=6, 64) => 512,
+        (0, 14, 32) | (0, 30, 12) | (0, 50, 2044) | (0, 55, 2048) | (0, 68, 8)
+        | (0, 80, 1580) | (0, 89, 48) | (1, 9 | 10, 48) => ELEMENTS,
+        _ => return None,
+    };
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    matches!(tag,
+        0x0355c25a03ff49b7 | 0x053bf23a03fe7394 | 0x05a1828e03ffa78a | 0x09b2f9af03fe4fad
+        | 0x0f002dd703ffe744 | 0x162c66f103fea545 | 0x217764eb03ff173e | 0x2709cd5d03feaba2
+        | 0x30fc5f9903fe596f | 0x3223f1fe03feedba | 0x5574a09303ffa78f | 0x64462e6003fe61bb
+        | 0x6c98415c03fe9d34 | 0x7e6f1dce03ff35bd | 0x8709cc8403ffd5b8 | 0x9954b4d303fef50f
+        | 0x9e870eea03fe17b1 | 0xa099990e03ffcde8 | 0xa534bbfc03fef33a | 0xc880de5903fe1d78
+        | 0xe059624603ff45a4 | 0xe76380fa03fef342 | 0xf5cc0a5503fe2b89 | 0xfb4df91d03ffe1e8
+    ).then(|| (stride * records.max(4096u32.div_ceil(stride))) as usize)
+}
+
 // These livery draws use at most the first 256 records, including
 // the 1,580-byte table (last read ends at 380,160) and both tables
 // of 64-byte records (15,544). Keep the full range on other seeds.
@@ -7050,15 +7099,25 @@ fn pedestrian_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) 
 // Fixed alpha prepass and transmission draws. The visible draw of
 // ca8f76e7a1ebe572 reads through byte 3,149,884 of the 48-byte table.
 fn alpha_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
-    if slot != 0 || !(matches!(seed, 1..=4) || matches!(seed ^ VISIBLE_MASK, 1..=4)) { return None; }
+    if slot != 0 { return None; }
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    // Fire prepasses retry visible materials after the original four.
+    // The spatter variants stop at material 7 in the retry order 8, 7, 9.
+    let traced = match tag {
+        0x8b53c66b03fedd11 | 0x8e03082f03ff75b6 | 0x745a955803ff3137 => matches!(seed, 1..=4 | VISIBLE_QUAD),
+        0x53e17f0203fe13c8 | 0x40a906f103fef1cd | 0x619dd9b003fe1f39 => matches!(seed ^ VISIBLE_MASK, 7..=9),
+        0xa3d902bd03ff7d7b | 0xb3620d0903fedb2f | 0xe0d6457503ffb712 | 0x4aa4d4a403fe1792 =>
+            matches!(seed ^ VISIBLE_MASK, 7..=8),
+        _ => false,
+    };
+    if !traced && !(matches!(seed, 1..=4) || matches!(seed ^ VISIBLE_MASK, 1..=4)) { return None; }
     let count = match (entry, stride) {
         (21, 48) => 69632,
         (11, 72) | (14, 32) | (23, 100) | (32, 12) | (33, 8) | (42, 60) | (43, 64) | (47, 172)
         | (48, 2044) | (53, 2048) | (65, 20) | (77, 1580) | (80, 256) | (89, 48) => ELEMENTS,
         _ => return None,
     };
-    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
-    matches!(tag,
+    (traced || matches!(tag,
         0x04d190f903fe116e | 0x05bc4d8003fed752 | 0x06ffa87303ff3363 | 0x093b3cd003ff9d36
         | 0x0a0ad34403ff4966 | 0x0cb2ef4903feb704 | 0x0d1c51f903fec981 | 0x0d9dd13a03ffff79
         | 0x0e4b332103ff3d13 | 0x123e6b5c03ffebf0 | 0x152e8cac03ff1bd8 | 0x161b1b0203fe1dc0
@@ -7114,7 +7173,7 @@ fn alpha_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) 
         | 0xf1fffa4103ffa73c | 0xf41bf48603fea1e9 | 0xf469365303fed1db | 0xf539ff2103ffcf11
         | 0xf5e62d2103fed11f | 0xf77b659503fff7cc | 0xf88663d503fe57ab | 0xfa358aa003ffb512
         | 0xfd61d9d503ffb106 | 0xfe6aaf7603fff7cd
-    ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
+    )).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
 }
 
 // Only the fixed pedestrian decal draws and the visible copy of input 3.
@@ -7257,6 +7316,39 @@ fn glint_table(shape: &Shape, slot: u8, entry: u32, stride: u32) -> Option<usize
     const VIEWS: [(u8, u32, u32); 5] = [(0, 10, 8), (0, 22, 2044), (0, 24, 2048), (0, 27, 512), (1, 3, 8)];
     (VIEWS.contains(&(slot, entry, stride)) && large_tables(shape, &VIEWS) == Some([true; 5]))
         .then(|| (stride * ELEMENTS).max(4096) as usize)
+}
+
+// Textured draws with additional material tables. The mirror variants
+// with table 33 or 65 can also try the next two visible inputs.
+fn textured_draw(code: &[u8], seed: u64) -> bool {
+    let Some(bytes) = code.get(16..24) else { return false };
+    let tag = u64::from_le_bytes(bytes.try_into().unwrap());
+    if matches!(tag, 0x846ae50903ff3163 | 0x66b1bafc03fe59c7 | 0xd9161e5a03ff7fde | 0x232f7ed403fef902)
+        && matches!(seed ^ VISIBLE_MASK, 7 | 8)
+    {
+        return true;
+    }
+    let retry = seed == (VISIBLE_QUAD | OTHER_SHADOW_VIEW);
+    if !retry && !matches!(seed, 1..=4 | VISIBLE_QUAD) { return false; }
+    match tag {
+        0x846ae50903ff3163 | 0xad172dff03fead45 | 0xcc83571303feb5d7 | 0xfa6e529d03ff9de1
+        | 0x7f6a19ca03fe817b | 0x66b1bafc03fe59c7 | 0xd9161e5a03ff7fde | 0xed8b288f03ffc121
+        | 0x100cd90d03fec5a9 | 0x232f7ed403fef902 | 0xf3bf27e903ff1390 => true,
+        0x7ad34e2f03ff1908 | 0xdf5d0b5803fed524 | 0xa0d3154703ff1155 | 0xdb09cad003ffd987
+        | 0x486a71b803ff9dda | 0x8772628103fee9de | 0xb6ae05d903ff3574 => true,
+        0x3cff1a5e03ff091d | 0x1dbf619c03fe2f2e | 0x3470455503fe8582 | 0xf23c972f03ff5daf
+        | 0x996d1a4003ffad64 | 0x800afb4903ff0f48 | 0xf41e99b003fe0d7b => !retry,
+        _ => false,
+    }
+}
+
+// Entry 21 reaches byte 17,936 in the glass fire draw, beyond
+// record 255 but within the 512 records kept for mirror draws.
+fn textured_table(entry: u32, stride: u32) -> bool {
+    matches!((entry, stride),
+        (0, 136) | (11, 72) | (14, 32) | (15, 8) | (21, 48) | (23, 100) | (32, 12)
+        | (33, 8) | (42, 60) | (48, 2044) | (53, 2048) | (60, 512) | (63, 16)
+        | (65, 20) | (77, 1580) | (80, 256) | (89, 48))
 }
 
 // Keep the full layout for fuzzing and all inputs outside the traced
@@ -8769,6 +8861,7 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
     };
     let (shadow_bytes, light_bytes) = gather_limits(&native.code, shape);
     let mirror = fixed_counts && native.stage == HwStage::Ps && mirror_tables(shape, draw_seed);
+    let textured = fixed_counts && native.stage == HwStage::Ps && textured_draw(&native.code, draw_seed);
     let mut skipped = Vec::new();
     let mut new_view = |w: &mut World, rng: &mut Rng, e: &Entry, label: String| {
         let other = shape.untyped.iter().find(|u| u.0 == e.place && seed % 2 == 0);
@@ -8847,7 +8940,11 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
         );
         let keep = match (e.place, e.kind) {
             (Place::Table { slot: 0, entry }, Kind::Structured(stride))
-                if mirror && !e.uav && bytes >= 500_000 => {
+                if fixed_counts && !e.uav && native.stage == HwStage::Cs && list.is_some()
+                    && bytes >= 500_000 && vehicle_resolve_table(&native.code, entry, stride) =>
+                bytes.min((stride * ELEMENTS) as usize),
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if !e.uav && bytes >= 500_000 && (mirror || (textured && textured_table(entry, stride))) => {
                     let count = if matches!(entry, 48 | 53) { ELEMENTS } else { 512 };
                     bytes.min((stride * count) as usize)
                 },
@@ -8858,6 +8955,11 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
                     && let Some(limit) = alpha_draw_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = vehicle_deferred_prefix(&native.code, draw_seed, slot, entry, stride)
+                        .or_else(|| glass_draw_prefix(&native.code, draw_seed, slot, entry, stride)) =>
                 bytes.min(limit),
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
@@ -13138,7 +13240,8 @@ pub fn prepare_shaped(program: Shaped, seeds: &[u64]) -> Result<Prepared, Verdic
             });
             if mismatch && alt != w.seed && !batch.contains(&alt) {
                 let bounded = native.stage == HwStage::Ps
-                    && (mirror_tables(&shape, alt) || pedestrian_draw(&native.code, alt) || particle_draw(&native.code, alt));
+                    && (mirror_tables(&shape, alt) || textured_draw(&native.code, alt)
+                        || pedestrian_draw(&native.code, alt) || particle_draw(&native.code, alt));
                 let other = make_world(&native, &shape, alt, bounded);
                 if let Ok(c) = reference(&native, &shape, &other, false) {
                     *w = other;
@@ -16963,6 +17066,18 @@ pub(crate) mod tests {
         assert_eq!(test_seeds(&code, &shape, &batch), batch);
         code[16] ^= 1;
         assert_eq!(test_seeds(&code, &shape, &[1, 2]).as_ref(), &[1, 2]);
+    }
+
+    #[test]
+    fn vehicle_resolve_table_requires_matching_shader_and_layout() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0xbeb652db03ff8163u64.to_le_bytes());
+        assert!(vehicle_resolve_table(&code, 52, 2048));
+        assert!(vehicle_resolve_table(&code, 61, 16));
+        assert!(!vehicle_resolve_table(&code, 52, 2044));
+        assert!(!vehicle_resolve_table(&code, 53, 2048));
+        assert!(!vehicle_resolve_table(&[0; 24], 52, 2048));
+        assert!(!vehicle_resolve_table(&code[..23], 52, 2048));
     }
 
     #[test]
@@ -21765,6 +21880,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn glass_draw_prefix_preserves_layout_and_visible_indices() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x07acf27d03ffc531u64.to_le_bytes());
+        assert_eq!(glass_draw_prefix(&code, VISIBLE_QUAD, 0, 89, 48), Some(12288));
+        assert_eq!(glass_draw_prefix(&code, 1, 1, 2, 24), Some(6144));
+        assert_eq!(glass_draw_prefix(&code, 1, 0, 33, 8), None);
+        assert_eq!(glass_draw_prefix(&code, 5, 0, 89, 48), None);
+        code[16..].copy_from_slice(&0x632ac72803fefb7au64.to_le_bytes());
+        assert_eq!(glass_draw_prefix(&code, 4, 0, 33, 8), Some(4096));
+        assert_eq!(glass_draw_prefix(&code, 4, 1, 2, 24), None);
+        assert_eq!(glass_draw_prefix(&[0; 24], 4, 0, 33, 8), None);
+    }
+
+    #[test]
+    fn vehicle_deferred_prefix_keeps_large_instance_indices() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x6c98415c03fe9d34u64.to_le_bytes());
+        for seed in 1..=4 {
+            assert_eq!(vehicle_deferred_prefix(&code, seed, 1, 6, 64), Some(32768));
+            assert_eq!(vehicle_deferred_prefix(&code, seed, 0, 80, 1580), Some(404480));
+            assert_eq!(vehicle_deferred_prefix(&code, seed, 0, 30, 12), Some(4104));
+        }
+        for seed in [0, 5, VISIBLE_QUAD, 2 | OTHER_SHADOW_VIEW] {
+            assert_eq!(vehicle_deferred_prefix(&code, seed, 1, 6, 64), None);
+        }
+        assert_eq!(vehicle_deferred_prefix(&code, 1, 0, 6, 64), None);
+        assert_eq!(vehicle_deferred_prefix(&code, 1, 1, 6, 48), None);
+        assert_eq!(vehicle_deferred_prefix(&[0; 24], 1, 1, 6, 64), None);
+    }
+
+    #[test]
     fn livery_prefix_respects_the_view_and_draw() {
         let mut code = [0; 24];
         code[16..].copy_from_slice(&0x0163d3f503fe9101u64.to_le_bytes());
@@ -21818,6 +21964,23 @@ pub(crate) mod tests {
         assert_eq!(pedestrian_prefix(&code, 1, 1, 1, 416), None);
         assert_eq!(pedestrian_prefix(&code, 1, 0, 1, 136), None);
         assert_eq!(pedestrian_prefix(&[0; 24], 1, 0, 1, 416), None);
+    }
+
+    #[test]
+    fn fire_prepass_bounds_only_measured_retries() {
+        let mut code = [0; 24];
+        for (tag, last) in [(0x53e17f0203fe13c8u64, 9), (0xe0d6457503ffb712, 8)] {
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            for n in 7..=last {
+                assert_eq!(alpha_draw_prefix(&code, VISIBLE_MASK | n, 0, 21, 48), Some(69632 * 48));
+            }
+            for seed in [7, VISIBLE_MASK | 6, VISIBLE_MASK | (last + 1)] {
+                assert_eq!(alpha_draw_prefix(&code, seed, 0, 21, 48), None);
+            }
+        }
+        code[16..].copy_from_slice(&0x8b53c66b03fedd11u64.to_le_bytes());
+        assert_eq!(alpha_draw_prefix(&code, VISIBLE_QUAD, 0, 11, 72), Some(256 * 72));
+        assert_eq!(alpha_draw_prefix(&code, VISIBLE_MASK | 8, 0, 11, 72), None);
     }
 
     #[test]
@@ -21875,6 +22038,32 @@ pub(crate) mod tests {
         assert_eq!(deferred_tables(&shape, 1, 25, 84), None);
         shape.entries[3].uav = true;
         assert_eq!(deferred_tables(&shape, 1, 25, 76), None);
+    }
+
+    #[test]
+    fn textured_draw_only_retries_the_measured_shadow_views() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x486a71b803ff9ddau64.to_le_bytes());
+        for seed in [1, 4, VISIBLE_QUAD, VISIBLE_QUAD | OTHER_SHADOW_VIEW] {
+            assert!(textured_draw(&code, seed));
+        }
+        for seed in [0, 5, 6, 1 | OTHER_SHADOW_VIEW, VISIBLE_MASK | 8] {
+            assert!(!textured_draw(&code, seed));
+        }
+        code[16..].copy_from_slice(&0xf41e99b003fe0d7bu64.to_le_bytes());
+        assert!(textured_draw(&code, VISIBLE_QUAD));
+        assert!(!textured_draw(&code, VISIBLE_QUAD | OTHER_SHADOW_VIEW));
+        code[16..].copy_from_slice(&0x846ae50903ff3163u64.to_le_bytes());
+        for seed in [1, 4, VISIBLE_QUAD, VISIBLE_MASK | 7, VISIBLE_MASK | 8] {
+            assert!(textured_draw(&code, seed));
+        }
+        assert!(!textured_draw(&code, VISIBLE_MASK | 9));
+        code[16..].copy_from_slice(&0xad172dff03fead45u64.to_le_bytes());
+        assert!(!textured_draw(&code, VISIBLE_MASK | 7));
+        assert!(!textured_draw(&[0; 24], 1));
+        assert!(textured_table(21, 48));
+        assert!(!textured_table(21, 32));
+        assert!(!textured_table(22, 48));
     }
 
     #[test]

@@ -111,11 +111,20 @@ bool shadow_alpha_commits(ShadowCasters c, float t, uint instance_id, uint contr
                           shadow_point(t, direction.z, origin.z));
         uint instance = ((instance_id >> 10u) & 8191u) * 68u;
         uint matrix = ((shadow_load(c.instances, instance + 60u) >> 16u) + (1023u & instance_id)) << 5u;
+#ifdef SHADOW_MATRIX_ROWS
+        // The index fits in 16 bits plus a 10-bit offset. Even with
+        // the raw view's 0..12 byte shift, both rows fit below 2^22.
+        uint at = matrix + c.matrices.shift;
+        float4 row0 = asfloat(c.matrices.buffer.Load4(at));
+        float4 row1 = asfloat(c.matrices.buffer.Load4(at + 16u));
+        float m[8] = { row0.x, row0.y, row0.z, row0.w, row1.x, row1.y, row1.z, row1.w };
+#else
         float m[8];
         [unroll] for (uint k = 0u; k < 8u; k++)
         {
             m[k] = asfloat(shadow_load(c.matrices, matrix + 4u * k));
         }
+#endif
         float2 uv;
         if (SHADOW_ALPHA_MAD)
         {

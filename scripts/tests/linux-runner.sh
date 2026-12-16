@@ -8,7 +8,7 @@ trap 'rm -rf -- "$root"' EXIT
 cp "$(dirname "$0")/../delphinium-linux.sh" "$root/runner"
 cd "$root"
 export HOME=$root XDG_DATA_HOME="$root/data" PATH="$root/bin:$PATH"
-unset WINEPREFIX GAMEID DELPHINIUM_CPUS PROTONPATH XDG_RUNTIME_DIR
+unset WINEPREFIX GAMEID DELPHINIUM_CPUS PROTONPATH XDG_RUNTIME_DIR VKD3D_DISABLE_EXTENSIONS
 mkdir bin
 stub() {
     printf '#!/bin/bash\n%s\n' "$2" >"bin/$1"
@@ -43,7 +43,8 @@ if ((EUID == 0)); then
     mkdir -p "$files"/{bin,lib/wine/{dxvk,vkd3d-proton}/x86_64-windows,share/default_pfx/drive_c/windows/system32}
     touch "$files"/lib/wine/vkd3d-proton/x86_64-windows/d3d12{,core}.dll
     touch "$files/lib/wine/dxvk/x86_64-windows/dxgi.dll"
-    stub wine 'echo "$WINEFSYNC $WINEESYNC $DISPLAY $*"'
+    stub wine 'echo "$WINEFSYNC $WINEESYNC $DISPLAY $*"
+        echo "${VKD3D_DISABLE_EXTENSIONS-unset}" >"$HOME/extensions"'
     cp bin/wine "$files/bin/"
     export WINEPREFIX="$root/isolated prefix" DELPHINIUM_DISPLAY=:97
     bash runner --setup --headless >/dev/null
@@ -54,5 +55,10 @@ if ((EUID == 0)); then
     bash runner --setup --headless >/dev/null
     test -f "$WINEPREFIX/preserved"
     bash runner --headless 'test game.exe' | grep -F "1 1 :97 $root/delphinium.exe run --execute"
+    [[ $(cat extensions) == unset ]]
+    VKD3D_DISABLE_EXTENSIONS=VK_OTHER bash runner --headless 'test game.exe' >/dev/null
+    [[ $(cat extensions) == VK_OTHER ]]
+    VKD3D_DISABLE_EXTENSIONS=VK_EXT_descriptor_heap,VK_OTHER bash runner --headless 'test game.exe' >/dev/null
+    [[ $(cat extensions) == VK_EXT_descriptor_heap,VK_OTHER ]]
 fi
 echo "Linux runner tests passed."

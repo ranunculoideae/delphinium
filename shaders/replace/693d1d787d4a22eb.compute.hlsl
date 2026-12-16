@@ -149,6 +149,7 @@ uint spvPackHalf2x16(float2 value)
 
 // This program's translation computes the hit point and the texture coordinates with multiply-adds.
 #define SHADOW_ALPHA_MAD 1
+#define SHADOW_MATRIX_ROWS 1
 #include "shadow_alpha_test.hlsli"
 
 #include "shadow_quad.hlsli"

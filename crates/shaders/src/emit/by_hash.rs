@@ -370,6 +370,8 @@ pub(super) struct Lowering {
     pub particle_sum: bool,
     /// Round normalized shadow samples to nearest before filtering.
     pub shadow_mask_rne: bool,
+    /// Keep packed half texture coordinates through sampling in pedestrian prepasses.
+    pub ped_uv_rtz: bool,
     /// Refine the two viewport reciprocals used to address the depth image.
     pub histogram_depth: bool,
     /// Correct occlusion bounds and projected depths before pyramid reduction.
@@ -402,6 +404,8 @@ pub(super) struct Lowering {
     pub dynamic_particle: bool,
     /// Preserve the projected coordinates of two mirrored mesh variants.
     pub mirror_frame: bool,
+    /// Matrix rows with mixed fusion on native Windows mesh draws.
+    pub mesh_projection: &'static [usize],
     /// Reciprocal scales for the two projected mirror coordinates.
     pub mirror_scale: Option<MirrorScale>,
     /// Tangent sine and cosine, then the two deformation cosines on Wine.
@@ -440,6 +444,8 @@ pub(super) struct Lowering {
     pub wet_decal: bool,
     /// Keep the underwater dust decal projection stable on skin.
     pub dust_skin: bool,
+    /// Projection near zero selects the full default weathering decal.
+    pub default_decal: bool,
     /// Preserve the small projection residual in Octa parameter six.
     pub octa_projection: bool,
     /// Preserve small VFX texture rotations near a whole turn.
@@ -544,6 +550,19 @@ pub(super) fn lowering(h: u64) -> Lowering {
         // wave64 form. The wave32 lowering synchronizes the two halves
         // around the LDS depth reduction and the subsequent lane reads.
         particle_sum: matches!(h, 0x44a6539ff8525b85 | 0x980d5878e50db14d),
+        ped_uv_rtz: matches!(h,
+            0x052a80146cc1b286
+            | 0x05db8a177bb66526
+            | 0x0c599e61fa4582ab
+            | 0xd2aa6845b5aa168e
+            | 0xd31e97fde671abe0
+            | 0xdc71b12deb1427cd
+            | 0xe4c62b64e7214e8c
+            | 0xeabc072e4b4f32ae
+            | 0xf2870c65cf916da2
+            | 0xf4813c7f045a7900
+            | 0xfcaa91a837300204
+        ) && super::lower::under_wine() && super::host_uses_wave32(),
         shadow_mask_rne: matches!(h, 0xa7ea75e2653e54d1 | 0x0ea6fac38d096770),
         histogram_luminance: matches!(h, 0x647d1f745d5a8a3a | 0xe622b718b6d9b057)
             && super::lower::under_wine(),
@@ -583,6 +602,7 @@ pub(super) fn lowering(h: u64) -> Lowering {
         wet_skin: h == 0x32b625e06f106d8c,
         wet_decal: h == 0x33076f25f1436137,
         dust_skin: h == 0xbc4241ef52a0fcea,
+        default_decal: h == 0xb3fab6a7f39d1a6a,
         wet_normal: h == 0x979be1a39ef9a780,
         dust_normal: h == 0x19b016f8eefc8642,
         ray_miss: h == 0x06bb6e728c7c99bf && super::lower::under_wine(),
@@ -615,6 +635,26 @@ pub(super) fn lowering(h: u64) -> Lowering {
             0xa3f4ebd9b4493142 | 0xedba2c5eef751fb0 if !super::lower::under_wine() => Some(MirrorScale::Wide([0x608, 0x61c])),
             0xfe14a1f16ccff2d8 if !super::lower::under_wine() => Some(MirrorScale::Float([0x7b4, 0x7d0])),
             _ => None,
+        },
+        mesh_projection: match h {
+            _ if super::lower::under_wine() => &[],
+            0x3f102cae1c241ae5 => &[
+                1240, 1248, 1256, 2328, 2360, 2372, 2420, 2432, 2464, 2556, 2572, 2580,
+                2588, 2608, 2640, 2700, 2704, 2708, 2712, 2736, 2740, 2744, 2748, 2888, 2916,
+            ],
+            0xa449e8c47a442875 | 0xb9bb40b4bea988e6 => &[
+                1248, 1264, 1272, 2608, 2676, 2728, 2736, 2808, 2840, 2860, 2908, 2912,
+                2940, 2968, 2980, 3040, 3044, 3048, 3052, 3072, 3076, 3080, 3084,
+            ],
+            0xa9dd1f73ef4babbe => &[
+                1248, 1264, 1272, 2596, 2632, 2636, 2724, 2728, 2732, 2740, 2748, 2756,
+                2844, 2848, 2908, 2932, 2936, 2984, 2996, 3000, 3016, 3020, 3040,
+            ],
+            0xbc7fd4d29d5de09a => &[
+                1248, 1264, 1272, 2616, 2712, 2716, 2756, 2772, 2820, 2872, 2876, 2880,
+                2936, 2940, 2964, 2980, 2984, 2988, 3004, 3056, 3060, 3076, 3088, 3096, 3112,
+            ],
+            _ => &[],
         },
         mirror_frame: matches!(h, 0xc471b8f4967d296a | 0xe87d225c40a2134f) && !super::lower::under_wine(),
         particle_roots: dynamic_particle || (super::lower::under_wine() && matches!(h,
@@ -708,6 +748,7 @@ thread_local! {
             wet_sum: false,
             particle_sum: false,
             shadow_mask_rne: false,
+            ped_uv_rtz: false,
             histogram_depth: false,
             occlusion_depth: false,
             histogram_luminance: false,
@@ -722,6 +763,7 @@ thread_local! {
             particle_roots: false,
             dynamic_particle: false,
             mirror_frame: false,
+            mesh_projection: &[],
             mirror_scale: None,
             bvh_angles: false,
             unpack_normal: false,
@@ -739,6 +781,7 @@ thread_local! {
             wet_skin: false,
             wet_decal: false,
             dust_skin: false,
+            default_decal: false,
             ray_miss: false,
             volumetric_miss: false,
             voxel_resolve: false,
@@ -911,8 +954,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             fire_swizzle,
             probe_endpoints, pedestrian,
-            dynamic_particle, mirror_frame, mirror_scale,
-            water_wave32, wet_sum, particle_sum, shadow_mask_rne, occlusion_depth, histogram_depth, histogram_luminance, water_timestep, decal_trail_rne, alpha_blur, probe_filter_rne, heat_haze, trail_coords, trail_readback, skin_frame, skin_roots, particle_roots, bvh_angles, unpack_normal, scope_bins, weather_depth, transmission_weight, bloom_weights, temporal_static, composite_quad, length_sqrt, hair_sqrt, pre_skin_hit, water_seed, star_hash, dust_normal, wet_normal, wet_skin, wet_decal, dust_skin, ray_miss, voxel_resolve, volumetric_miss, interior_color, ray_prepass, octa_projection, vfx_rotation, patch_decode, glare_jitter, spline_estimate, dissolve, alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            dynamic_particle, mirror_frame, mesh_projection, mirror_scale,
+            water_wave32, wet_sum, particle_sum, ped_uv_rtz, shadow_mask_rne, occlusion_depth, histogram_depth, histogram_luminance, water_timestep, decal_trail_rne, alpha_blur, probe_filter_rne, heat_haze, trail_coords, trail_readback, skin_frame, skin_roots, particle_roots, bvh_angles, unpack_normal, scope_bins, weather_depth, transmission_weight, bloom_weights, temporal_static, composite_quad, length_sqrt, hair_sqrt, pre_skin_hit, water_seed, star_hash, dust_normal, wet_normal, wet_skin, wet_decal, dust_skin, default_decal, ray_miss, voxel_resolve, volumetric_miss, interior_color, ray_prepass, octa_projection, vfx_rotation, patch_decode, glare_jitter, spline_estimate, dissolve, alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
             float_joins, two_wave_vote, recompute, keep_raw_types, shadow_sqrt, material_resolve, layered_resolve, mesh_depth, caustics, skinning, serial_cascade,
         } = l;
         f.u64(4);
@@ -931,6 +974,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if particle_sum {
             f.u64(19);
+        }
+        if ped_uv_rtz {
+            f.u64(0x706564757601);
         }
         if shadow_mask_rne {
             f.u64(21);
@@ -973,6 +1019,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if water_seed {
             f.u64(if super::lower::under_wine() { 0x77736532 } else { 0x77736534 });
+        }
+        if default_decal {
+            f.u64(if super::lower::under_wine() { 0x646563616c01 } else { 0x646563616c02 });
         }
         if dust_skin {
             f.u64(if super::lower::under_wine() { 0x64736b31 } else { 0x64736b32 });
@@ -1049,6 +1098,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             Some(MirrorScale::Wide(_)) => f.u64(0x6d697273636101),
             Some(MirrorScale::Float(_)) => f.u64(0x6d697273636102),
             None => {}
+        }
+        if !mesh_projection.is_empty() {
+            f.u64(0x6d70726a09);
         }
         if mirror_frame {
             f.u64(0x6d6972726f7202);
@@ -1434,6 +1486,15 @@ mod tests {
     }
 
     #[test]
+    fn mesh_projection_rows_are_native_and_variant_specific() {
+        for h in [0x3f102cae1c241ae5, 0xa449e8c47a442875, 0xb9bb40b4bea988e6,
+            0xa9dd1f73ef4babbe, 0xbc7fd4d29d5de09a] {
+            assert_eq!(lowering(h).mesh_projection.is_empty(), super::super::lower::under_wine());
+            assert!(lowering(h ^ 1).mesh_projection.is_empty());
+        }
+    }
+
+    #[test]
     fn only_the_two_vfx_skin_variants_refine_small_rotations() {
         for h in [0x5688b9f5564497f0, 0x9c1c4d2e5a85fb46] {
             assert!(lowering(h).vfx_rotation);
@@ -1500,6 +1561,13 @@ mod tests {
         assert!(lowering(0xc50fa56473d9f0cc).bloom_weights);
         assert!(!lowering(0x98bd9f9ae5f9c7e3).bloom_weights);
         assert!(!lowering(0x3a5886cfcc7b91e8).bloom_weights);
+    }
+
+    #[test]
+    fn default_weathering_decal_refinement_is_local() {
+        assert!(lowering(0xb3fab6a7f39d1a6a).default_decal);
+        assert!(!lowering(0x22512ff82aa3957c).default_decal);
+        assert!(!lowering(0xbc4241ef52a0fcea).default_decal);
     }
 
     #[test]
