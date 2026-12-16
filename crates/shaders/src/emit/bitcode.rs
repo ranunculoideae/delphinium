@@ -126,6 +126,7 @@ struct Global {
 enum Const {
     Int(i64),
     Float(u32),
+    Double(u64),
     Undef,
     Aggregate(Vec<u32>),
 }
@@ -171,6 +172,8 @@ pub enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -261,6 +264,7 @@ pub enum Attr {
     ReadOnly = 3,
     /// Barriers.
     NoDuplicate = 4,
+    IncludeHelpers = 5,
 }
 
 struct Func {
@@ -299,6 +303,7 @@ pub struct Module {
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
+    precise_mad: Option<(Md, &'static str, Option<u32>)>,
     named: Vec<(String, Vec<Md>)>,
 }
 
@@ -409,6 +414,10 @@ impl Module {
     pub fn f16(&mut self, bits: u16) -> V {
         let t = self.half();
         self.constant(t, Const::Float(u32::from(bits)))
+    }
+    pub fn f64(&mut self, bits: u64) -> V {
+        let t = self.double();
+        self.constant(t, Const::Double(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -554,6 +563,20 @@ impl Module {
             }
         }
         Some(V::Func(id))
+    }
+
+    /// A pixel waterfall can compute values consumed by a later quad
+    /// read. Losing its helper lanes leaves zeros at triangle edges.
+    pub fn include_quad_helpers(&mut self) -> bool {
+        if !self.func_ids.contains_key("dx.op.quadReadLaneAt.i32")
+            || !self.func_ids.contains_key("dx.op.waveReadLaneFirst.i32")
+            || !self.func_ids.contains_key("dx.op.isHelperLane.i1")
+        {
+            return false;
+        }
+        let main = self.func_ids["main"] as usize;
+        self.funcs[main].attr = Some(Attr::IncludeHelpers);
+        true
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -877,6 +900,13 @@ impl Module {
         graph_doms(self.blocks.len(), 0, |b| successors(self.blocks[b].term))
     }
 
+    pub fn precise_mads(&mut self, half: bool, factor: Option<u32>) {
+        let one = self.i32(1);
+        let flag = self.md_value(one);
+        let op = if half { "dx.op.tertiary.f16" } else { "dx.op.tertiary.f32" };
+        self.precise_mad = Some((self.md_node(vec![Some(flag)]), op, factor));
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -892,7 +922,8 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 and one optional entry-point attribute.
+        let helpers = self.funcs.iter().any(|f| f.attr == Some(Attr::IncludeHelpers));
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -907,9 +938,17 @@ impl Module {
             }
             w.record(3, &r);
         }
+        if helpers {
+            // LLVM string attribute without a value on the whole function.
+            r.clear();
+            r.extend([Attr::IncludeHelpers as u64, 0xFFFF_FFFF, 3]);
+            r.extend(b"waveops-include-helper-lanes".iter().copied().map(u64::from));
+            r.push(0);
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for id in 1..=4 + u64::from(helpers) {
             w.record(2, &[id]);
         }
         w.exit();
@@ -1014,6 +1053,7 @@ impl Module {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
+                Const::Double(bits) => w.record(6, &[*bits]),
                 Const::Aggregate(ids) => {
                     r.clear();
                     r.extend(ids.iter().map(|&i| const_id(i)));
@@ -1130,6 +1170,9 @@ impl Module {
         {
             w.record_bytes(6, &[id as u64], kind.as_bytes());
         }
+        if self.precise_mad.is_some() {
+            w.record_bytes(6, &[PRECISE_KIND], b"dx.precise");
+        }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
@@ -1141,6 +1184,10 @@ impl Module {
 
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
+        let mut precise_calls = Vec::new();
+        // LLVM attachment indices count every instruction in serialization
+        // order, including void calls and terminators, unlike value IDs.
+        let mut ordinal = 0u64;
         let mut inst_id = base;
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
@@ -1162,6 +1209,13 @@ impl Module {
                         r.push(rel(V::Func(*f)));
                         r.extend(args.iter().map(|&a| rel(a)));
                         w.record(34, &r);
+                        if let Some((_, op, factor)) = self.precise_mad
+                            && self.funcs[*f as usize].name == op
+                            && self.int_value(args[0]) == Some(46) // FMad
+                            && factor.is_none_or(|bits| args[1..3].iter().any(|&v| self.f32_bits(v) == Some(bits)))
+                        {
+                            precise_calls.push(ordinal);
+                        }
                     }
                     Op::Phi(incoming) => {
                         r.clear();
@@ -1197,6 +1251,7 @@ impl Module {
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
+                ordinal += 1;
             }
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
@@ -1211,6 +1266,14 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+            ordinal += 1;
+        }
+        if let Some((node, _, _)) = self.precise_mad {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for index in precise_calls {
+                w.record(11, &[index, PRECISE_KIND, u64::from(node.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -1225,7 +1288,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
 const TYPE_BLOCK: u64 = 17;
+const PRECISE_KIND: u64 = 14; // follows dereferenceable_or_null
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {

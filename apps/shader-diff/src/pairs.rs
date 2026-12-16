@@ -85,7 +85,7 @@ pub fn mismatches(vertex: Program, pixel: Program) -> Result<(usize, Vec<String>
                 continue;
             };
             let want = param.map(|p| (p, ch, part));
-            if want.is_some_and(|w| !stream.contains(&w)) {
+            if want.is_some_and(|w| !stream.contains(&Some(w))) {
                 continue;
             }
             compared += 1;
@@ -95,7 +95,10 @@ pub fn mismatches(vertex: Program, pixel: Program) -> Result<(usize, Vec<String>
                     let at = |e: &SigElement| format!("register {:?} columns {}..{}", e.row, e.col, e.col + e.cols);
                     Err(format!("{}{} at {} of the vertex translation and {} of the pixel's", e.name, e.index, at(&host_out[o]), at(e)))
                 }
-                Some(o) => Ok(streamed.iter().position(|&s| s == (o, col)).map(|j| stream[j])),
+                // Each element streamed whole, in order.
+                Some(o) => Ok(streamed.iter().position(|&s| s == o).and_then(|j| {
+                    stream[streamed[..j].iter().map(|&k| usize::from(host_out[k].cols)).sum::<usize>() + usize::from(col - host_out[o].col)]
+                })),
             };
             if got != Ok(want) {
                 differ.push(format!("attribute {} channel {ch} {part:?}: the console's {want:?}, the host's {got:?}", i.attr));

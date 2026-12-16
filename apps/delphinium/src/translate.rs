@@ -24,6 +24,13 @@ struct Tally {
     containers: usize,
     duplicates: usize,
     programs: usize,
+    /// Stages needing their own DXIL, counted even if IR construction failed.
+    host_programs: usize,
+    /// Translated shaders reaching check after replacement and mesh linking.
+    host_translations: usize,
+    /// Replacements reaching check, including those without a translation.
+    host_replacements: usize,
+    standalone: usize,
     translated: usize,
     instructions: usize,
     structured: usize,
@@ -118,6 +125,10 @@ impl Tally {
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
+        self.host_programs += other.host_programs;
+        self.host_translations += other.host_translations;
+        self.host_replacements += other.host_replacements;
+        self.standalone += other.standalone;
         self.translated += other.translated;
         self.instructions += other.instructions;
         self.structured += other.structured;
@@ -377,9 +388,20 @@ pub fn run(
     );
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
-        "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
-        t.replaced
+        "replaced     {} programs ({} with standalone interfaces), {refused} replacements refused, {untranslated} missing a required translation",
+        t.replaced, t.standalone
     );
+    // An emitted translation may be superseded by a replacement. A shader
+    // with a standalone interface may only have a replacement. Count each once.
+    let available = t.host_translations + t.host_replacements;
+    println!(
+        "host DXIL    {available} of {} programs ({} translations, {} replacements), {} missing",
+        t.host_programs, t.host_translations, t.host_replacements, t.host_programs - available
+    );
+    if validate {
+        let valid = t.validated + t.cs_validated + t.ms_validated;
+        println!("validation   {valid} of {available} host programs passed DXIL validation");
+    }
     if let Some(path) = &bench {
         let mut rows = t.rows;
         bench::write(path, &mut rows)?;
@@ -519,6 +541,7 @@ fn translate_program(
     checks: &mut Checks,
 ) -> bool {
     t.programs += 1;
+    t.host_programs += usize::from(p.stage.translated());
     let mut emitted = false;
     let start = Instant::now();
     let mut emitted_at = None;
@@ -586,6 +609,10 @@ fn translate_program(
                     None
                 }
             };
+            // Export programs stop at structured IR. No separate DXIL is requested.
+            if t.bench && p.stage == HwStage::Es && res.is_some() && structured.is_some() {
+                t.row.status = "ir-only";
+            }
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
@@ -666,6 +693,7 @@ fn translate_program(
         });
         match replaced {
             Some((shader, file)) => {
+                t.standalone += 1;
                 t.replaced += 1;
                 t.row.status = "replaced";
                 let label = || format!("{} {:?}", example(), p.stage);
@@ -687,6 +715,11 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    if t.row.status == "replaced" {
+        t.host_replacements += 1;
+    } else {
+        t.host_translations += 1;
+    }
     if t.list && !shader.half_views.is_empty() {
         t.lines.push(format!(
             "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
@@ -726,9 +759,7 @@ fn check(
             Err(e) => t.fail(format!("pipeline: {e}"), &label),
         }
     }
-    // Not our own code (`shader_replace`): the build had dxc validate it, then unmarked a hand-written one's FMads
-    // in a way the validator rejects (`build_support/fused_mads.rs`).
-    let Some(v) = checks.validator.as_mut().filter(|_| t.row.status != "replaced") else {
+    let Some(v) = checks.validator.as_mut() else {
         return;
     };
     match v.validate(&mut shader.dxil) {

@@ -141,6 +141,15 @@ uint spvPackHalf2x16(float2 value)
 
 #include "shadow_alpha_test.hlsli"
 
+// A quad permutation with FI set sees the register an inactive lane
+// last wrote. Never issue WaveReadLaneAt with an inactive source.
+uint quad_read(uint value, uint lane, uint saved)
+{
+    bool live = (WaveActiveBallot(true).x & (1u << lane)) != 0;
+    uint current = WaveReadLaneAt(value, live ? lane : WaveGetLaneIndex());
+    return live ? current : saved;
+}
+
 void comp_main()
 {
     uint _88 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -193,6 +202,11 @@ void comp_main()
     uint _268 = _266.y;
     uint _269 = _266.z;
     uint _270 = _266.w;
+    // v0 before clipping. The other quad sources start at zero.
+    uint3 neighbors = WaveGetLaneIndex() ^ uint3(1, 2, 3);
+    uint3 clippedX = uint3(WaveReadLaneAt(asuint(_249), neighbors.x),
+                          WaveReadLaneAt(asuint(_249), neighbors.y),
+                          WaveReadLaneAt(asuint(_249), neighbors.z));
     if (!((0.0f > _252) || ((1.0f <= _252) || ((0.0f > _253) || (1.0f <= _253)))))
     {
         uint _275 = min((((_104 + 192u) >> 5u) << 2u), 2147483584u);
@@ -220,6 +234,7 @@ void comp_main()
         uint _32142;
         uint _32143;
         uint _32144;
+        uint saved14 = 0, saved18 = 0;
         bool _66740;
         bool _69650;
         if (_364)
@@ -258,6 +273,9 @@ void comp_main()
             bool _69688;
             if (_410)
             {
+                // Empty quad leaves the depth constant and selected y.
+                saved14 = asuint(_345);
+                saved18 = _408;
                 _68285 = 0u;
                 _68288 = 0u;
                 _68291 = 0u;
@@ -3689,11 +3707,11 @@ void comp_main()
                     }
                     uint _15508 = (WaveGetLaneIndex() & 3u) << 1u;
                     uint _15512 = WaveGetLaneIndex() & 4294967292u;
-                    uint _15514 = WaveReadLaneAt(_502, _15512 | ((177u >> _15508) & 3u));
+                    uint _15514 = quad_read(_502, _15512 | ((177u >> _15508) & 3u), 0u);
                     uint4 _15515 = WaveActiveBallot(true);
-                    uint _15521 = WaveReadLaneAt(_502, _15512 | ((27u >> _15508) & 3u));
+                    uint _15521 = quad_read(_502, _15512 | ((27u >> _15508) & 3u), 0u);
                     uint _15522 = WaveReadLaneAt(_15429, firstbitlow(_15515.x));
-                    uint _15527 = WaveReadLaneAt(_502, _15512 | ((78u >> _15508) & 3u));
+                    uint _15527 = quad_read(_502, _15512 | ((78u >> _15508) & 3u), 0u);
                     float _15529 = asfloat(_15429);
                     bool _15531 = 4294967295u == _15505;
                     uint4 _15533 = WaveActiveBallot(!(asfloat(_15522) == _15529));
@@ -6969,13 +6987,13 @@ void comp_main()
                         uint _30173 = (WaveGetLaneIndex() & 3u) << 1u;
                         uint _30176 = WaveGetLaneIndex() & 4294967292u;
                         uint _30177 = _30176 | ((78u >> _30173) & 3u);
-                        uint _30178 = WaveReadLaneAt(_15429, _30177);
+                        uint _30178 = quad_read(_15429, _30177, 0u);
                         precise float _30179 = ((0.0f <= _30145) ? _30163 : _30161) + _30145;
                         precise float _30180 = _30167 * _30167;
                         bool _30181 = _30167 == 0.0f;
                         float _30183 = mad(_926, _30070, mad(_924, _30071, _30072));
                         uint _30186 = _30176 | ((27u >> _30173) & 3u);
-                        uint _30187 = WaveReadLaneAt(_15429, _30186);
+                        uint _30187 = quad_read(_15429, _30186, 0u);
                         float _30190 = rsqrt(mad(_30154, _30154, mad(_30179, _30179, _30181 ? 0.0f : _30180)));
                         precise float _30191 = _30167 * _30190;
                         bool _30192 = _30190 == 0.0f;
@@ -6985,15 +7003,15 @@ void comp_main()
                         precise float _30203 = 1.0f / _511;
                         uint _30204 = _30170 ? 0u : 1065353216u;
                         precise float _30205 = _30183 * _30194;
-                        uint _30210 = WaveReadLaneAt(_30204, _30186);
+                        uint _30210 = quad_read(_30204, _30186, 0u);
                         uint _30214 = _30176 | ((177u >> _30173) & 3u);
-                        uint _30215 = WaveReadLaneAt(_15429, _30214);
+                        uint _30215 = quad_read(_15429, _30214, 0u);
                         precise float _30216 = _15465 * _30203;
-                        uint _30222 = WaveReadLaneAt(_30204, _30214);
+                        uint _30222 = quad_read(_30204, _30214, 0u);
                         precise float _30224 = 1.0f - abs(mad(mad(_926, _30106, mad(_924, _30107, _30108)), (_30192 || (_30154 == 0.0f)) ? 0.0f : _30199, mad(mad(_926, _30088, mad(_924, _30089, _30090)), ((_30179 == 0.0f) || _30192) ? 0.0f : _30195, ((_30183 == 0.0f) || (_30194 == 0.0f)) ? 0.0f : _30205)));
                         precise float _30225 = _30224 * _30224;
                         float _30227 = (_30224 == 0.0f) ? 0.0f : _30225;
-                        uint _30235 = WaveReadLaneAt(_30204, _30177);
+                        uint _30235 = quad_read(_30204, _30177, 0u);
                         uint _30236 = _30166 ? 1092616192u : asuint(mad(5.0f, _30227, 1.0f));
                         uint4 _30240 = WaveActiveBallot(_30121);
                         uint _30242 = countbits(_30240.x);
@@ -7821,6 +7839,9 @@ void comp_main()
                         heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_114 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_132, _130)] = asfloat(((_32059 | (_30170 ? 2u : 0u)) | _32060) | _32099).xxxx;
                         float _32133 = asfloat(_32120 ? 0u : asuint((_32121 == 0.0f) ? 0.0f : _32122));
                         heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_104 + 288u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_132, _130)] = float4(_32133, asfloat(_32120 ? 0u : 1065353216u), _32133, _32133);
+                        // The zero-depth path leaves the stored x and the flag.
+                        saved14 = asuint(_32133);
+                        saved18 = _32099;
                         _68283 = _31943;
                         _68286 = _30925;
                         _68289 = _30926;
@@ -7875,6 +7896,16 @@ void comp_main()
             _66740 = true;
         }
         bool _66738;
+        // Reconverged after the zero-depth path, before the other lanes trace.
+        uint3 depthQuad = uint3(quad_read(_363, neighbors.x, clippedX.x),
+            quad_read(_363, neighbors.y, clippedX.y),
+            quad_read(_363, neighbors.z, clippedX.z));
+        uint3 old14 = uint3(quad_read(saved14, neighbors.x, 0u),
+            quad_read(saved14, neighbors.y, 0u),
+            quad_read(saved14, neighbors.z, 0u));
+        uint3 old18 = uint3(quad_read(saved18, neighbors.x, 0u),
+            quad_read(saved18, neighbors.y, 0u),
+            quad_read(saved18, neighbors.z, 0u));
         if (_66740)
         {
             bool _69685;
@@ -11060,11 +11091,11 @@ void comp_main()
                     }
                     uint _46856 = (WaveGetLaneIndex() & 3u) << 1u;
                     uint _46859 = WaveGetLaneIndex() & 4294967292u;
-                    uint _46861 = WaveReadLaneAt(_363, _46859 | ((177u >> _46856) & 3u));
+                    uint _46861 = depthQuad.x;
                     uint4 _46862 = WaveActiveBallot(true);
-                    uint _46868 = WaveReadLaneAt(_363, _46859 | ((27u >> _46856) & 3u));
+                    uint _46868 = depthQuad.z;
                     uint _46869 = WaveReadLaneAt(_46783, firstbitlow(_46862.x));
-                    uint _46873 = WaveReadLaneAt(_363, _46859 | ((78u >> _46856) & 3u));
+                    uint _46873 = depthQuad.y;
                     float _46875 = asfloat(_46783);
                     bool _46877 = 4294967295u == _46853;
                     uint4 _46879 = WaveActiveBallot(!(asfloat(_46869) == _46875));
@@ -14221,12 +14252,12 @@ void comp_main()
                         uint _61323 = (WaveGetLaneIndex() & 3u) << 1u;
                         uint _61326 = WaveGetLaneIndex() & 4294967292u;
                         uint _61327 = _61326 | ((177u >> _61323) & 3u);
-                        uint _61328 = WaveReadLaneAt(_46783, _61327);
+                        uint _61328 = quad_read(_46783, _61327, old18.x);
                         precise float _61329 = ((0.0f <= _61296) ? _61313 : _61311) + _61296;
                         precise float _61330 = _61317 * _61317;
                         bool _61331 = _61317 == 0.0f;
                         uint _61336 = _61326 | ((27u >> _61323) & 3u);
-                        uint _61337 = WaveReadLaneAt(_46783, _61336);
+                        uint _61337 = quad_read(_46783, _61336, old18.z);
                         float _61340 = rsqrt(mad(_61304, _61304, mad(_61329, _61329, _61331 ? 0.0f : _61330)));
                         precise float _61341 = _61317 * _61340;
                         bool _61342 = _61340 == 0.0f;
@@ -14236,15 +14267,15 @@ void comp_main()
                         precise float _61353 = 1.0f / _32186;
                         uint _61354 = _61320 ? 0u : 1065353216u;
                         precise float _61355 = _61297 * _61344;
-                        uint _61360 = WaveReadLaneAt(_61354, _61336);
+                        uint _61360 = quad_read(_61354, _61336, old14.z);
                         uint _61364 = _61326 | ((78u >> _61323) & 3u);
-                        uint _61365 = WaveReadLaneAt(_46783, _61364);
+                        uint _61365 = quad_read(_46783, _61364, old18.y);
                         precise float _61366 = _46815 * _61353;
-                        uint _61372 = WaveReadLaneAt(_61354, _61327);
+                        uint _61372 = quad_read(_61354, _61327, old14.x);
                         precise float _61374 = 1.0f - abs(mad(mad(_32808, _61258, mad(_32577, _61259, _61260)), (_61342 || (_61304 == 0.0f)) ? 0.0f : _61349, mad(mad(_32808, _61240, mad(_32577, _61241, _61242)), ((_61329 == 0.0f) || _61342) ? 0.0f : _61345, ((_61297 == 0.0f) || (_61344 == 0.0f)) ? 0.0f : _61355)));
                         precise float _61375 = _61374 * _61374;
                         float _61377 = (_61374 == 0.0f) ? 0.0f : _61375;
-                        uint _61382 = WaveReadLaneAt(_61354, _61364);
+                        uint _61382 = quad_read(_61354, _61364, old14.y);
                         uint _61383 = _61316 ? 1092616192u : asuint(mad(5.0f, _61377, 1.0f));
                         uint4 _61385 = WaveActiveBallot(_61186);
                         uint _61387 = countbits(_61385.x);

@@ -884,9 +884,8 @@ impl Eq for BufPtr<'_> {}
 
 #[derive(Default)]
 struct ScatterScratch {
-    events: Vec<(u64, u32)>,
-    ended: Vec<bool>,
-    heap: BinaryHeap<u32>,
+    starts: Vec<(u64, usize)>,
+    heap: BinaryHeap<(usize, u64)>,
     records: Vec<u32>,
 }
 
@@ -899,72 +898,70 @@ thread_local! {
 /// heap offset, bytes]` by upload buffer, each buffer's in upload order.
 fn pieces<'a, C, B: PartialEq + Copy>(
     batch: &'a [C],
-    mut get: impl FnMut(&'a C) -> (B, u64, u64, u64),
+    get: impl Fn(&'a C) -> (B, u64, u64, u64),
     scratch: &mut ScatterScratch,
 ) -> Vec<(B, Vec<[u32; 3]>)> {
     let mut out: Vec<(B, Vec<[u32; 3]>)> = Vec::new();
     if batch.is_empty() {
         return out;
     }
-    scratch.events.clear();
-    scratch.events.reserve(batch.len() * 2);
-    scratch.ended.clear();
-    scratch.ended.resize(batch.len(), false);
+    // Only starts need sorting. The most recently published active copy
+    // wins until its end or a newer start. Overwritten copies stay on the
+    // heap only if they can become visible again.
+    scratch.starts.clear();
+    scratch.starts.reserve(batch.len());
     scratch.heap.clear();
-    const START_BIT: u32 = 1 << 31;
     for (idx, item) in batch.iter().enumerate() {
         let (_, _, at, len) = get(item);
-        if len == 0 {
-            continue;
+        if len != 0 {
+            scratch.starts.push((at, idx));
         }
-        let i = idx as u32;
-        scratch.events.push((at, START_BIT | i));
-        scratch.events.push((at + len, i));
     }
-    scratch.events.sort_unstable();
-    let mut top: Option<u32> = None;
-    let mut run_start = 0u64;
-    let mut emit = |idx: u32, a: u64, n: u64| {
-        let (buffer, offset, at, _) = get(&batch[idx as usize]);
+    scratch.starts.sort_unstable_by_key(|&(at, _)| at);
+    let mut top: Option<(usize, u64)> = None;
+    let mut run_start = 0;
+    let mut emit = |idx: usize, a: u64, n: u64| {
+        let (buffer, offset, at, _) = get(&batch[idx]);
         let i = out.iter().position(|o| o.0 == buffer).unwrap_or_else(|| {
             out.push((buffer, Vec::new()));
             out.len() - 1
         });
         out[i].1.push([(offset + a - at) as u32, a as u32, n as u32]);
     };
-    for &(pos, tag) in &scratch.events {
-        let i = tag & !START_BIT;
-        if tag & START_BIT != 0 {
-            match top {
-                None => {
-                    top = Some(i);
-                    run_start = pos;
-                }
-                Some(t) if i > t => {
-                    if pos > run_start {
-                        emit(t, run_start, pos - run_start);
-                    }
-                    scratch.heap.push(t);
-                    top = Some(i);
-                    run_start = pos;
-                }
-                Some(_) => scratch.heap.push(i),
+    for &(pos, i) in &scratch.starts {
+        // Retire winners up to this start. An older write may have
+        // expired while hidden, in which case it emits nothing.
+        while let Some((winner, until)) = top.filter(|&(_, end)| end <= pos) {
+            if until > run_start {
+                emit(winner, run_start, until - run_start);
+                run_start = until;
             }
-        } else {
-            scratch.ended[i as usize] = true;
-            if top == Some(i) {
-                if pos > run_start {
-                    emit(i, run_start, pos - run_start);
+            top = scratch.heap.pop();
+        }
+        let end = pos + get(&batch[i]).3;
+        if let Some((winner, until)) = top {
+            if winner > i {
+                if end > until {
+                    scratch.heap.push((i, end));
                 }
-                top = loop {
-                    match scratch.heap.pop() {
-                        Some(x) if scratch.ended[x as usize] => continue,
-                        other => break other,
-                    }
-                };
-                run_start = pos;
+                continue;
+            }
+            if pos > run_start {
+                emit(winner, run_start, pos - run_start);
+            }
+            if until > end {
+                scratch.heap.push((winner, until));
             }
         }
+        top = Some((i, end));
+        run_start = pos;
+    }
+    while let Some((i, end)) = top {
+        if end > run_start {
+            emit(i, run_start, end - run_start);
+            run_start = end;
+        }
+        top = scratch.heap.pop();
     }
     for (_, v) in &mut out {
         v.sort_unstable_by_key(|p| p[0]);
@@ -972,6 +969,8 @@ fn pieces<'a, C, B: PartialEq + Copy>(
     out
 }
 
+/// After resolving overlaps, a separate transfer list may take large
+/// complete dword ranges. Record only the remainder in scatter dispatches.
 /// Records `batch` (drained, for submission `number`) into the card buffer `heap` on `list`, an
 /// open list of the copy queue: of each upload buffer the batch's copies come from, a dispatch of
 /// a group a KiB of what the batch staged there, the work its bytes whatever the copies; then a
@@ -984,6 +983,7 @@ pub(crate) fn record_scatter(
     heap: &ID3D12Resource,
     number: u64,
     count: impl FnOnce(u64, u64),
+    acquire_transfer: impl FnOnce() -> Option<ID3D12GraphicsCommandList>,
 ) -> Option<ID3D12Resource> {
     static PASS: OnceLock<Option<crate::rt::Pass>> = OnceLock::new();
     const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/scatter.dxil"));
@@ -1003,14 +1003,49 @@ pub(crate) fn record_scatter(
             .iter()
             .map(|(_, v)| ((v[v.len() - 1][0] + v[v.len() - 1][2]) - (v[0][0] & !3)).div_ceil(WINDOW) as usize)
             .sum();
-        count(n as u64, pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum());
+        let bytes: u64 = pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum();
+        count(n as u64, bytes);
+
+        // These ranges cannot share a destination dword with scatter's
+        // masked updates. Require enough work to cover the two queue waits.
+        let large = |p: &[u32; 3]| p[2] >= 64 * 1024 && (p[0] | p[1] | p[2]) & 3 == 0;
+        let transfer = if bytes >= 1 << 20 && pieces.iter().flat_map(|(_, v)| v)
+            .filter(|p| large(p)).map(|p| u64::from(p[2])).sum::<u64>() >= 1 << 20
+        {
+            acquire_transfer()
+        } else {
+            None
+        };
+        if let Some(dma) = &transfer {
+            let mut moved = 0;
+            for (buffer, ranges) in &pieces {
+                for &[src, dst, size] in ranges.iter().filter(|p| large(p)) {
+                    // SAFETY: the sweep produced disjoint output intervals.
+                    // Both ends are retained through the normal upload fence.
+                    unsafe { dma.CopyBufferRegion(heap, dst.into(), buffer.0, src.into(), size.into()) };
+                    moved += 1;
+                }
+            }
+            if moved == n {
+                return None;
+            }
+        }
         // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
         // piece ending past its start, then the count: the dispatch's t1 and t2.
         let records = &mut scratch.records;
         records.clear();
         records.reserve(3 * n + total_groups + pieces.len());
         let mut dispatches = Vec::with_capacity(pieces.len());
-        for (buffer, v) in &pieces {
+        // A transferred span also splits the scatter window table: no
+        // thread groups are launched just to traverse the resulting hole.
+        let remaining = pieces.iter().flat_map(|(buffer, ranges)| {
+            ranges.split(|p| transfer.is_some() && large(p))
+                // A dispatch searches disjoint source intervals. A repeated source
+                // needs a separate table even when the destinations are disjoint.
+                .flat_map(|v| v.chunk_by(|a, b| a[0] + a[2] <= b[0]))
+                .map(move |v| (buffer, v))
+        });
+        for (buffer, v) in remaining {
             let (base, end) = (v[0][0] & !3, v[v.len() - 1][0] + v[v.len() - 1][2]);
             let groups = (end - base).div_ceil(WINDOW);
             let at = records.len() as u64 * 4;
@@ -1112,6 +1147,24 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_uploads_resume_only_the_visible_tails() {
+        // The newest write hides all three older ones. The middle
+        // write expires under it, and the first write resumes last.
+        let copies = [
+            (0, 0, 0, 80),
+            (1, 0, 8, 56),
+            (2, 0, 16, 16),
+            (3, 0, 16, 32),
+        ];
+        let got = pieces(&copies, |&c| c, &mut ScatterScratch::default());
+        assert_eq!(got, vec![
+            (0, vec![[0, 0, 8], [64, 64, 16]]),
+            (1, vec![[0, 8, 8], [40, 48, 16]]),
+            (3, vec![[0, 16, 32]]),
+        ]);
+    }
+
+    #[test]
     fn pieces_write_what_the_copies_write_in_order() {
         // A byte stands for (source, byte of it): the pieces, in any order, write what the copies
         // write one after the other, no byte twice, each source's in its order.
@@ -1179,14 +1232,31 @@ mod tests {
             .map(|bytes: Vec<u8>| (upload(&bytes), bytes))
             .collect();
         let rb = h.read_back_buffer(Pool::ReadBack, HEAP).unwrap();
-        for round in 1..=4u64 {
-            let copies = random_copies(round * 0x9E37_79B9, 400 * round as usize, HEAP, 3, SOURCE);
+        let transfer = std::env::var("DELPHINIUM_DMA_UPLOADS").as_deref() == Ok("1");
+        for round in (1..=23u64).chain(1..=23u64) {
+            let copies = match round {
+                22 => vec![(0,0,0,HEAP),(1,9,65536,64),(2,123,2*65536,8),(1,255,HEAP-8192,8192)],
+                23 => vec![(1,3,0,16),(0,0,16,2<<20),(2,1,16+(2<<20),1023),(0,2<<20,3<<20,1<<20)],
+                20 => vec![(0,0,0,HEAP),(1,0,65536,65536),(2,3,2*65536,4096),(1,12,3*65536,5),(1,32,HEAP-1024,1024)],
+                21 => vec![(0,0,0,HEAP),(1,0,0,4),(2,2,HEAP-4,4),(1,40,1<<20,32),(2,0,1<<21,4)],
+                5 => vec![(0, 0, 0, HEAP)],
+                6 => vec![(0, 0, 0, HEAP), (1, 3, 1023, 2), (2, 13, HEAP - 1, 1)],
+                7 => vec![(1, 1, 5, 2047), (2, 0, 2052, 5120), (0, 7, 8192, 1027)],
+                8 => vec![(2, 0, 0, 4096), (2, SOURCE - 4096, HEAP - 4096, 4096)],
+                9 => vec![(0, 3, 1, HEAP - 2), (1, 33, 129, 5), (2, 70, HEAP - 31, 23)],
+                10 => (0..64).map(|i| ((i % 3) as usize, i * 65536, (63 - i) * 65536, 65536)).collect(),
+                11 => vec![(0, 1, 0, HEAP), (1, 23, 1020, HEAP - 2048), (2, 7, 1110, 32)],
+                _ => random_copies(round * 0x9E37_79B9, 400 * round as usize, HEAP, 3, SOURCE),
+            };
             let mut batch = Vec::new();
             for (i, &(s, offset, at, len)) in copies.iter().enumerate() {
                 want[at as usize..(at + len) as usize].copy_from_slice(&sources[s].1[offset as usize..(offset + len) as usize]);
                 batch.push(Queued { buffer: sources[s].0.clone(), offset, arena: Some(0), at, len, seq: i as u64 + 1 });
             }
-            run(&|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}));
+            let moved = h.check_heap_batch(&batch, &heap);
+            if matches!(round, 5 | 10 | 21 | 22 | 23) {
+                assert_eq!(moved, transfer, "round {round}: unexpected transfer path");
+            }
             // SAFETY: both buffers are live until the run has finished.
             run(&|l| {
                 unsafe { l.CopyBufferRegion(&rb, 0, &heap, 0, HEAP) };
@@ -1261,7 +1331,7 @@ mod tests {
                 batch.iter().for_each(|q| unsafe { l.CopyBufferRegion(&heap, q.at, &q.buffer, q.offset, q.len) });
                 None
             });
-            let scatter = timed(D3D12_COMMAND_LIST_TYPE_COMPUTE, &|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}));
+            let scatter = timed(D3D12_COMMAND_LIST_TYPE_COMPUTE, &|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}, || None));
             eprintln!(
                 "{n:>8} copies of {len:>6} B: copy queue {:>8.0} us running, {:>7.0} us recording; scatter {:>6.0} us running, {:>6.0} us recording",
                 copies.0, copies.1, scatter.0, scatter.1

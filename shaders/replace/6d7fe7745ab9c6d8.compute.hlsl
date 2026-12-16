@@ -148,33 +148,7 @@ RWByteAddressBuffer rt_instances1 : register(u249, space1);
 // The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 sites 2 and 5, 2 site 3, 3 sites 4
 // and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
 // length 0; dword 12 lanes at the facing test, 13 lanes passing it.
-RWByteAddressBuffer rt_counts : register(u252, space1);
-#define RT_NONE 4294967295u
-#define RT_COUNTS_AT 34000u
-// The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
-// RT_NONE (no copy, or no such triangle in it).
-uint rt_triangle(uint copy, uint geometry, uint primitive)
-{
-    if (copy == RT_NONE)
-        return RT_NONE;
-    uint geometries = rt_pool.Load(copy);
-    if (geometry >= geometries)
-        return RT_NONE;
-    uint2 first = rt_pool.Load2(copy + 4u + 4u * geometry);
-    if (primitive >= first.y - first.x)
-        return RT_NONE;
-    return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
-}
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
-void rt_count(uint i, bool lanes)
-{
-    uint n = WaveActiveCountBits(lanes);
-    if (WaveIsFirstLane() && n != 0u)
-    {
-        uint was;
-        rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
-    }
-}
+#include "rt_triangle.hlsli"
 
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }

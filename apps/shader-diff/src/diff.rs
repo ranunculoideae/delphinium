@@ -77,7 +77,7 @@
 //! reason ([`shape`]): MSAA images, an image read as three dimensions or
 //! filtered and read as integers, samplers from a table, descriptors picked
 //! from a table by a computed offset, or from either heap by an index that
-//! is not a root constant or a dword of a table's view
+//! is not a root constant, vertex attribute or a dword of a table's view
 //! (those the world sets to where it put the view, [`Pick`]; of a view the
 //! code reads an index from at an offset it computes, the same field of
 //! every record where the offset shows their size, or the one dword where
@@ -135,9 +135,9 @@ pub struct ImageUse {
     pub filtered: bool,
     /// Sampled with comparison: a format PCF takes.
     pub compare: bool,
-    /// Its texels changed by atomics: a format of one channel, the only
-    /// one the host's take.
-    pub atomic: bool,
+    /// The 32-bit channels of the texels atomics change, 0 none: a format of one, or of two
+    /// for those of 64 bits, the only ones the host's take.
+    pub atomic: u8,
     /// The fewest channels its format may have: past the one a gather takes.
     pub channels: u8,
     /// Another `DIM` it is read as: each world's image is of one of the
@@ -162,7 +162,8 @@ impl ImageUse {
             integers,
             filtered: name.starts_with("image_sample"),
             compare: name.starts_with("image_sample_c"),
-            atomic: name.starts_with("image_atomic"),
+            // (of 64 bits, a `DMASK` of twice the dwords: cmpswap's of 4)
+            atomic: if !name.starts_with("image_atomic") { 0 } else if dmask == 3 && !name.ends_with("cmpswap") || dmask == 15 { 2 } else { 1 },
             // A gather: past the channel it takes; a load: the last it returns (a component the
             // format lacks is 1 by DST_SEL, which the reference cannot say out of the image).
             channels: if name.starts_with("image_gather") {
@@ -188,10 +189,12 @@ impl ImageUse {
             integers: self.integers || b.integers,
             filtered: self.filtered || b.filtered,
             compare: self.compare || b.compare,
-            atomic: self.atomic || b.atomic,
+            atomic: self.atomic.max(b.atomic),
             channels: self.channels.max(b.channels),
         };
-        if dims.len() > 2 {
+        if self.atomic.min(b.atomic) != 0 && self.atomic != b.atomic {
+            Err("an image changed by atomics of 32 and 64 bits".to_owned())
+        } else if dims.len() > 2 {
             Err(format!("an image read as three dimensions {dims:?}"))
         } else if u.filtered && u.integers {
             Err("an image filtered and read as integers".to_owned())
@@ -205,6 +208,10 @@ impl ImageUse {
 /// the view heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pick {
+    /// A descriptor index supplied by the vertex buffer, identified by its fetch VGPR.
+    Attribute { vgpr: u8 },
+    /// Descriptor index packed into a channel of a hit record.
+    Hit { channel: u8 },
     /// A root constant: root parameter, dword.
     Constant { slot: u8, dword: u32 },
     /// A dword of the constant view at a table entry, by its byte offset.
@@ -269,7 +276,8 @@ pub struct Shape {
     /// Each table's entries (root parameter, count): as far as its ranges in
     /// the root layout and the program's loads from it reach.
     pub reach: Vec<(u8, u32)>,
-    /// Structured views the program also reads with scalar buffer loads:
+    /// Constant buffers with scalar loads past 8 KiB, and structured
+    /// views the program also reads with scalar buffer loads:
     /// the most bytes those reach in any world (`u32::MAX` where an offset
     /// they take is not bounded, [`Shape::words`]). The view gets as many
     /// records as that, as fit, so such reads are in range.
@@ -286,7 +294,19 @@ pub struct Shape {
     /// dword's pick, the index's): each holds the index the index's pick does, so that
     /// whichever the program takes names the same view.
     pub same: Vec<(Pick, Pick)>,
+    /// The selected heap view must occupy slot zero because its index also
+    /// supplies an address calculation that the world pins to zero.
+    pub heap_zero: Option<Pick>,
+    /// Per-light structure selectors. The verifier binds the fixed scene only.
+    pub fixed_scene: Vec<Word>,
+    /// Views picked from the heap that the program reads a heap index from: each the entry
+    /// of table [`INNER`] its picks name (its load's among the heap's, [`loaded_view`]), and
+    /// in the heap `offset` descriptors past the index `pick` holds (entry, pick, offset).
+    pub inner: Vec<(u32, Pick, u32)>,
 }
+
+/// The table of [`Shape::inner`]'s views, which no root parameter is.
+pub const INNER: u8 = u8::MAX;
 
 /// What a geometry program's world draws: [`TRIANGLES`] triangles of
 /// vertices whose ES items (the program's inputs, a row of four dwords
@@ -298,11 +318,12 @@ pub struct Draw {
     pub item_dwords: u32,
     pub position_row: u32,
     /// Each dword of an emitted vertex: the export target (the copy
-    /// shader's, a vertex program's own) and channel it holds, and how.
-    pub stream: Vec<(u8, u8, Part)>,
+    /// shader's, a vertex program's own) and channel it holds, and how;
+    /// none where the program exports nothing to it (not compared).
+    pub stream: Vec<Option<(u8, u8, Part)>>,
     /// The most vertices an invocation emits.
     pub max_vertices: u32,
-    /// A vertex program's draw ([`vertex_draw`]): [`VERTICES`] vertices,
+    /// A vertex program's draw ([`vertex_draw`]): up to [`VERTICES`] vertices,
     /// [`INSTANCES`] times.
     pub vertex: Option<VertexDraw>,
     /// A pixel program's draw ([`pixel_draw`]): a triangle over each pixel
@@ -343,9 +364,9 @@ pub struct VertexDraw {
     /// signature, packed in its order): the VGPR the fetch shader loads it
     /// into, if the program has one for it, and whether it is a float.
     pub attributes: Vec<(Option<u8>, bool)>,
-    /// Each stream dword's element of the output signature and column of
-    /// its register: the host's stream output declaration.
-    pub streamed: Vec<(usize, u8)>,
+    /// The elements of the output signature streamed, each whole: the host's
+    /// stream output declaration.
+    pub streamed: Vec<usize>,
     /// The SGPR pair of the address the program calls the fetch shader at
     /// (`s_swappc_b64`), if it calls it: the attributes are loaded then.
     /// Without a call they are there from the start.
@@ -373,12 +394,19 @@ pub struct PixelDraw {
     /// Each render target the translation writes and whether it holds
     /// floats (else integers): 32 bits a channel on the host.
     pub targets: Vec<(u8, bool)>,
+    /// The console color channels statically exported by this program.
+    pub written: Vec<(u8, u8)>,
     /// Whether the translation writes depth, or has no render target: then
     /// a pixel's last dword of the stream is its depth on the host (what
     /// the translation wrote, clamped to the viewport's 0 to 1, else its
-    /// triangle's; 0 where the pixel was not kept), as channel 0 of export
+    /// triangle's; 0 where the pixel was not kept, but with `early`), as channel 0 of export
     /// target 8.
     pub depth: bool,
+    /// Whether the depth is tested and written before the program runs
+    /// ([`shaders::emit::early_depth`]): then a pixel it does not keep holds its
+    /// triangle's depth too, as on the console, whose kill does not take back what the
+    /// test wrote before.
+    pub early: bool,
 }
 
 impl PixelDraw {
@@ -433,6 +461,55 @@ pub fn capture_slot() -> u32 {
 /// The side of a pixel program's render targets, in pixels.
 pub const SIDE: u32 = 8;
 
+/// PS_RemapDepth_LinearOut sets or clears bit floor(u * width) +
+/// width * floor(v * height). Random dimensions below one alias every
+/// pixel to bit zero, so atomic AND and OR race on different depths.
+/// Fragments sharing a flat UV in a whole quad make the same decision.
+fn depth_mask_pixels(w: &mut World, items: &mut [Vec<u32>], row: usize) {
+    let place = Place::Table { slot: 1, entry: 3 };
+    for byte in [0, 4] {
+        set(w, &[], Word::View { place, byte }, (SIDE as f32).to_bits());
+    }
+    for (pixel, triangle) in items.chunks_exact_mut(3).enumerate() {
+        let at = pixel as u32;
+        let at = if whole_quad(at) { block_first(at) } else { at };
+        let uv = [at % SIDE, at / SIDE].map(|x| ((x as f32 + 0.5) / SIDE as f32).to_bits());
+        for vertex in triangle {
+            vertex[4 * row..][..2].copy_from_slice(&uv);
+        }
+    }
+}
+
+/// Whether pixel `at` lies in a two by two block of the target that one triangle covers
+/// whole ([`pixels`]): a quad of four pixels without helper lanes, which a wave holds among
+/// quads of one pixel and three helper lanes, as at a triangle's edge (the blocks on the
+/// diagonal, four of the [`SIDE`] / 2 by [`SIDE`] / 2: fewer than a wave's quads, so every
+/// wave has some of the others).
+fn whole_quad(at: u32) -> bool {
+    at % SIDE / 2 == at / SIDE / 2
+}
+
+/// The first (top left) pixel of pixel `at`'s two by two block.
+fn block_first(at: u32) -> u32 {
+    (at / SIDE & !1) * SIDE + (at % SIDE & !1)
+}
+
+/// The pixels of each quad of a pixel world's draw, in the order the console's waves take
+/// them: one, or a [`whole_quad`] block's four.
+fn quads() -> Vec<Vec<u32>> {
+    let firsts = (0..SIDE * SIDE).filter(|&id| !whole_quad(id) || block_first(id) == id);
+    firsts.map(|id| if whole_quad(id) { vec![id, id + 1, id + SIDE, id + SIDE + 1] } else { vec![id] }).collect()
+}
+
+/// Keep triangles sharing a 2x2 footprint together for in-place image updates.
+/// Otherwise a later wave's helper lanes may read a neighbor's already updated
+/// texel before the quad computes its derivatives. Four single-pixel triangles
+/// per off-diagonal block fit evenly in both wave sizes. Put the four full
+/// quads first so even the last wave has helper lanes.
+fn group_pixel_blocks(ids: &mut [Vec<u32>]) {
+    ids.sort_by_key(|q| (q.len() == 1, block_first(q[0])));
+}
+
 /// What a channel of a pixel nothing writes holds, as the float a target is
 /// cleared to (an integer target takes its value).
 pub const CLEARED: f32 = 123456.0;
@@ -446,6 +523,88 @@ pub const INSTANCES: u32 = 2;
 pub const TRIANGLES: u32 = 8;
 
 impl Shape {
+    fn can_bind_zero(&self, pick: Pick) -> bool {
+        let mut picked = self.entries.iter().filter(|e| e.place.pick() == Some(pick));
+        matches!(pick, Pick::Field { float: false, .. } | Pick::Every { float: false, .. } | Pick::Table { .. })
+            && self.heap_zero.is_none_or(|p| p == pick)
+            && self.same.iter().all(|&(from, to)| {
+                // A strided index and fixed reads of the same table can
+                // share the merged view. Reject any independent binding.
+                if from == pick { return false; }
+                if to != pick { return true; }
+                let table = |p| match p {
+                    Pick::Table { slot, entry, .. } | Pick::Every { slot, entry, float: false, .. } => Some((slot, entry)),
+                    _ => None,
+                };
+                table(pick).is_some() && table(from) == table(pick)
+                    && !self.entries.iter().any(|e| e.place.pick() == Some(from))
+            })
+            && self.inner.is_empty()
+            && picked.next().is_some_and(|e| e.place == Place::Heap { pick, offset: 0 } && !e.uav && matches!(e.kind, Kind::Raw | Kind::Structured(_) | Kind::Typed(22) | Kind::Image(ImageUse { other: None, .. })))
+            && picked.next().is_none()
+    }
+
+    // The same source index can feed several alternative image reads.
+    // All connected indices must agree, or world() overwrites the first
+    // binding while filling another. Only collapse identical read-only
+    // texture views with no relative descriptor offsets.
+    fn merge_material_texture(&mut self, pick: Pick, add: impl Fn(&mut Shape, Entry) -> Result<(), String>) -> Result<(), String> {
+        let mut group = vec![pick];
+        let mut i = 0;
+        while i < group.len() {
+            for &(a, b) in &self.same {
+                let next = if a == group[i] { b } else if b == group[i] { a } else { continue };
+                if !group.contains(&next) { group.push(next); }
+            }
+            i += 1;
+        }
+        let invalid = "incompatible material texture indices at heap zero";
+        let mut texture = None;
+        for &p in &group {
+            if !matches!(p, Pick::Table { .. } | Pick::Every { float: false, .. }) {
+                return Err(invalid.into());
+            }
+            for e in self.entries.iter().filter(|e| e.place.pick() == Some(p)) {
+                if e.uav || e.place != (Place::Heap { pick: p, offset: 0 })
+                    || !matches!(e.kind, Kind::Image(ImageUse { other: None, .. }))
+                    || texture.is_some_and(|k| k != e.kind)
+                {
+                    return Err(invalid.into());
+                }
+                texture = Some(e.kind);
+            }
+        }
+        // Avoid changing assignment order for already canonical groups.
+        if self.same.iter().all(|&(from, to)| !group.contains(&from) || (from != pick && to == pick))
+            && self.shared_texture_zero(pick)
+        {
+            return Ok(());
+        }
+        self.same.retain(|(from, _)| !group.contains(from));
+        for &p in &group[1..] {
+            self.join(p, pick, &add)?;
+        }
+        Ok(())
+    }
+
+    // Material draws can select a texture through several tables. After
+    // merging their fixed and strided indices, all sources must point
+    // directly to one read-only image without a separate binding.
+    fn shared_texture_zero(&self, pick: Pick) -> bool {
+        let Pick::Table { .. } = pick else { return false };
+        let mut views = self.entries.iter().filter(|e| e.place.pick() == Some(pick));
+        self.inner.is_empty() && self.heap_zero.is_none_or(|p| p == pick)
+            && views.next().is_some_and(|e| e.place == Place::Heap { pick, offset: 0 }
+                && !e.uav && matches!(e.kind, Kind::Image(ImageUse { other: None, .. })))
+            && views.next().is_none()
+            && self.same.iter().all(|&(from, to)| {
+                if from == pick { return false; }
+                if to != pick { return true; }
+                matches!(from, Pick::Table { .. } | Pick::Every { float: false, .. })
+                    && !self.entries.iter().any(|e| e.place.pick() == Some(from))
+            })
+    }
+
     /// How close the host's dwords must come to the reference's: within
     /// 2^-7 where the program filters an image (`interp::sample`: the
     /// hardware's weights are fixed point, about 2^-8 of the spread of the
@@ -519,7 +678,7 @@ fn typed_format(channels: u8, d16: bool, integer: bool) -> u8 {
 pub fn format_bytes(format: u8) -> u32 {
     match format {
         13 | 11 => 2,
-        22 | 29 | 27 => 4,
+        20 | 22 | 29 | 27 => 4,
         64 | 71 | 69 => 8,
         _ => 16,
     }
@@ -527,7 +686,7 @@ pub fn format_bytes(format: u8) -> u32 {
 
 fn format_channels(format: u8) -> u8 {
     match format {
-        13 | 11 | 22 => 1,
+        13 | 11 | 20 | 22 => 1,
         29 | 27 | 64 => 2,
         _ => 4,
     }
@@ -591,7 +750,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     let mut words: Vec<_> = word_sources(&p, &res, native, &[]).into_iter().map(|(_, v)| (v, None, std::cell::Cell::new(false))).collect();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
-            let Some((slot, entry)) = inst.name().starts_with("s_buffer_load_dword").then(|| loaded_view(&res, native, (b, i))).flatten() else {
+            let Some((slot, entry)) = inst.name().starts_with("s_buffer_load_dword").then(|| loaded_view(&res, native, (b, i))).flatten().filter(|v| v.0 != INNER) else {
                 continue;
             };
             for (k, &(_, v)) in inst.writes.iter().enumerate() {
@@ -627,10 +786,16 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
                 match merged(x.kind, e.kind) {
                     Ok(kind) => x.kind = kind,
                     // A view read both ways: typed, and the other way in `untyped`.
+                    // (A typed view of dwords, read untyped alike, alone serves both ways: the
+                    // other kind would be refused in every world where the typed load runs.)
+                    Err(why) if why == MIXED && every && (x.kind == Kind::Typed(22) || e.kind == Kind::Typed(22)) => {
+                        x.kind = Kind::Typed(22);
+                    }
                     Err(why) if why == MIXED && !every => {
                         let (typed, other) = if matches!(e.kind, Kind::Typed(_)) { (e.kind, x.kind) } else { (x.kind, e.kind) };
                         x.kind = typed;
                         match shape.untyped.iter_mut().find(|u| u.0 == e.place) {
+                            _ if typed == Kind::Typed(22) => {}
                             Some(u) => u.1 = merged(u.1, other)?,
                             None => shape.untyped.push((e.place, other)),
                         }
@@ -779,13 +944,44 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
             shape.root_views.push((rp.slot, kind));
         }
     }
+    // Each view picked from the heap that a pick names: table [`INNER`]'s entry (the first's
+    // of those of one place, the others' the same view's, [`world`]).
+    let named = |q: Pick| match q {
+        Pick::Table { slot: INNER, entry, .. } | Pick::Field { slot: INNER, entry, .. } | Pick::Every { slot: INNER, entry, .. } => Some(entry),
+        _ => None,
+    };
+    let mut ids: Vec<u32> = shape.entries.iter().filter_map(|e| e.place.pick()).chain(shape.same.iter().flat_map(|s| [s.0, s.1])).filter_map(named).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        let Some((pick, offset)) = heap_loads(&res, native).nth(id as usize).and_then(|a| Some((heap_pick(&p, &res, native, &words, a.1.dynamic?)?, a.1.offset / 32))) else {
+            continue;
+        };
+        let to = Place::Table { slot: INNER, entry: id };
+        match shape.inner.iter().find(|i| (i.1, i.2) == (pick, offset)) {
+            Some(first) => {
+                let first = Place::Table { slot: INNER, entry: first.0 };
+                if let Some(&e) = shape.entries.iter().find(|e| e.place == first) {
+                    shape.entries.push(Entry { place: to, ..e });
+                }
+            }
+            None => {
+                let moved = |at: Place| if at == (Place::Heap { pick, offset }) { to } else { at };
+                shape.entries.iter_mut().for_each(|e| e.place = moved(e.place));
+                shape.untyped.iter_mut().for_each(|u| u.0 = moved(u.0));
+                shape.scalar_reach.iter_mut().for_each(|r| r.0 = moved(r.0));
+            }
+        }
+        shape.inner.push((id, pick, offset));
+    }
     // Every field a pick names is in a structured view, every other dword in
     // a buffer's.
     for pick in shape.entries.iter().filter_map(|e| e.place.pick()).chain(shape.same.iter().map(|s| s.0)) {
         let (slot, entry, holds): (_, _, fn(&Kind) -> bool) = match pick {
             Pick::Field { slot, entry, .. } => (slot, entry, |k| matches!(k, Kind::Structured(_))),
             Pick::Table { slot, entry, .. } | Pick::Every { slot, entry, .. } => (slot, entry, |k| !matches!(k, Kind::Image(_) | Kind::Sampler { .. })),
-            Pick::Constant { .. } => continue,
+            Pick::Hit { .. } => (0, 59, |k| matches!(k, Kind::Image(ImageUse { dim: 1, integers: true, channels: 4, other: None, .. }))),
+            Pick::Constant { .. } | Pick::Attribute { .. } => continue,
         };
         if !shape.entries.iter().any(|x| x.place == Place::Table { slot, entry } && holds(&x.kind)) {
             return Err("a heap index from a view that is no table's constants or records".to_owned());
@@ -793,11 +989,31 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     }
     // Every other load from a table or the heap (a descriptor read as
     // numbers, say): at a place the world sets, else the host's index is
-    // whatever the data makes it.
-    for &(_, a) in &res.scalar {
+    // whatever the data makes it. A heap's eight dwords nothing reads through
+    // are an image's the program measures: a 2D one's there, as the
+    // translation measures one, so that the index the world sets picks a view.
+    for &(site, a) in &res.scalar {
         let from_data = match native.layout.get(a.param).map(|r| r.root) {
             Some(RootType::Table) => a.dynamic.is_some(),
-            Some(RootType::ResourceHeap) => a.dynamic.and_then(|v| heap_pick(&p, &res, native, &words, v)).is_none(),
+            Some(RootType::ResourceHeap) => match a.dynamic.and_then(|v| heap_pick(&p, &res, native, &words, v)) {
+                Some(pick) if p.blocks[site.0].insts[site.1].name() == "s_load_dwordx8" && a.offset % 32 == 0 => {
+                    let place = Place::Heap { pick, offset: a.offset / 32 };
+                    if !shape.entries.iter().any(|e| e.place == place) {
+                        add(&mut shape, Entry { place, kind: Kind::Image(ImageUse::of("image_get_resinfo", 1, 1, false)?), uav: false })?;
+                    }
+                    false
+                }
+                None if traced && a.offset == 0 && p.blocks[site.0].insts[site.1].name() == "s_load_dwordx4" => {
+                    let Some(word) = a.dynamic.and_then(|v| scene_selector(&p, &res, native, &words, v)) else {
+                        return Err("a heap index from data".to_owned());
+                    };
+                    if !shape.fixed_scene.contains(&word) {
+                        shape.fixed_scene.push(word);
+                    }
+                    false
+                }
+                pick => pick.is_none(),
+            },
             _ => false,
         };
         if from_data {
@@ -837,7 +1053,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     // the table the console reads whatever follows the code)
     let tables = res.scalar.iter().filter(|s| s.1.param == resource::CODE).filter_map(|s| s.1.dynamic);
     let indexed = tables.flat_map(|v| made_of(&p, v)).filter_map(|v| sources.iter().find(|s| s.1 == v).map(|s| s.0));
-    for word in fixed.chain(words.iter().filter(|w| w.2.get()).filter_map(|w| w.1)).chain(indexed.collect::<Vec<_>>()) {
+    for word in shape.fixed_scene.iter().copied().chain(fixed).chain(words.iter().filter(|w| w.2.get()).filter_map(|w| w.1)).chain(indexed.collect::<Vec<_>>()) {
         match shape.words.iter_mut().find(|w| w.0 == word) {
             // (but a walk's cap, as the title sets it: what a walk finds, an
             // index's source, is decided by the compare with its cap, and at
@@ -858,7 +1074,7 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
                 Pick::Table { slot, entry, byte } => (slot, entry, 0, byte),
                 Pick::Field { slot, entry, byte, .. } => (slot, entry, records(slot, entry)?, byte),
                 Pick::Every { slot, entry, stride, byte, .. } => (slot, entry, stride, byte),
-                Pick::Constant { .. } => return None,
+                Pick::Constant { .. } | Pick::Attribute { .. } | Pick::Hit { .. } => return None,
             },
         ))
     });
@@ -869,26 +1085,55 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
         _ => None,
     });
     // Picks in one another's dwords hold one index (as a number, or as a float): each joins
-    // the least of them; but a word an index's offset is worked out with, which is 0.
+    // the least of them; but a word an index's offset is worked out with, which is 0. Not
+    // picks of buffers and images or of images of different dimensions: each keeps an index of
+    // its own, and a world where the program reads the one's dword as the other's, at an
+    // offset it works out, is one the reference refuses.
     let dwords: Vec<_> = picks.chain(pins).collect();
     let float = |q: Pick| matches!(q, Pick::Field { float: true, .. } | Pick::Every { float: true, .. });
     let mut joins: Vec<(Pick, Pick)> = Vec::new();
+    let mut material_zero = None;
     let root = |joins: &[(Pick, Pick)], mut q: Pick| {
         while let Some(j) = joins.iter().find(|j| j.0 == q) {
             q = j.1;
         }
         q
     };
+    // A fixed image index may overlap the set of possible offsets of a
+    // buffer index (fec281dd). Keep both descriptors. The reference rejects
+    // a seed that actually uses a T# as a V# or vice versa before dispatch.
+    let dims = |joins: &[(Pick, Pick)], q: Pick| -> Vec<(u32, Option<u8>)> {
+        let mut out = Vec::new();
+        for e in &shape.entries {
+            let Place::Heap { pick, offset } = e.place else { continue };
+            if root(joins, pick) != q {
+                continue;
+            }
+            match e.kind {
+                Kind::Image(u) => out.extend([u.dim].into_iter().chain(u.other).map(|d| (offset, Some(d)))),
+                _ => out.push((offset, None)),
+            }
+        }
+        out
+    };
     for (i, &(a, (s, e, m, x))) in dwords.iter().enumerate() {
         for &(b, (t, f, n, y)) in &dwords[i + 1..] {
-            if a != b && (s, e) == (t, f) && x.abs_diff(y) % gcd(m, n).max(1) == 0 && (gcd(m, n) != 0 || x == y) {
+            if a != b && (s, e) == (t, f) && dwords_overlap(m, x, n, y) {
                 match (a, b) {
                     (Some(a), Some(b)) if float(a) == float(b) => {
                         let (a, b) = (root(&joins, a), root(&joins, b));
-                        if a != b {
+                        let (left, right) = (dims(&joins, a), dims(&joins, b));
+                        let other = left.iter().any(|&(o, d)| right.iter().any(|&(p, e)| o == p && d != e));
+                        if a != b && !other {
                             joins.push((a.max(b), a.min(b)));
                         }
                     }
+                    // Wind and cascade shadows use a field as both a descriptor
+                    // index and part of an offset. A single read-only
+                    // view can live at zero, satisfying both constraints.
+                    (Some(pick), None) if shape.can_bind_zero(pick) => shape.heap_zero = Some(pick),
+                    (Some(pick @ Pick::Every { float: false, stride: 4, .. }), None)
+                        if native.stage == HwStage::Ps && material_zero.is_none_or(|p| p == pick) => material_zero = Some(pick),
                     _ => return Err("views picked by indices in the same dwords of a view, or in those an index's offset is worked out from".to_owned()),
                 }
             }
@@ -898,8 +1143,37 @@ pub fn shape(native: &NativeProgram, shader: &HostShader) -> Result<Shape, Strin
     for &(q, _) in &joins {
         shape.join(q, root(&joins, q), &add)?;
     }
+    // Joining overlapping fields can change the selected descriptor.
+    if shape.heap_zero.is_some_and(|pick| !shape.can_bind_zero(pick)) {
+        return Err("the view pinned to heap index zero aliases another pick".to_owned());
+    }
+    if let Some(source) = material_zero {
+        let pick = root(&joins, source);
+        shape.merge_material_texture(pick, &add)?;
+        if !shape.shared_texture_zero(pick) {
+            return Err("the material at heap index zero aliases another pick".to_owned());
+        }
+        shape.heap_zero = Some(pick);
+    }
     shape.draw = draw(native, shader)?;
+    scope_views(&native.code, &mut shape);
     Ok(shape)
+}
+
+const WAVEFORM: u64 = 0x1ff6b39003ff419b;
+
+fn scope_views(code: &[u8], shape: &mut Shape) {
+    let Some(tag) = code.get(16..24) else { return };
+    if tag != &0x0da7a0bb03ffb1b9u64.to_le_bytes() && tag != &0x0f567de303fe3d30u64.to_le_bytes() && tag != &WAVEFORM.to_le_bytes() { return; }
+    // The scopes read back 32-bit integer bins after atomic increments.
+    if let Some(BufferCase::Scope { chroma, .. }) = buffer_case(code, shape) {
+        let end = if chroma { 3 } else { 6 };
+        for e in &mut shape.entries {
+            if matches!(e.place, Place::Table { slot: 1, entry } if (2..end).contains(&entry)) {
+                e.kind = Kind::Typed(20);
+            }
+        }
+    }
 }
 
 impl Shape {
@@ -926,6 +1200,10 @@ impl Shape {
         }
         self.entries.sort_by_key(|e| e.place);
         self.same.iter_mut().filter(|s| s.1 == q).for_each(|s| s.1 = to);
+        self.inner.iter_mut().filter(|i| i.1 == q).for_each(|i| i.1 = to);
+        if self.heap_zero == Some(q) {
+            self.heap_zero = Some(to);
+        }
         self.same.push((q, to));
         Ok(())
     }
@@ -953,7 +1231,7 @@ fn draw(native: &NativeProgram, shader: &HostShader) -> Result<Option<Draw>, Str
                 _ => false,
             })
             .ok_or_else(|| format!("no export of output {}{}", e.name, e.index))?;
-        stream.extend((e.col..e.col + e.cols).map(|ch| (target, ch, Part::Whole)));
+        stream.extend((e.col..e.col + e.cols).map(|ch| Some((target, ch, Part::Whole))));
     }
     Ok(Some(Draw {
         item_dwords: 4 * inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(1),
@@ -1022,13 +1300,9 @@ pub fn vertex_draw(container: &[u8], native: &NativeProgram, shader: &HostShader
     }
     let mut stream = Vec::new();
     let mut streamed = Vec::new();
-    for (k, (e, columns)) in outputs.iter().zip(columns).enumerate() {
-        for (col, source) in (e.col..).zip(columns) {
-            if let Some(source) = source {
-                stream.push(source);
-                streamed.push((k, col));
-            }
-        }
+    for (k, columns) in columns.into_iter().enumerate().filter(|(_, c)| c.iter().any(Option::is_some)) {
+        stream.extend(columns);
+        streamed.push(k);
     }
     if stream.is_empty() {
         return Err("a vertex program that exports nothing its signature declares".to_owned());
@@ -1235,9 +1509,9 @@ pub fn pixel_draw(container: &[u8], native: &NativeProgram, shader: &HostShader)
         }
         let target = e.row.ok_or("a render target without a register")? as u8;
         targets.push((target, e.comp == 9));
-        stream.extend((e.col..e.col + e.cols).map(|ch| (target, ch, Part::Whole)));
+        stream.extend((e.col..e.col + e.cols).map(|ch| Some((target, ch, Part::Whole))));
     }
-    stream.extend(depth.then_some((8, 0, Part::Whole)));
+    stream.extend(depth.then_some(Some((8, 0, Part::Whole))));
     let halves = inputs
         .iter()
         .filter(|i| i.fp16)
@@ -1251,12 +1525,14 @@ pub fn pixel_draw(container: &[u8], native: &NativeProgram, shader: &HostShader)
         position_row: fed.iter().find(|e| e.kind == 3).and_then(|e| e.row).expect("fed a position"),
         stream,
         pixel: Some(PixelDraw {
+            written: exported(native)?,
             item,
             attributes: inputs.iter().filter(|i| !i.fp16).map(|i| (i.attr, u32::from(i.row))).filter(|a| a.1 < rows).collect(),
             halves,
             loaded: shaders::io::ps_vgprs(*input_addr),
             targets,
             depth,
+            early: shaders::emit::early_depth(&native.io, &outputs),
         }),
         ..Draw::default()
     })
@@ -1395,7 +1671,8 @@ fn scalar_reach(
             }
             _ => continue,
         };
-        if !shape.entries.iter().any(|e| e.place == place && matches!(e.kind, Kind::Structured(_))) {
+        let Some(entry) = shape.entries.iter().find(|e| e.place == place) else { continue };
+        if !matches!(entry.kind, Kind::Structured(_) | Kind::Constants) {
             continue;
         }
         let soff = match *soffset {
@@ -1410,6 +1687,16 @@ fn scalar_reach(
             .filter(|_| *offset >= 0)
             .map(|s| s + *offset as u64 + 4 * u64::from(*dwords))
             .and_then(|e| u32::try_from(e).ok());
+        // Keep the existing 8 KiB minimum. Dynamic constant offsets
+        // with no known bound can address the full 64 KiB view.
+        let end = if entry.kind == Kind::Constants {
+            if matches!(end, Some(0..=8192)) {
+                continue;
+            }
+            Some(end.unwrap_or(65536).min(65536))
+        } else {
+            end
+        };
         match out.iter_mut().find(|o| o.0 == place) {
             Some(o) => o.1 = o.1.zip(end).map(|(a, b)| a.max(b)),
             None => out.push((place, end)),
@@ -1462,13 +1749,30 @@ fn field_of(inst: &shaders::ir::Inst, reg: shaders::ir::Reg) -> Option<(u32, u32
 /// with that of the uses that read the word whole, which take every field.
 fn fields(p: &shaders::ir::Program, sources: &[(Word, shaders::ir::Value)]) -> Vec<(Word, u8, u8, Class)> {
     let mut out: Vec<(Word, u8, u8, Class)> = Vec::new();
+    let mut signed = Vec::new();
+    let mut packed = Vec::new();
     let mut whole = Vec::new();
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
         for &(reg, v) in &inst.reads {
-            // (not a texel's: a world sets an image's channels whole)
-            let Some(&(word, _)) = sources.iter().find(|s| s.1 == v && !matches!(s.0, Word::Texel { .. })) else {
+            let Some(&(word, _)) = sources.iter().find(|s| s.1 == v) else {
                 continue;
             };
+            if matches!(word, Word::Texel { .. }) {
+                if let Some(field) = field_of(inst, reg) {
+                    packed.push((word, field));
+                }
+                continue;
+            }
+            // Resolve records test a packed flag with 0 > (int)record.
+            if matches!(word, Word::Field { .. })
+                && matches!(inst.name(), "v_cmp_gt_i32" | "v_cmpx_gt_i32")
+                && let Fields::Valu(v) = &inst.fields
+                && v.neg == 0 && v.abs == 0 && v.sdwa.is_none()
+                && matches!(v.src.first(), Some(shaders::gfx10::Operand::Const(128)))
+                && v.src.get(1).is_some_and(|op| regs(op).contains(&reg))
+            {
+                signed.push(word);
+            }
             let goes: Vec<_> = inst.writes.iter().filter(|w| w.0 != shaders::ir::Reg::Scc).map(|w| (word, w.1)).collect();
             let Some((lo, n)) = field_of(inst, reg) else {
                 whole.push((word, inst, reg, goes));
@@ -1487,6 +1791,24 @@ fn fields(p: &shaders::ir::Program, sources: &[(Word, shaders::ir::Value)]) -> V
         for f in out.iter_mut().filter(|f| f.0 == word) {
             let class = use_class(inst, reg).unwrap_or_else(|| classes(p, &goes, true).pop().map(|c| c.1));
             f.3 = join(Some(f.3), class, true).unwrap_or(f.3);
+        }
+    }
+    // A single bit cannot be drawn as an aligned offset (always zero).
+    // Set it after wider overlapping fields, which can otherwise erase it.
+    for word in signed {
+        if let Some(i) = out.iter().position(|f| (f.0, f.1, f.2, f.3) == (word, 31, 1, Class::Offset)) {
+            out.remove(i);
+            out.push((word, 31, 1, Class::Count));
+        }
+    }
+    // RaytracingResolve takes two 12-bit fields and a two-bit tag from
+    // one integer pixel. Drawing it as an offset alone always gives tag
+    // zero, which skips the material record. Leave the low fields bounded.
+    for &(word, field) in &packed {
+        if field == (30, 2) && packed.contains(&(word, (0, 12))) && packed.contains(&(word, (12, 12)))
+            && !out.iter().any(|f| f.0 == word)
+        {
+            out.push((word, 30, 2, Class::Count));
         }
     }
     out
@@ -1673,6 +1995,13 @@ fn classes(p: &shaders::ir::Program, sources: &[(Word, shaders::ir::Value)], fie
     let walking = |o| *walks.borrow_mut().entry(o).or_insert_with(|| walk_count(p, o));
     let mut out = std::collections::BTreeMap::new();
     for &(word, v) in sources {
+        // A skinning matrix component can share a VGPR with a later
+        // vertex index. Require a real float operand before discounting
+        // any apparent address uses of a whole record word.
+        let float_input = !field && matches!(word, Word::Field { .. }) && uses.get(&v).into_iter().flatten().any(|&(inst, reg)| {
+            matches!(use_class(inst, reg), Some(Some(Class::Float)))
+                && matches!(&inst.fields, Fields::Valu(a) if a.src.iter().any(|op| regs(op).contains(&reg)))
+        });
         let mut seen = std::collections::HashSet::from([v]);
         let mut todo = vec![v];
         let mut class = None;
@@ -1689,6 +2018,15 @@ fn classes(p: &shaders::ir::Program, sources: &[(Word, shaders::ir::Value)], fie
                 next(y);
             }
             for &(inst, reg) in uses.get(&x).into_iter().flatten() {
+                // SSA reads the previous destination for inactive lanes.
+                // Only the explicit sources form the new mask or sum.
+                if float_input && matches!(inst.name(), "v_and_b32" | "v_add_nc_u32")
+                    && let Fields::Valu(v) = &inst.fields
+                    && v.sdwa.is_none() && v.dpp.is_none()
+                    && inst.write(reg).is_some() && !v.src.iter().any(|op| regs(op).contains(&reg))
+                {
+                    continue;
+                }
                 match use_class(inst, reg) {
                     Some(Some(Class::Count)) if inst.reads.iter().any(|&(_, o)| o != x && walking(o)) => class = join(class, Some(Class::Cap), field),
                     Some(c) => class = join(class, c, field),
@@ -1742,6 +2080,29 @@ fn def(p: &shaders::ir::Program, v: shaders::ir::Value) -> Option<(&shaders::ir:
     })
 }
 
+/// Shadow rays select a structure by the low 24 bits of a light record,
+/// scaled by 32 bytes per descriptor. Only a direct load from a table with
+/// a known record stride can be pinned to the fixed scene (selector zero).
+fn scene_selector(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, v: shaders::ir::Value) -> Option<Word> {
+    use shaders::gfx10::Operand;
+    use shaders::ir::Reg;
+    let source = |v, name, arg| {
+        let (i, _) = def(p, v)?;
+        let Fields::Sop { src, .. } = &i.fields else { return None };
+        let Some(&Operand::Scalar { code, .. }) = src.first() else { return None };
+        (i.name() == name && src.get(1) == Some(&arg)).then(|| i.read(Reg::S(code)))?
+    };
+    let index = source(v, "s_lshl_b32", Operand::Const(128 + 5))?;
+    let record = source(index, "s_bfe_u32", Operand::Literal(24 << 16))?;
+    let (load, site) = def(p, record)?;
+    if load.name() != "s_buffer_load_dword" {
+        return None;
+    }
+    let (slot, entry) = loaded_view(res, native, site)?;
+    let (stride, byte) = loaded_dwords(p, words, load, 0)?;
+    (slot != INNER && stride > 4).then_some(Word::Every { slot, entry, stride, byte })
+}
+
 /// The dword the world sets that view heap index `v` (a byte offset: a
 /// descriptor index times 32) comes from: a root constant or a table's
 /// constants at a fixed offset, shifted left by 5, or a field of records
@@ -1761,8 +2122,7 @@ fn heap_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Nati
     let mut picks: Vec<Pick> = leaves(p, v)?.into_iter().filter_map(|l| leaf_pick(p, res, native, words, l, shift)).flatten().collect();
     picks.sort_unstable();
     picks.dedup();
-    let fixed = picks.iter().all(|q| matches!(q, Pick::Constant { .. } | Pick::Table { .. }));
-    (picks.len() == 1 || picks.len() > 1 && fixed).then_some(picks)
+    (!picks.is_empty()).then_some(picks)
 }
 
 /// [`heap_picks`] of a value no phi makes.
@@ -1806,11 +2166,11 @@ fn scalar_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Na
             return (!picks.is_empty()).then_some(picks);
         }
         let (inst, site) = def(p, x)?;
-        // (a mask that keeps every index the world makes)
+        // (a mask that keeps every index the world makes: its low ten bits)
         let keeps = |o: &Operand| match *o {
-            Operand::Literal(m) => m >= 0xFFFF,
+            Operand::Literal(m) => m & 0x3FF == 0x3FF,
             Operand::Scalar { code, .. } => inst.read(Reg::S(code)).and_then(|m| def(p, m)).is_some_and(|(m, _)| {
-                matches!((&m.fields, m.name()), (Fields::Sop { src, .. }, "s_mov_b32") if matches!(src.first(), Some(&Operand::Literal(m)) if m >= 0xFFFF))
+                matches!((&m.fields, m.name()), (Fields::Sop { src, .. }, "s_mov_b32") if matches!(src.first(), Some(&Operand::Literal(m)) if m & 0x3FF == 0x3FF))
             }),
             _ => false,
         };
@@ -1822,6 +2182,44 @@ fn scalar_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Na
                 x = inst.read(Reg::S(code + inst.writes.iter().position(|w| w.1 == x)? as u8))?;
             }
             (_, "v_readfirstlane_b32") => {
+                // SunTanUpdate broadcasts one R32 texture index from a typed list
+                // before the scalar shift. Initialize every element the loop can read.
+                if let Fields::Valu(va) = &inst.fields
+                    && let Some(&Operand::Vector { reg, .. }) = va.src.first()
+                    && let Some((load, site)) = def(p, inst.read(Reg::V(reg))?)
+                    && load.name() == "buffer_load_format_x"
+                    && let Fields::Buffer { idxen: true, offen: false, offset: 0, soffset: Operand::Scalar { code: shaders::gfx10::NULL, .. } | Operand::Const(128), .. } = load.fields
+                {
+                    let (slot, entry) = loaded_view(res, native, site)?;
+                    if slot == INNER { return None; }
+                    return Some(vec![Pick::Every { slot, entry, float: false, stride: 4, byte: 0 }]);
+                }
+                // A first lane can take a descriptor index from a scalar
+                // load moved into a VGPR. Its phi can also include an old
+                // color or predicate left by a different execution mask
+                // (53046474, 81999203). As for scalar phis, seed only the
+                // sources we can trace. The interpreter still checks every
+                // descriptor used before any host execution.
+                if let Fields::Valu(va) = &inst.fields
+                    && let Some(&Operand::Vector { reg, .. }) = va.src.first()
+                    && let Some(sources) = leaves(p, inst.read(Reg::V(reg))?)
+                    && sources.len() > 1
+                {
+                    let mut picks = Vec::new();
+                    for v in sources {
+                        if let Some((m, _)) = def(p, v)
+                            && m.name() == "v_mov_b32"
+                            && let Some(values) = scalars(p, m, 0..1)
+                        {
+                            for s in values {
+                                picks.extend(scalar_picks(p, res, native, words, s).into_iter().flatten());
+                            }
+                        }
+                    }
+                    if !picks.is_empty() {
+                        return Some(picks);
+                    }
+                }
                 let mut picks = Vec::new();
                 for s in scalars(p, inst, 0..1)? {
                     picks.extend(scalar_picks(p, res, native, words, s)?);
@@ -1885,7 +2283,8 @@ fn scalars(p: &shaders::ir::Program, first: &shaders::ir::Inst, src: std::ops::R
 }
 
 /// The view at a table entry (slot, entry) the scalar buffer load at
-/// `site` reads.
+/// `site` reads: one picked from the heap at table [`INNER`]'s, by its load's place among
+/// the heap's ([`heap_loads`]).
 fn loaded_view(res: &resource::Resources, native: &NativeProgram, site: (usize, usize)) -> Option<(u8, u32)> {
     let d = res.descriptors.iter().find(|d| d.site == site)?;
     let Source::Loaded { load, first: 0 } = d.source else {
@@ -1893,7 +2292,16 @@ fn loaded_view(res: &resource::Resources, native: &NativeProgram, site: (usize, 
     };
     let a = res.scalar.iter().find(|s| s.0 == load)?.1;
     let rp = native.layout.get(a.param)?;
-    (rp.root == RootType::Table && a.dynamic.is_none() && a.offset % 32 == 0).then_some((rp.slot, a.offset / 32))
+    match rp.root {
+        RootType::Table => (a.dynamic.is_none() && a.offset % 32 == 0).then_some((rp.slot, a.offset / 32)),
+        RootType::ResourceHeap => Some((INNER, heap_loads(res, native).position(|s| s.0 == load)? as u32)),
+        _ => None,
+    }
+}
+
+/// The loads of descriptors from the view heap at an index the program works out.
+fn heap_loads<'a>(res: &'a resource::Resources, native: &'a NativeProgram) -> impl Iterator<Item = &'a (resource::Site, resource::Address)> {
+    res.scalar.iter().filter(|s| s.1.dynamic.is_some() && s.1.offset % 32 == 0 && native.layout.get(s.1.param).is_some_and(|r| r.root == RootType::ResourceHeap))
 }
 
 /// Where dword `k` of scalar buffer load `inst` lies in its view: the
@@ -2045,6 +2453,17 @@ fn record(p: &shaders::ir::Program, words: &Words, v: shaders::ir::Value, depth:
     }
 }
 
+// Every starts at its byte offset. An earlier fixed dword in
+// the header is never visited even if the stride divides the gap.
+fn dwords_overlap(m: u32, x: u32, n: u32, y: u32) -> bool {
+    match (m, n) {
+        (0, 0) => x == y,
+        (0, _) => x >= y && (x - y) % n == 0,
+        (_, 0) => y >= x && (y - x) % m == 0,
+        _ => x.abs_diff(y) % gcd(m, n) == 0,
+    }
+}
+
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -2058,8 +2477,8 @@ fn merged(p: &shaders::ir::Program, v: shaders::ir::Value) -> Option<shaders::ir
 }
 
 /// The picks of the heap index `index` makes (or the lane's that
-/// `v_readfirstlane_b32` `index` takes), shifted left by `shift`: [`Pick::Field`] of a lane's
-/// dword of a record, as a number or a float (`v_cvt_u32_f32`), masked or not; or those of
+/// `v_readfirstlane_b32` `index` takes), shifted left by `shift`: [`Pick::Field`] of each lane's
+/// dword of a record it may be, as a number or a float (`v_cvt_u32_f32`), masked or not; or those of
 /// the scalars the lanes choose among ([`scalars`]), each a dword the world sets alike.
 fn lane_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &NativeProgram, words: &Words, index: &shaders::ir::Inst, shift: u32) -> Option<Vec<Pick>> {
     use shaders::gfx10::{NULL, Operand};
@@ -2092,44 +2511,79 @@ fn lane_picks(p: &shaders::ir::Program, res: &resource::Resources, native: &Nati
     let field = |mut v: Value| -> Option<Pick> {
         let mut float = false;
         loop {
+            // Corona vertices carry texture indices directly (9453de2c).
+            // Only fetched attributes qualify, never vertex or instance IDs.
+            if !float && let StageIo::Vs { inputs, .. } = &native.io
+                && let Some(&(Reg::V(vgpr), _)) = p.inputs.iter().find(|x| x.1 == v)
+                && inputs.iter().any(|i| vgpr.checked_sub(i.vgpr).is_some_and(|k| k < 4 && i.mask >> k & 1 != 0))
+            {
+                return Some(Pick::Attribute { vgpr });
+            }
             let (inst, site) = def(p, v)?;
             match inst.name() {
+                "image_load" if shift == 5 && !float && inst.machine.offset == 192
+                    && pre_skin_hit(&native.code) => {
+                    let channel = inst.writes.iter().position(|w| w.1 == v)? as u8;
+                    return matches!(channel, 1 | 2).then_some(Pick::Hit { channel });
+                }
+                "ds_read2st64_b32" if shift == 5 && !float => {
+                    let nodes = attachment_nodes(&native.code)?;
+                    let k = inst.writes.iter().position(|w| w.1 == v)?;
+                    let byte = attachment_field(nodes, inst.machine.offset, k)?;
+                    return Some(Pick::Field { slot: 1, entry: 0, byte, float });
+                }
+                // CS_SurfacePrimitivesOptimized stages record dwords 13, 1
+                // and 2 in LDS at 8, 16 and 12 before the group barrier.
+                // Use the same stride as the scalar load of the patch.
+                "ds_read_b32" if shift == 5 && native.code.get(16..24) == Some(&0xdd5441eb03ff3bd5u64.to_le_bytes()[..]) => {
+                    let byte = match inst.machine.offset {
+                        712 => 52,
+                        720 => 4,
+                        792 => 8,
+                        _ => return None,
+                    };
+                    return Some(Pick::Every { slot: 1, entry: 2, byte, stride: 84, float: false });
+                }
                 "v_mov_b32" => v = read(inst, 0)?,
                 "v_cvt_u32_f32" if !float => {
                     float = true;
                     v = read(inst, 0)?;
                 }
-                // (a mask that keeps every index the world makes)
-                "v_and_b32" if constant(inst, 0).is_some_and(|m| m >= 0xFFFF) => v = read(inst, 1)?,
+                // (a mask that keeps every index the world makes: its low ten bits)
+                "v_and_b32" if constant(inst, 0).is_some_and(|m| m & 0x3FF == 0x3FF) => v = read(inst, 1)?,
                 name if name.starts_with("buffer_load_dword") => {
                     let Fields::Buffer { offen, soffset, offset, .. } = inst.fields else {
                         return None;
                     };
                     let fixed = !offen && matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128));
                     let k = inst.writes.iter().position(|w| w.1 == v)? as u32;
-                    let d = res.descriptors.iter().find(|d| d.site == site)?;
-                    let Source::Loaded { load, first: 0 } = d.source else {
-                        return None;
-                    };
-                    let a = res.scalar.iter().find(|s| s.0 == load)?.1;
-                    let rp = native.layout.get(a.param)?;
-                    if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
-                        return None;
-                    }
-                    let (slot, entry) = (rp.slot, a.offset / 32);
+                    let (slot, entry) = loaded_view(res, native, site)?;
                     return Some(if fixed {
                         Pick::Field { slot, entry, byte: u32::from(offset) + 4 * k, float }
                     } else {
-                        Pick::Every { slot, entry, float, stride: 4, byte: 0 }
+                        // A lane-relative buffer load with an immediate
+                        // displacement skips the header preceding the array.
+                        let byte = if matches!(inst.fields, Fields::Buffer { offen: true, idxen: false, soffset: Operand::Scalar { code: NULL, .. } | Operand::Const(128), .. }) {
+                            u32::from(offset) + 4 * k
+                        } else {
+                            0
+                        };
+                        Pick::Every { slot, entry, float, stride: 4, byte }
                     });
                 }
                 _ => return None,
             }
         }
     };
-    let mut picks = leaves(p, operand(shifted, 1)?)?.into_iter().filter_map(field);
-    if let Some(pick) = picks.next() {
-        return picks.all(|q| q == pick).then_some(vec![pick]);
+    // The fourth index takes LDS byte 4 through v22 and s88.
+    if shift == 5 && matches!(shifted.machine.offset, 5376 | 29228)
+        && native.code.get(16..24) == Some(&0xdd5441eb03ff3bd5u64.to_le_bytes()[..])
+    {
+        return Some(vec![Pick::Every { slot: 1, entry: 2, byte: 12, stride: 84, float: false }]);
+    }
+    let picks: Vec<Pick> = leaves(p, operand(shifted, 1)?)?.into_iter().filter_map(field).collect();
+    if !picks.is_empty() {
+        return Some(picks);
     }
     let chosen = scalars(p, shifted, 1..2)?.into_iter().map(|s| scalar_picks(p, res, native, words, s));
     chosen.collect::<Option<Vec<_>>>().map(|picks| picks.concat())
@@ -2165,12 +2619,22 @@ const SPECIALS: [u32; 16] = [
 pub struct Rng(u64, bool);
 
 impl Rng {
+    const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
     pub fn new(seed: u64) -> Self {
         Rng(seed ^ 0x9E37_79B9_7F4A_7C15, seed & SPECIAL != 0)
     }
 
+    // Buffer addresses start at bit 32, which also selects exceptional
+    // floats. Mix the address into the state, never into the mode.
+    fn resource(seed: u64, address: u64) -> Self {
+        let mut rng = Self::new(seed);
+        rng.0 ^= address;
+        rng
+    }
+
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(Self::STEP);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -2193,6 +2657,24 @@ impl Rng {
     fn finite(&mut self, lo: f32, hi: f32) -> u32 {
         let t = (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
         (lo + (hi - lo) * t).to_bits()
+    }
+
+    // Advance past omitted buffer data. Only the type choice needs a
+    // mixed value. Ordinary floats and integers consume one more draw,
+    // four bytes consume four and paired halves consume two.
+    fn skip_dwords(&mut self, count: usize) {
+        if self.1 {
+            // Special floats also draw a selector.
+            for _ in 0..count {
+                self.dword(ELEMENTS);
+            }
+            return;
+        }
+        for _ in 0..count {
+            let choice = self.below(100);
+            let draws = if choice < 80 { 1 } else if choice < 90 { 4 } else { 2 };
+            self.0 = self.0.wrapping_add(Self::STEP.wrapping_mul(draws));
+        }
     }
 
     /// A plausible dword of data: a well-scaled float, a small integer or
@@ -2279,6 +2761,19 @@ pub struct World {
     pub samplers: Vec<(u32, interp::SamplerDescriptor)>,
 }
 
+// Unordered views and root UAVs are the only resources the host
+// reads back besides the draw stream.
+fn writable_buffers(w: &World) -> Vec<bool> {
+    let mut written = vec![false; w.buffers.len()];
+    for v in w.views.iter().filter(|v| v.uav) {
+        written[v.buffer] = true;
+    }
+    for r in w.roots.iter().filter(|r| r.1 == ResourceType::Uav) {
+        written[r.2] = true;
+    }
+    written
+}
+
 /// The buffers of a geometry or vertex program's draw: its vertices' (an
 /// item of `stride` bytes each, three a triangle) and the stream output's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2303,11 +2798,5933 @@ const HEAP_BYTES: u64 = 0x10_0000;
 /// Elements of a view the world makes (and the indices it writes, below it).
 pub const ELEMENTS: u32 = 256;
 
+/// A separate, replayable input for packed resolve textures. Keep the
+/// ordinary worlds, including their original image formats and RNG stream.
+/// Bit 31 is within the range of the single-seed command line option.
+const TAGGED: u64 = 1 << 31;
+
+// Some shadow samplers can consume either a 2D image or its array view.
+// Keep this variant replayable without changing the random stream.
+const OTHER_SHADOW_VIEW: u64 = 1 << 28;
+
+fn dual_shadow(u: ImageUse) -> bool {
+    u.compare && u.dim == 1 && u.other == Some(5)
+}
+
+fn switch_shadow(d: &mut interp::ImageDescriptor, bytes: &mut Vec<u8>) {
+    if d.ty == 9 {
+        d.ty = 13; // A single array slice.
+        return;
+    }
+    // Preserve the first slice of each mip when dropping the array.
+    let layout = interp::ImageLayout::of(d).expect("generated shadow image");
+    let (mut src, mut dst) = (0, 0);
+    for level in 0..=u32::from(d.max_mip) {
+        let size = layout.level_bytes(level);
+        let slice = size / layout.depth as usize;
+        bytes.copy_within(src..src + slice, dst);
+        src += size;
+        dst += slice;
+    }
+    bytes.truncate(dst);
+    d.ty = 9;
+    d.depth = 0;
+}
+
+/// Queued hits for the compute ray resolve layout. Keep this
+/// separate from both plain seeds and the packed texture case.
+const RESOLVE_BASE: u64 = 1 << 30;
+const RESOLVE_HIT: u64 = RESOLVE_BASE | 3;
+const RESOLVE_QUAD: u64 = RESOLVE_BASE | 9;
+const RESOLVE_EXTRA: [u64; 5] = [RESOLVE_BASE | 2, RESOLVE_BASE | 1, RESOLVE_BASE | 4, RESOLVE_QUAD, RESOLVE_BASE | 19];
+
+#[derive(Clone, Copy)]
+struct ResolveList {
+    hit: u32,
+    count: u32,
+    instances: u32,
+    dispatch: u32,
+    coordinates: u32,
+    tag: Option<Place>,
+}
+
+fn resolve_list(shape: &Shape) -> Option<ResolveList> {
+    let reads = |slot, entry, kind| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav: false });
+    let field = |entry, lo, width| {
+        let word = Word::Field { place: Place::Table { slot: 1, entry }, byte: 0 };
+        shape.fields.iter().any(|f| (f.0, f.1, f.2) == (word, lo, width))
+    };
+    if !reads(0, 36, Kind::Structured(116)) || !reads(0, 52, Kind::Structured(2048)) {
+        return None;
+    }
+    // The packed hit and pixel fields identify the ends of the list.
+    // Materials can insert structured buffers between them. In order
+    // the three R32 inputs are counts, dispatch keys and start offsets.
+    let typed = |entry| reads(1, entry, Kind::Typed(22));
+    // Some materials omit barycentrics but still unpack the half
+    // distance and the geometry index from the three-word hit.
+    let hit = (5..=7).find(|&i| typed(i) && (field(i, 16, 11) || field(i, 0, 15) && field(i, 0, 10)))?;
+    let coordinates = (11..=16).find(|&i| typed(i) && field(i, 16, 16))?;
+    let mut inputs = (hit + 1..coordinates).filter(|&i| typed(i));
+    let count = inputs.next()?;
+    let dispatch = inputs.next()?;
+    if inputs.next()? != dispatch + 2 || inputs.next().is_some() {
+        return None;
+    }
+    let instances = (count + 1..dispatch).find(|&i| reads(1, i, Kind::Structured(64)))?;
+    // The screen variants also read a tag from a 2D image.
+    let tag = [coordinates + 1, coordinates + 2].into_iter().map(|entry| Place::Table { slot: 1, entry }).find(|&place| {
+        shape.entries.iter().any(|e| e.place == place && !e.uav
+            && matches!(e.kind, Kind::Image(ImageUse { dim: 1, filtered: false, .. })))
+    });
+    Some(ResolveList { hit, count, instances, dispatch, coordinates, tag })
+}
+
+fn resolve_hit(w: &mut World, ResolveList { hit, count, instances, dispatch, coordinates, tag }: ResolveList) {
+    // Material group zero, resolve mode two. Only the first group has live lanes.
+    set(w, &[], Word::Constant { slot: 2, dword: 0 }, 0);
+    set(w, &[], Word::Constant { slot: 2, dword: 1 }, 2);
+    for (slot, entry, byte, value) in [
+        (1, dispatch, 0, 0), (1, dispatch + 2, 0, 0),
+        // Instance zero selects material zero. Its group and material
+        // identifier must agree with the dispatch and pass constants.
+        (1, instances, 52, 0), (0, 36, 0, 0), (0, 36, 8, 0), (0, 52, 0x710, 0),
+    ] {
+        set(w, &[], Word::View { place: Place::Table { slot, entry }, byte }, value);
+    }
+    // The head material samples with implicit derivatives. Give a
+    // whole quad live hits at consecutive pixels of the first row.
+    let items = if w.seed == RESOLVE_QUAD { 4 } else { 1 };
+    set(w, &[], Word::View { place: Place::Table { slot: 1, entry: count }, byte: 0 }, items);
+    // Three words per hit. Bit 31 of the last marks a valid hit.
+    for x in 0..items {
+        for (entry, byte, value) in [(coordinates, 4 * x, x), (hit, 12 * x, 0), (hit, 12 * x + 4, 0), (hit, 12 * x + 8, 1 << 31)] {
+            set(w, &[], Word::View { place: Place::Table { slot: 1, entry }, byte }, value);
+        }
+        // -0.5f has screen tag 2 and two zero 12-bit coordinates.
+        if let Some(place) = tag {
+            set(w, &[], Word::View { place, byte: 4 * x }, (-0.5f32).to_bits());
+        }
+    }
+}
+
+fn has_packed_texels(shape: &Shape) -> bool {
+    shape.fields.iter().any(|f| matches!(f.0, Word::Texel { .. }))
+}
+
+// Several material prologues select one float per pixel of a 2x2 quad
+// and discard values below one. Keep the random masks and also draw a
+// fully visible quad with the rest of world 3 unchanged.
+const VISIBLE_MASK: u64 = 1 << 26;
+const VISIBLE_QUAD: u64 = VISIBLE_MASK | 3;
+
+#[derive(Clone, Copy)]
+enum Visibility {
+    Mask(u32),
+    Fade(u32),
+}
+
+fn visibility(code: &[u8], shape: &Shape) -> Option<Visibility> {
+    // The deferred textured prologue squares the upper half of flat
+    // attr0.y and discards against dither noise. A random integer index
+    // always leaves that half zero. Follow the attribute through the
+    // mixed-precision square to the compare, across instruction schedules.
+    let pixel = shape.draw.as_ref()?.pixel.as_ref()?;
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if let Some(cmp) = word(164).filter(|w| w & 0xfffe_0000 == 0x7c28_0000)
+        && [144, 152, 156].into_iter().any(|at| {
+            let Some(src) = word(at + 4) else { return false };
+            let reg = src & 255;
+            word(at) == Some(0xcc20_1800 | ((cmp >> 9) & 255))
+                && src == 0x1a02_0100 | reg | (reg << 9)
+                && (24..at).step_by(4).any(|i| word(i) == Some(0xc802_0102 | (reg << 18)))
+        })
+        && let Some(&(_, row)) = pixel.attributes.iter().find(|a| a.0 == 0)
+        && matches!(pixel.item.get(4 * row as usize + 1), Some((false, _)))
+    {
+        return Some(Visibility::Fade(row));
+    }
+    quad_mask(code, shape).map(Visibility::Mask)
+}
+
+fn show_visible(w: &mut World, visible: Visibility) {
+    match visible {
+        Visibility::Mask(entry) => show_quad(w, entry),
+        Visibility::Fade(row) => {
+            w.seed |= VISIBLE_MASK;
+            let drawn = w.drawn.unwrap();
+            let at = 16 * row as usize + 6;
+            for v in Arc::make_mut(&mut w.buffers[drawn.vertices].bytes).chunks_exact_mut(drawn.stride as usize) {
+                v[at..at + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            }
+        }
+    }
+}
+
+// The light list shares a shadow descriptor between 2D and array
+// samples. Two environment indices also select either a 2D view or a
+// cube. Exercise the array/cube combination on a separate visible draw.
+const LIT_QUAD: u64 = VISIBLE_MASK | 0x100;
+const LIT_INPUTS: [u64; 8] = [6, 4, 3, 1, 2, 5, 7, 13];
+
+fn lit_views(slot: u8, entry: u32, byte: u32) -> [(Pick, u8); 3] {
+    [
+        (Pick::Every { slot: 0, entry: 0, float: false, stride: 136, byte: 4 }, 5),
+        (Pick::Every { slot, entry, float: false, stride: 512, byte }, 3),
+        (Pick::Every { slot, entry, float: false, stride: 512, byte: byte + 28 }, 3),
+    ]
+}
+
+// The local-light gather reads the same three descriptor indices as
+// lit materials. Keep both environment views and the shadow consistent.
+const GATHER_VIEWS: u64 = 1 << 23;
+
+// Glint materials can share both environment indices between 2D
+// and cube samples without declaring a matching shadow array.
+fn glint_cubes(shape: &Shape) -> bool {
+    shape.draw.as_ref().is_some_and(|d| d.pixel.is_some())
+        && glint_table(shape, 0, 27, 512).is_some()
+        && lit_views(0, 27, 48)[1..].iter().all(|&(pick, dim)| {
+            shape.entries.iter().any(|e| e.place == (Place::Heap { pick, offset: 0 }) && !e.uav
+                && matches!(e.kind, Kind::Image(u) if u.dim == 1 && u.other == Some(dim) && !u.compare))
+        })
+}
+
+fn gather_views(shape: &Shape) -> bool {
+    shape.draw.is_none() && [(0, 136), (10, 512)].into_iter().all(|(entry, stride)| {
+        shape.entries.contains(&Entry { place: Place::Table { slot: 0, entry }, kind: Kind::Structured(stride), uav: false })
+    }) && lit_views(0, 10, 48).iter().all(|&(pick, dim)| {
+        shape.entries.iter().any(|e| e.place == (Place::Heap { pick, offset: 0 }) && !e.uav
+            && matches!(e.kind, Kind::Image(u) if u.dim == 1 && u.other == Some(dim) && u.compare == (dim == 5)))
+    })
+}
+
+// Limit only the audited local-light programs. The general gather
+// uses a variable mask range, so retain its full light buffer.
+fn gather_limits(code: &[u8], shape: &Shape) -> (usize, usize) {
+    let unlimited = (usize::MAX, usize::MAX);
+    let Some(tag) = code.get(16..24) else { return unlimited };
+    let tag = u64::from_le_bytes(tag.try_into().unwrap());
+    let lights = match tag {
+        0xc9a4d04b03ff716f => usize::MAX,
+        0xec65ce8f03ff239d | 0x8aaa4a5803ff6121 | 0x5d6eed2203ff0b12 | 0x582e5ca603ff3ba2 |
+        0x31dba2d103ff75bd | 0x51ee9df603fff575 | 0xec54ef7d03ff67c8 | 0x6bf076cb03ff416b |
+        0x00c8a1ad03fe2f13 | 0x6a785ddf03ff7b0c | 0x7074f1df03ffcf99 | 0x331bee7f03ffcd0e |
+        0x6d3f320a03ff995a | 0xd8084fb203fffd94 | 0x3f10e81a03fe973c | 0x8f072dd403fe89c3 =>
+            // Twelve masks of 32 lights. Leave room beyond light 383
+            // for a generated plane count of up to 255 at byte 60.
+            // The last scalar read ends at 144 + 255 * 32 bytes.
+            512 * 512,
+        _ => return unlimited,
+    };
+    if gather_views(shape) { (136 * 512, lights) } else { unlimited }
+}
+
+fn lighting_views(shape: &Shape) -> Option<[(Pick, u8); 3]> {
+    // The environment table entry varies with the material. Both cube
+    // indices must belong to the same record, 28 bytes apart.
+    shape.draw.as_ref()?.pixel.as_ref()?;
+    shape.entries.iter().find_map(|e| {
+        let Place::Heap { pick: Pick::Every { slot, entry, stride: 512, byte, float: false }, offset: 0 } = e.place else { return None };
+        if !matches!((slot, byte), (0, 48) | (1, 64)) { return None; }
+        let views = lit_views(slot, entry, byte);
+        views.iter().all(|&(pick, dim)| shape.entries.iter().any(|e| {
+            e.place == (Place::Heap { pick, offset: 0 }) && !e.uav
+                && matches!(e.kind, Kind::Image(u) if u.dim == 1 && u.other == Some(dim))
+        })).then_some(views)
+    })
+}
+
+fn show_quad(w: &mut World, entry: u32) {
+    w.seed |= VISIBLE_MASK;
+    let place = Place::Table { slot: 1, entry };
+    for byte in [16, 20, 24, 28] {
+        set(w, &[], Word::View { place, byte }, 1f32.to_bits());
+    }
+}
+
+fn quad_mask(code: &[u8], shape: &Shape) -> Option<u32> {
+    shape.draw.as_ref()?.pixel.as_ref()?;
+    let mask = |entry| shape.entries.iter().any(|e| !e.uav
+        && e.place == (Place::Table { slot: 1, entry }) && e.kind == Kind::Structured(128));
+    if !mask(0) && !mask(1) { return None; }
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    // Alpha and fire materials can schedule the mask load after the
+    // first compare or well before it. Look for comparisons with 1, 2
+    // and 3 on the same selector register, then the discard below 1.0.
+    // Voxelization uses similar comparisons without this discard.
+    for at in (32..code.len().min(1152)).step_by(4) {
+        let load = word(at)?;
+        if load & 0xffff_c000 != 0xf428_0000 || word(at + 4) != Some(0xfa00_0010) {
+            continue;
+        }
+        let mut ops = (at.saturating_sub(40)..=at + 304).step_by(4).filter_map(|pos| Some((pos, word(pos)?)));
+        let Some((_, first)) = ops.find(|&(_, op)| op & !0x1fe00 == 0x7d84_0081) else { continue };
+        let reg = first & 0x1fe00;
+        if !ops.any(|(_, op)| op == 0x7d84_0082 | reg)
+            || !ops.any(|(_, op)| op == 0x7d84_0083 | reg)
+            || !ops.any(|(pos, op)| pos > at && op & !0x1fe00 == 0x7c28_00f2)
+        {
+            continue;
+        }
+        for pos in (4..at - 4).step_by(4).rev() {
+            let desc = word(pos)?;
+            if desc & 0xffff_0000 != 0xf408_0000 || (desc >> 7) & 63 != load & 63 { continue; }
+            let entry = match word(pos + 4)? {
+                0xfa00_0000 => 0,
+                0xfa00_0020 => 1,
+                _ => break,
+            };
+            if mask(entry) && (0..pos.min(96)).step_by(4).any(|mov| {
+                word(mov).is_some_and(|src| src & 0xff00_ffff == 0xbe00_0309
+                    && (src >> 17) & 63 == desc & 63)
+            }) {
+                return Some(entry);
+            }
+            break;
+        }
+    }
+    None
+}
+
+// PS_VoxelizeVisiblity. Seed 9 reaches the render target. Give the
+// same material a visible rectangle and a small first grid so the
+// buffer and volume atomics also have destinations in range.
+const VOXEL_DRAWS: [u64; 3] = [VISIBLE_MASK | 0x209, VISIBLE_MASK | 0x20a, VISIBLE_MASK | 0x20b];
+
+fn voxel_draw(code: &[u8], shape: &Shape) -> bool {
+    shape.draw.as_ref().is_some_and(|d| d.pixel.is_some()) && matches!(
+        code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        Some(0x1ebddb6e03ff73d9 | 0x35d1524f03fe19a8 | 0x4c03987603ffe3a5
+            | 0x9bc1f9d203fe3792 | 0x05f297eb03ff1bae | 0xeb08944403fe01f0
+            | 0x78b08b4803ff897c | 0x9dd515c103ffc7a4 | 0x6b4d211803fea7e2)
+    )
+}
+
+fn voxel_grid(w: &mut World, shape: &Shape, direction: u32) -> Option<()> {
+    let attrs = &shape.draw.as_ref()?.pixel.as_ref()?.attributes;
+    let draw = w.drawn?;
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let [buffer, volume, args] = [at(71)?, at(72)?, at(73)?];
+    w.constants.iter_mut().find(|(slot, _)| *slot == 3)?.1.fill(0);
+    for i in [buffer, volume] {
+        Arc::make_mut(&mut w.buffers[i].bytes).fill(0);
+    }
+    let params = Arc::make_mut(&mut w.buffers[args].bytes);
+    params.get_mut(..4)?.copy_from_slice(&1u32.to_le_bytes());
+    for (i, x) in [(4, 4f32), (5, 4.), (6, 4.), (7, 4.), (8, 0.25), (9, 0.25), (10, 0.25), (14, 1.), (16, 1.), (17, 1.)] {
+        params.get_mut(i * 4..i * 4 + 4)?.copy_from_slice(&x.to_le_bytes());
+    }
+    let row = |a| attrs.iter().find(|&&(id, _)| id == a).map(|&(_, index)| index as usize * 16);
+    let (axis, rect) = (row(0)?, row(1)?);
+    for v in Arc::make_mut(&mut w.buffers[draw.vertices].bytes).chunks_exact_mut(draw.stride as usize) {
+        v.get_mut(axis..axis + 4)?.copy_from_slice(&direction.to_le_bytes());
+        for (word, x) in v.get_mut(rect..rect + 16)?.chunks_exact_mut(4).zip([-1f32, -1., 1., 1.]) {
+            word.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    Some(())
+}
+
+// Extra tile inputs for final gather, diffuse lighting and screen-space rays.
+// Keep the underlying random worlds available under their original seeds.
+const LIGHTING_TILE: u64 = 1 << 27;
+
+// The two descriptor loads select the bounds checked before the pass
+// reads the V-buffer, or the bin grid checked before generating offsets.
+fn diffuse_pass(code: &[u8]) -> Option<usize> {
+    let load = |at: usize, bits: u64| code.get(at..at + 8) == Some(&bits.to_le_bytes()[..]);
+    if load(0x2c, 0xfa00_0180_f408_042a) && load(0x48, 0xfa00_0000_f428_0e08) {
+        Some(12) // ResolveVBuffer
+    } else if load(0x34, 0xfa00_0140_f408_081d) && load(0x50, 0xfa00_0000_f428_0910) {
+        Some(10) // ResolveVBuffer_Voxels
+    } else if load(0x2c, 0xfa00_0100_f408_0816) && load(0x48, 0xfa00_0000_f428_0610) {
+        Some(8) // DeferredGather_Voxels
+    } else if load(0x2c, 0xfa00_0080_f408_0006) && load(0x3c, 0xfa00_0090_f424_0100) {
+        Some(4) // GenerateRayBinOffsets
+    } else {
+        None
+    }
+}
+
+fn diffuse_tile(entry: usize, w: &mut World) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let read = |index: usize, kind| {
+        let view = w.views.get((*table.entries.get(index)?)?)?;
+        (!view.uav && view.kind == kind).then_some(view.buffer)
+    };
+    let pass = read(entry, Kind::Constants)?;
+    if entry == 4 {
+        let bytes = Arc::make_mut(&mut w.buffers[pass].bytes);
+        bytes.get_mut(144..148)?.copy_from_slice(&4u32.to_le_bytes());
+        bytes.get_mut(148..152)?.copy_from_slice(&2u32.to_le_bytes());
+    } else {
+        if entry == 10 {
+            // The high byte of each two-word record gates the voxel walk.
+            let hits = read(2, Kind::Typed(22))?;
+            for hit in Arc::make_mut(&mut w.buffers[hits].bytes).get_mut(..64 * 8)?.chunks_exact_mut(8) {
+                hit[7] = 255;
+            }
+        }
+        for size in Arc::make_mut(&mut w.buffers[pass].bytes).get_mut(..8)?.chunks_exact_mut(4) {
+            size.copy_from_slice(&8f32.to_le_bytes());
+        }
+    }
+    Some(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RayTile {
+    Temporal { water: bool },
+    Sky,
+    GBuffer,
+    VBuffer,
+    Voxel,
+    Volumetric,
+    Prepass,
+    Cull,
+    Fill,
+    Bin,
+}
+
+impl RayTile {
+    fn list(self) -> u32 {
+        match self {
+            Self::Sky => 1,
+            Self::GBuffer | Self::VBuffer | Self::Voxel | Self::Volumetric => 2,
+            _ => 0,
+        }
+    }
+}
+
+const ALPHA_SSR_PREPASS: u64 = 0x18ab82b803fe97db;
+const OPAQUE_SSR_PREPASS: u64 = 0x5f4aa69103ff1b79;
+const WATER_SSR_PREPASS: u64 = 0xa83d691c03fe1b9f;
+const WATER_PREPASS: u64 = 0x9828d93603ff1123;
+const RAY_PREPASSES: [u64; 5] = [
+    OPAQUE_SSR_PREPASS, 0xac48d4fb03fe37a7, ALPHA_SSR_PREPASS,
+    WATER_PREPASS, WATER_SSR_PREPASS,
+];
+
+fn extra_prepass_tiles(code: &[u8]) -> &'static [u64] {
+    let Some(tag) = code.get(16..24) else { return &[] };
+    match u64::from_le_bytes(tag.try_into().unwrap()) {
+        // The projected depth is sensitive to sqrt just below 4.
+        OPAQUE_SSR_PREPASS => &[LIGHTING_TILE | 6, LIGHTING_TILE | 21],
+        // Rounding rsqrt(1 - 2^-23) to one moves a packed coordinate.
+        ALPHA_SSR_PREPASS => &[LIGHTING_TILE | 13],
+        // The exponential affects the second channel of the ray weight.
+        WATER_PREPASS => &[LIGHTING_TILE | 34],
+        WATER_SSR_PREPASS => &[LIGHTING_TILE | 114],
+        _ => &[],
+    }
+}
+
+// The header words at 0x10 distinguish these kernels from unrelated
+// consumers of the same tables. All take a viewport index in s6.
+fn ray_layout(code: &[u8], shape: &Shape) -> Option<RayTile> {
+    let pass = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        tag if RAY_PREPASSES.contains(&tag) => RayTile::Prepass,
+        0xbcfaf4f303ff4b13 | 0xbe63c3aa03ff812e => RayTile::Cull,
+        0xb9f197fd03ffe31c => RayTile::Fill,
+        0x3c43725603fe81eb => RayTile::Bin,
+        0x0f2a190e03ff25b5 => RayTile::Temporal { water: false },
+        0x3be26c3703ffb327 => RayTile::Temporal { water: true },
+        0x3b729c3303fe7531 | 0x8487f04b03fe539d => RayTile::Sky,
+        0x774e5a9903ff9bf4 | 0x328a687f03fef7b3 | 0x507a7d8a03fe35ac => RayTile::GBuffer,
+        0xb23de91903fef1a3 => RayTile::VBuffer,
+        0xc18cc70f03ff8df5 => RayTile::Voxel,
+        0xb2c7f66d03fff56d => RayTile::Volumetric,
+        _ => return None,
+    };
+    if pass == RayTile::Voxel && !shape.entries.contains(&Entry {
+        place: Place::Table { slot: 0, entry: 30 }, kind: Kind::Structured(512), uav: false,
+    }) { return None; }
+    let inputs = [(0, 129, Kind::Constants), (1, pass.list(), Kind::Typed(22))];
+    (shape.draw.is_none() && inputs.into_iter().all(|(slot, entry, kind)| {
+        shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav: false })
+    })).then_some(pass)
+}
+
+fn ray_tile(kernel: RayTile, w: &mut World) -> Option<()> {
+    let read = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let pass = read(0, 129)?;
+    let tiles = read(1, kernel.list() as usize)?;
+    if matches!(kernel, RayTile::Fill | RayTile::Bin) {
+        // Use one R32_UINT ray and mark all remaining texels empty. Fill
+        // looks for both high flags. The bin pass requires just bit 31.
+        let fill = kernel == RayTile::Fill;
+        let texels = read(1, if fill { 5 } else { 3 })?;
+        let count = if !fill { Some(read(1, 4)?) } else { None };
+        let buffer = &mut w.buffers[texels];
+        let d = buffer.image.as_mut()?;
+        if d.ty != 9 { return None; }
+        d.format = 20;
+        d.dst_sel = [4, 0, 0, 1];
+        d.last_level = 0;
+        d.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.resize((d.width * d.height * 4) as usize, 0xff);
+        bytes.fill(0xff);
+        let mask = if fill { 0xa0000000u32 } else { 0x80000000u32 };
+        bytes.get_mut(..4)?.copy_from_slice(&mask.to_le_bytes());
+        if let Some(i) = count {
+            Arc::make_mut(&mut w.buffers[i].bytes).fill(0);
+        }
+    }
+    // Select view zero, set the two sets of viewport bounds
+    // and dispatch one tile at the origin.
+    *w.constants.iter_mut().find(|(s, _)| *s == 2)?.1.first_mut()? = 0;
+    let resolve = matches!(kernel, RayTile::GBuffer | RayTile::VBuffer | RayTile::Voxel);
+    let side: usize = if resolve { 16 } else { 8 };
+    let width = side as f32;
+    let bytes = Arc::make_mut(&mut w.buffers[pass].bytes);
+    for base in (0..96).step_by(16) {
+        for (word, x) in [width, width, width.recip(), width.recip()].into_iter().enumerate() {
+            let i = base + word * 4;
+            bytes.get_mut(i..i + 4)?.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    bytes.get_mut(0xb4..0xb8)?.copy_from_slice(&1u32.to_le_bytes());
+    Arc::make_mut(&mut w.buffers[tiles].bytes).get_mut(..4)?.fill(0);
+    w.groups = [1; 3];
+    let (field, outputs): (_, &[usize]) = match kernel {
+        RayTile::Temporal { water: false } => (0, &[10, 11]),
+        RayTile::Temporal { water: true } => (0, &[17, 19]),
+        RayTile::Sky => (8, &[6, 7]),
+        RayTile::Volumetric => (8, &[10]),
+        RayTile::GBuffer => (9, &[12]),
+        RayTile::VBuffer | RayTile::Voxel => (7, &[10]),
+        _ => return Some(()),
+    };
+    // The four-channel stores need the entire tile. Sky preserves
+    // three components of the distance field and volumetrics reads
+    // the existing radiance, so start with distinct finite values.
+    for &entry in outputs {
+        let buf = &mut w.buffers[read(1, entry)?];
+        let d = buf.image.as_mut()?;
+        d.format = 77;
+        d.dst_sel = [4, 5, 6, 7];
+        d.width = side as u32;
+        d.height = side as u32;
+        d.last_level = 0;
+        d.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buf.bytes);
+        bytes.resize(side * side * 16, 0);
+        for (i, word) in bytes.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&((i + 1) as f32 / 256.0).to_le_bytes());
+        }
+    }
+    if field != 0 {
+        let buf = &mut w.buffers[read(1, field)?];
+        let d = buf.image.as_mut()?;
+        d.format = 20;
+        d.dst_sel = [4, 0, 0, 1];
+        d.width = side as u32;
+        d.height = side as u32;
+        d.last_level = 0;
+        d.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buf.bytes);
+        bytes.resize(side * side * 4, 0xff);
+        bytes.fill(0xff);
+        // Sky probes consume misses (tag 1), resolve consumes hits
+        // (tag 2). Move an active quad between the four corners.
+        let flag = if kernel == RayTile::Sky { 0x40000000u32 } else { 0x80000000 };
+        let n = w.seed.wrapping_sub(1) as usize & 3;
+        let corner = (side - 2) * ((n & 1) + (n >> 1) * side);
+        for i in [corner, corner + 1, corner + side, corner + side + 1] {
+            bytes[i*4..i*4+4].copy_from_slice(&flag.to_le_bytes());
+        }
+    }
+    if resolve {
+        // Eight 8x4 groups consume one list entry. Select instance
+        // zero, distance one and the valid bit, or full voxel weight.
+        w.groups[0] = 8;
+        let hits = Arc::make_mut(&mut w.buffers[read(1, 3)?].bytes);
+        let voxel = kernel == RayTile::Voxel;
+        let stride = if voxel { 8 } else { 12 };
+        hits.resize(side * side * stride, 0);
+        for hit in hits.chunks_exact_mut(stride) {
+            if voxel {
+                // Octahedral normal near +Z, half distance one, RGBA8.
+                hit.copy_from_slice(&[128, 128, 0, 60, 64, 128, 192, 255]);
+            } else {
+                hit.fill(0);
+                hit[..4].copy_from_slice(&0x3c00u32.to_le_bytes());
+                hit[11] = 128;
+            }
+        }
+        if voxel {
+            // A degenerate light basis can send a NaN to the cube sampler.
+            // Keep the random light flags and texture indices intact.
+            let lights = Arc::make_mut(&mut w.buffers[read(0, 30)?].bytes);
+            for row in lights.chunks_exact_mut(512) {
+                for (dst, f) in row[..12].chunks_exact_mut(4).zip([2f32, 3., 4.]) {
+                    dst.copy_from_slice(&f.to_le_bytes());
+                }
+                row[20..26].copy_from_slice(&[0, 60, 0, 0, 0, 0]);
+                row[32..38].copy_from_slice(&[0, 0, 0, 60, 0, 0]);
+            }
+        }
+    }
+    Some(())
+}
+
+fn gather_layout(shape: &Shape) -> bool {
+    shape.draw.is_none() && [(1, Kind::Typed(22)), (3, Kind::Structured(288)), (18, Kind::Constants)]
+        .into_iter().all(|(entry, kind)| shape.entries.contains(&Entry { place: Place::Table { slot: 1, entry }, kind, uav: false }))
+}
+
+fn gather_tile(code: &[u8], w: &mut World) -> Option<()> {
+    // The register numbers vary. Both paths load table 1 entry 18,
+    // then the pair at byte 500 whose second word selects checkerboarding.
+    let load = |at: usize, bits: u64| code.get(at..at + 8).is_some_and(|x| {
+        u64::from_le_bytes(x.try_into().unwrap()) & 0xffff_ffff_ffff_0000 == bits
+    });
+    if ![(0x24, 0x30), (0x34, 0x48)].into_iter().any(|(a, b)| {
+        load(a, 0xfa00_0240_f408_0000) && load(b, 0xfa00_01f4_f424_0000)
+    }) {
+        return None;
+    }
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let buffer = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (list, view, pass) = (buffer(1)?, buffer(3)?, buffer(18)?);
+    Arc::make_mut(&mut w.buffers[list].bytes).get_mut(..8)?.fill(0);
+    for (id, at) in [(view, 68), (pass, 16)] {
+        let bytes = Arc::make_mut(&mut w.buffers[id].bytes);
+        bytes.get_mut(at..at + 4)?.copy_from_slice(&16f32.to_le_bytes());
+        bytes.get_mut(at + 4..at + 8)?.copy_from_slice(&8f32.to_le_bytes());
+    }
+    Arc::make_mut(&mut w.buffers[pass].bytes).get_mut(504..508)?.copy_from_slice(&((w.seed & 1) as u32).to_le_bytes());
+    Some(())
+}
+
+// PS_PrefilterEnvMap0 takes a face selector from the first record.
+// A value outside 0..6 produces a zero direction and then NaN when
+// normalizing it. Keep the ordinary draws and add one per valid face.
+const PREFILTER_FACE: u64 = 1 << 24;
+
+fn prefilter_faces(code: &[u8], shape: &Shape) -> bool {
+    code.get(16..24) == Some(&0x45b47b8303ff0f04u64.to_le_bytes()[..])
+        && shape.entries.contains(&Entry { place: Place::Table { slot: 1, entry: 0 }, kind: Kind::Structured(340), uav: false })
+        && shape.entries.iter().any(|e| e.place == Place::Table { slot: 1, entry: 1 } && matches!(e.kind, Kind::Image(u) if u.dim == 3))
+}
+
+fn set_prefilter_face(w: &mut World, face: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let buffer = w.views.get((*table.entries.first()?)?)?.buffer;
+    Arc::make_mut(&mut w.buffers[buffer].bytes).get_mut(200..204)?.copy_from_slice(&(face as f32).to_le_bytes());
+    Some(())
+}
+
+// Replayable buffer inputs for passes whose offsets or signed indices
+// cannot be generated independently.
+const BUFFER_CASE: u64 = 1 << 25;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InstanceBatch { Standard, Inverse, Slod }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GraphOp { Product, Vector, Broadcast }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbePass { Verify, Bins { hits: usize }, Activate, Change, Depth }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BufferCase { DepthPyramid { init: bool }, Surface, GeometryImage, WaterGenerate, ParticleCollision, HairVisibility, MeshletBatch, AeroWake, WaterEmit, Vegetation { obb: bool }, Underwater { meshlets: bool }, WaterJobs(WaterJob), HairResolve, CascadeTile { inputs: [u32; 4] }, EntityEdge, HdrLuminance, DecodePatches, FarScatter, RiverPatches { lanes: u32 }, WindBoundary { cell: bool }, Autofocus, VehicleLights { occlusion: bool }, GuidePose { slot: u8 }, Scope { chroma: bool, waveform: bool }, Blendshapes, FlareBins, RemoveTrail, WeatherTiles, TrailIndices, FacingCounts { bounded: bool }, FoamArgs, ShallowWater { output: usize, params: usize }, FireVolumes, FireReduce { reverse: bool }, FreeRequests, Defrag { trail: bool }, Compact { counter: usize, reverse: bool }, VertexMoves, ScatterMips { prefilter: bool }, ShadowMask { packed: bool }, ShadowGenerate { hair: bool }, ShadowLists { rt: bool }, DofBoundary, LightAtlas { trail: bool }, DecalTile { resolve: bool }, ShadowDenoise { packed: bool }, Luminance { weighted: bool }, HistogramMean { weighted: bool }, DecalHit, Probe(ProbePass), WaterTile { slot: u8, params: usize }, Matrix(GraphOp), Instances(InstanceBatch), SparseClear, SparseDecode, SparseEncode, ParticleTriangle { count_only: bool }, Allocation, MeshletCount, Relocate { constants: usize }, Terrain { mesh: usize, params: usize, counter: usize } }
+
+// MSTS terrain and cascade variants. The descriptor indices vary with
+// the material, even though the meshlet header layout stays the same.
+fn terrain_case(code: &[u8]) -> Option<BufferCase> {
+    let (mesh, params, counter) = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x7b03b14503fe598d | 0x1ef6086703ff65a2 => (0, 32, 120),
+        0xe6c2053103fe3bd5 => (0, 50, 187),
+        0x967faf5c03ff25e0 | 0x93470aac03ff091d => (1, 32, 120),
+        0x0413d1ad03ffddc8 | 0x4114108f03fe49fa | 0xc3d4798c03ff216e
+        | 0x3055541103fee9da | 0x791ada2903ffbd8a | 0xd38305fd03fec181
+        | 0x9895f25e03fee336 => (1, 48, 236),
+        0x33f25e9c03fe0956 | 0x8e9e4a7703ffb574 | 0x6c3c9ca703ff7fbf
+        | 0x60afba6703fe0d7e | 0x664c437703ffcddc | 0x065a796803fe1ff6
+        | 0x7cf8c96303fe593a => (1, 50, 187),
+        0x2def5d4103ffa51d => (1, 191, 187),
+        0x4515144603fe3b9e => (2, 36, 120),
+        // Floating vegetation uses the same meshlet stream with 2048-byte scene records.
+        0x03009f1703fe7794 => (2, 53, 236),
+        0x7f764dc703ffef5c => (2, 55, 187),
+        0x5b6576fc03ff43ea | 0x6c06f1b503feb1e0 | 0x6e45f9f603fe633b
+        | 0x71925f8d03feaf44 | 0xa0e452bc03feb910 | 0xa2536d0103ff63e7
+        | 0xd08a5b0203ff9d80 => (1, 32, 120),
+        0xcc720f1703fe6ffc | 0xed8302e803ffe3ed => (1, 48, 236),
+        0x175fe73203fe997a | 0x76fdbc0903fe8303 | 0xb6b0ef2803fe8d14
+        | 0xe93ebb9403ff8b6d => (1, 50, 187),
+        0xede610ed03fed3d8 | 0xfd4cd89203ff4daa => (2, 32, 120),
+        0x9389ec5f03ffb7c5 | 0xa2b3b49203ffb15d | 0xde19c0fb03fe9bbf
+        | 0xde5a2ccc03fed939 => (2, 48, 236),
+        0x5bd3953903ff0b1f | 0x76391e2803ff3d06 | 0xa145143e03fe4f0d
+        | 0xd8d2a57d03feb97e => (2, 50, 187),
+        _ => return None,
+    };
+    Some(BufferCase::Terrain { mesh, params, counter })
+}
+
+// Programs that need bounded lists or dispatch sizes even for ordinary
+// random seeds.
+fn bounded_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
+    let in_table = |slot, entry, kind, uav| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav });
+    match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x86d021ca03fef9cc | 0xfd35281603fea19e if in_table(1, 1, Kind::Structured(164), false)
+            && in_table(1, 3, Kind::Structured(1420), false) && in_table(1, 4, Kind::Structured(4), true) =>
+            Some(BufferCase::ParticleTriangle { count_only: true }),
+        0xbda469b103ffa5a1 | 0xf55ded2b03fec760 | 0x2b01a64e03ff8be6 | 0x4b0a5f3303ff7b51 | 0x3b4ebe3d03fe65ca | 0x1a48830303ffdb4f
+            if in_table(1, 3, Kind::Structured(164), false) && in_table(1, 9, Kind::Structured(1420), false)
+            && in_table(1, 13, Kind::Structured(96), true) && in_table(1, 14, Kind::Structured(4), true) =>
+            Some(BufferCase::ParticleTriangle { count_only: false }),
+        tag @ (0x69cb5e3703ff89ba | 0x61c7aa4503fff537 | 0xd8fa8e5003fe930c
+            | 0x3a7b884103ff83f6 | 0x6f05c0b303fe4fee | 0x05fb691503ff3d69
+            | 0xc782c7e103fe813b | 0x382c8bcc03fe27aa | 0xac0ec6ca03fe199a
+            | 0x4e59d49203fe5b69 | 0x4857068603ffdb44 | 0x066bcd5703ff5504)
+            if shape.draw.is_none() && in_table(0, 0, Kind::Structured(20), false)
+                && in_table(1, 0, Kind::Structured(16), false) => {
+            let init = !matches!(tag, 0x4e59d49203fe5b69 | 0x4857068603ffdb44 | 0x066bcd5703ff5504);
+            Some(BufferCase::DepthPyramid { init })
+        }
+        0x4f61d5b603ff9fbb | 0x3313f2ae03ffbdf5
+            if shape.draw.is_none() && in_table(0, 0, Kind::Typed(22), false) && in_table(0, 1, Kind::Structured(288), false)
+                && in_table(0, 2, Kind::Structured(16), false) && in_table(0, 4, Kind::Typed(77), true)
+                && in_table(0, 5, Kind::Raw, true) && in_table(0, 6, Kind::Constants, false) => Some(BufferCase::MeshletBatch),
+        0xf627cb2403fead8e | 0xd771fa3203ffd9b5
+            if shape.draw.is_none() && in_table(0, 5, Kind::Raw, true) && in_table(0, 6, Kind::Structured(8), true)
+            && [9, 10, 12].iter().all(|&i| in_table(0, i, Kind::Constants, false)) =>
+            Some(BufferCase::WaterJobs(WaterJob::Glue)),
+        tag @ (0xc70a764203ff77c8 | 0xeb021ad703febdcc | 0x77ca2e5103fe0b8e)
+            if shape.draw.is_none() && in_table(0, 146, Kind::Constants, false)
+            && (11..=14).all(|i| in_table(1, i, Kind::Constants, false)) => {
+            let job = match tag {
+                0xc70a764203ff77c8 => WaterJob::Primary,
+                0xeb021ad703febdcc => WaterJob::Secondary,
+                _ => WaterJob::Finest,
+            };
+            in_table(1, job.header() as _, Kind::Raw, true).then_some(BufferCase::WaterJobs(job))
+        }
+        0x71dca0b203feddf2
+            if shape.draw.is_none() && in_table(1, 1, Kind::Structured(16), true) && in_table(1, 2, Kind::Structured(48), true)
+                && in_table(1, 3, Kind::Structured(48), true) && in_table(1, 4, Kind::Constants, false)
+                && shape.entries.iter().any(|e| e.place == (Place::Table { slot: 1, entry: 0 })
+                    && !e.uav && matches!(e.kind, Kind::Image(ImageUse { dim: 1, channels: 2, floats: true, .. }))) =>
+            Some(BufferCase::Autofocus),
+        tag @ (0xd7909f1403ff75e1 | 0x0d25af6503ffe3a3 | 0xeb7978ef03ff3996 | 0x8226710203ff9f61) => {
+            let output = if tag == 0xeb7978ef03ff3996 { 4 } else { 3 };
+            let params = if matches!(tag, 0x0d25af6503ffe3a3 | 0x8226710203ff9f61) { 4 } else { 5 };
+            (in_table(0, 0, Kind::Structured(16), false) && in_table(0, params, Kind::Constants, false)
+                && [1, 2, output].into_iter().all(|entry| shape.entries.iter().any(|e|
+                    e.place == Place::Table { slot: 0, entry } && e.uav == (entry == output)
+                    && matches!(e.kind, Kind::Image(ImageUse { dim: 1, floats: true, .. })))))
+                .then_some(BufferCase::ShallowWater { output: output as usize, params: params as usize })
+        }
+        FIRE_VOLUMES if in_table(0, 34, Kind::Raw, true) && in_table(0, 22, Kind::Raw, false)
+            && [(2, 72), (5, 48), (8, 12), (10, 60), (13, 2048), (17, 136), (18, 176), (25, 48), (26, 92)]
+                .iter().all(|&(entry, stride)| in_table(0, entry, Kind::Structured(stride), false)) =>
+            Some(BufferCase::FireVolumes),
+        tag @ (0xfcf3a64103ff856c | 0xea6af8b803ff17a6)
+            if in_table(1, 1, Kind::Structured(4), true) && in_table(1, 2, Kind::Constants, false)
+                && in_table(0, 43, Kind::Structured(48), false) && in_table(0, 108, Kind::Structured(12), true)
+                && in_table(0, 11, Kind::Structured(48), false) && in_table(0, 16, Kind::Structured(12), false)
+                && in_table(0, 19, Kind::Structured(60), false) && in_table(0, 38, Kind::Raw, false)
+                && shape.entries.iter().any(|e| matches!(e, Entry { place: Place::Table { slot: 1, entry: 0 },
+                    kind: Kind::Image(ImageUse { dim: 1, channels: 4, integers: true, .. }), uav: false })) =>
+            Some(BufferCase::FireReduce { reverse: tag == 0xfcf3a64103ff856c }),
+        0x18d45a3003ff9d61 | 0xca81473103ff03df
+            if in_table(1, 0, Kind::Raw, true) && in_table(1, 1, Kind::Raw, true)
+                && in_table(1, 2, Kind::Constants, false) => Some(BufferCase::FreeRequests),
+        tag @ (0x56fc029903ffa96c | 0x88f061fe03ff3116 | 0x33dce18903fe49e2 | 0xa2d5514803ff49a3)
+            if in_table(1, 0, Kind::Structured(4), true) && in_table(1, 1, Kind::Structured(4), true)
+                && in_table(1, 2, Kind::Raw, true) && in_table(1, 3, Kind::Raw, true) => {
+            let trail = tag == 0xa2d5514803ff49a3;
+            let refs = if trail { 5 } else { 4 };
+            (in_table(1, refs, Kind::Raw, true) && in_table(1, refs + 1, Kind::Constants, false)
+                && (!trail || in_table(1, 4, Kind::Structured(200), true)))
+                .then_some(BufferCase::Defrag { trail })
+        }
+        // Scalar compaction scans forward, vector compaction scans backward.
+        tag @ (0x86f1115003ffef8a | 0x42ac692f03ff0793 | 0x58ebeb5603fee326 | 0xabbede3e03fe2b48) => {
+            let counter = u32::from(matches!(tag, 0x58ebeb5603fee326 | 0xabbede3e03fe2b48));
+            let reverse = matches!(tag, 0x86f1115003ffef8a | 0xabbede3e03fe2b48);
+            (in_table(1, counter, Kind::Raw, true) && in_table(1, 1 - counter, Kind::Structured(4), true)
+                && (!reverse || in_table(1, 2, Kind::Constants, false)))
+                .then_some(BufferCase::Compact { counter: counter as usize, reverse })
+        }
+        _ if shape.draw.is_some() => None,
+        _ => terrain_case(code).filter(|case| match *case {
+            BufferCase::Terrain { mesh, params, counter } =>
+                in_table(1, mesh as u32, Kind::Raw, false)
+                && in_table(0, params as u32, match params {
+                    191 => Kind::Constants, // deferred tessellation
+                    36 | 53 | 55 => Kind::Structured(2048),
+                    _ => Kind::Structured(2044),
+                }, false)
+                && in_table(0, counter as u32, Kind::Structured(4), true)
+                && in_table(0, counter as u32 - 1, Kind::Typed(77), true),
+            _ => false,
+        }),
+    }
+}
+
+fn buffer_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
+    if shape.draw.is_some() { return None; }
+    let in_table = |slot, entry, kind, uav| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav });
+    let has = |entry, kind, uav| in_table(0, entry, kind, uav);
+    let relocate = |owner, constants| {
+        (in_table(1, 0, Kind::Raw, true) && in_table(1, 1, Kind::Raw, true)
+            && in_table(1, 2, owner, true) && in_table(1, 3, Kind::Structured(8), true)
+            && in_table(1, constants, Kind::Constants, false))
+            .then_some(BufferCase::Relocate { constants: constants as usize })
+    };
+    if let Some(case) = bounded_case(code, shape) { return Some(case); }
+    let batch = has(86, Kind::Raw, false) && has(185, Kind::Raw, true) && in_table(1, 0, Kind::Structured(4), false);
+    match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0xcbbbedf803fedde9 | 0xdd5441eb03ff3bd5
+            if has(149, Kind::Constants, false) && has(151, Kind::Constants, false)
+                && in_table(1, 0, Kind::Typed(64), false) && in_table(1, 2, Kind::Structured(84), false)
+                && in_table(1, 7, Kind::Structured(44), true) && in_table(1, 8, Kind::Raw, true)
+                && (9..=11).all(|entry| in_table(1, entry, Kind::Constants, false)) => Some(BufferCase::Surface),
+        0x8bc487e003febfe4
+            if has(0, Kind::Typed(22), false) && has(1, Kind::Structured(288), false)
+                && (5..=7).all(|i| has(i, Kind::Constants, false))
+                && (2..=4).all(|entry| shape.entries.iter().any(|e| e.place == Place::Table { slot: 0, entry }
+                    && e.uav == (entry == 4) && matches!(e.kind, Kind::Image(u) if u.dim == 1))) =>
+            Some(BufferCase::GeometryImage),
+        0xe66aa6e203fe3160
+            if in_table(1, 0, Kind::Structured(16), false) && in_table(1, 1, Kind::Structured(48), true)
+                && in_table(1, 2, Kind::Structured(8), true) && in_table(1, 3, Kind::Structured(4), true)
+                && in_table(1, 4, Kind::Constants, false) => Some(BufferCase::WaterGenerate),
+        0x2d66361e03ff1331
+            if in_table(1, 0, Kind::Structured(12), false) && in_table(1, 1, Kind::Typed(22), false)
+                && in_table(1, 2, Kind::Structured(288), false) && in_table(1, 3, Kind::Structured(12), false)
+                && in_table(1, 4, Kind::Structured(1420), false) && in_table(1, 10, Kind::Structured(96), true)
+                && in_table(1, 11, Kind::Structured(4), true) && in_table(1, 12, Kind::Constants, false) =>
+            Some(BufferCase::ParticleCollision),
+        0x61b1cb5f03ffdd46 | 0x6c76255303fe039e
+            if has(13, Kind::Structured(2048), false) && has(15, Kind::Raw, false)
+                && has(18, Kind::Structured(176), false) && has(21, Kind::Structured(336), false)
+                && in_table(1, 1, Kind::Constants, false) && in_table(1, 2, Kind::Constants, false)
+                && shape.entries.iter().any(|e| e.place == Place::Table { slot: 1, entry: 0 } && e.uav && matches!(e.kind, Kind::Image(_))) =>
+            Some(BufferCase::HairVisibility),
+        0x9cd72e3303fe2797
+            if has(0, Kind::Structured(680), false) && in_table(1, 0, Kind::Structured(312), false)
+                && in_table(1, 1, Kind::Structured(796), false)
+                && shape.entries.iter().any(|e| e.place == Place::Table { slot: 1, entry: 2 } && e.uav && matches!(e.kind, Kind::Image(_))) =>
+            Some(BufferCase::AeroWake),
+        0xf236748003fee96c | 0xeb4d9bdf03ffe128
+            if has(55, Kind::Structured(2048), false) && has(194, Kind::Constants, false)
+                && has(196, Kind::Constants, false) && in_table(1, 0, Kind::Structured(1420), false)
+                && in_table(1, 4, Kind::Structured(48), true) && in_table(1, 5, Kind::Structured(8), true)
+                && in_table(1, 6, Kind::Structured(4), true) && in_table(1, 7, Kind::Constants, false)
+                && in_table(1, 8, Kind::Constants, false) => Some(BufferCase::WaterEmit),
+        tag @ (0x654a0b5503fed316 | 0x48b5dde903fe1b28)
+            if has(2, Kind::Structured(48), true) && has(3, Kind::Structured(8), true)
+                && has(4, Kind::Structured(4), true) && has(5, Kind::Constants, false) => {
+            let obb = tag == 0x48b5dde903fe1b28;
+            let inputs = if obb { [80, 16] } else { [16, 24] };
+            (has(0, Kind::Structured(inputs[0]), false) && has(1, Kind::Structured(inputs[1]), false))
+                .then_some(BufferCase::Vegetation { obb })
+        }
+        tag @ (0x938c0b5803ff877e | 0xadd3261903ff8f09)
+            if has(1, Kind::Raw, false) && has(3, Kind::Structured(44), true) && has(4, Kind::Raw, true)
+                && has(5, Kind::Constants, false) && has(6, Kind::Constants, false) => {
+            let meshlets = tag == 0x938c0b5803ff877e;
+            let indices = if meshlets { has(2, Kind::Raw, false) } else { has(0, Kind::Typed(22), false) };
+            indices.then_some(BufferCase::Underwater { meshlets })
+        }
+        0x5bd6c3aa03febbf0 if in_table(1, 1, Kind::Structured(4), false)
+            && in_table(1, 14, Kind::Constants, false)
+            && (2..=12).all(|entry| shape.entries.iter().any(|e| e.place == Place::Table { slot: 1, entry }
+                && e.uav == (entry >= 4) && matches!(e.kind, Kind::Image(ImageUse { dim: 1, .. })))) =>
+            Some(BufferCase::HairResolve),
+        tag @ (0xf1777a5b03ff859d | 0x7faa860803ff3304 | 0xd52ce27803fead6b)
+            if in_table(1, 1, Kind::Structured(8), false) && in_table(1, 4, Kind::Structured(288), false)
+            && in_table(1, 6, Kind::Constants, false) && has(60, Kind::Typed(77), true) => {
+            // Worlds with defined sample coordinates in the console walk.
+            let inputs = match tag {
+                0xf1777a5b03ff859d => [8, 11, 12, 26],
+                0x7faa860803ff3304 => [2, 11, 20, 26],
+                _ => [1, 2, 11, 13],
+            };
+            Some(BufferCase::CascadeTile { inputs })
+        }
+        0x80e0fa0903fe5fde if has(23, Kind::Structured(2048), false)
+            && (0..3).all(|entry| shape.entries.iter().any(|e| e.place == (Place::Table { slot: 1, entry })
+                && e.uav == (entry != 0) && matches!(e.kind, Kind::Image(ImageUse { dim: 1, integers, floats, channels, .. })
+                    if integers == (entry == 0) && floats == (entry != 0) && channels == [2, 4, 2][entry as usize]))) =>
+            Some(BufferCase::EntityEdge),
+        0xa56b22bb03fe5b56 if in_table(1, 4, Kind::Structured(4), true) && in_table(1, 5, Kind::Constants, false)
+            && (0..4).all(|entry| shape.entries.iter().any(|e| e.place == (Place::Table { slot: 1, entry })
+                && !e.uav && matches!(e.kind, Kind::Image(ImageUse { dim: 1, floats: true, filtered: true, channels: 1, .. })))) =>
+            Some(BufferCase::HdrLuminance),
+        0xf94b2ea203fe09a5 if has(2, Kind::Constants, false) && has(3, Kind::Constants, false)
+            && (0..2).all(|entry| shape.entries.iter().any(|e| e.place == (Place::Table { slot: 0, entry })
+                && e.uav == (entry == 1) && matches!(e.kind, Kind::Image(ImageUse { dim: 1, integers, floats, .. })
+                    if integers == (entry == 0) && floats == (entry == 1)))) => Some(BufferCase::DecodePatches),
+        0xbf8a1d6f03fe9f80 | 0xf201cd2803ff6715
+            if in_table(1, 0, Kind::Structured(4), false) && in_table(1, 3, Kind::Structured(164), true)
+                && in_table(1, 5, Kind::Constants, false) => Some(BufferCase::FarScatter),
+        tag @ (0xa4dc62c703ff4983 | 0xe419912203ff9b5e)
+            if has(6, Kind::Constants, false) && has(7, Kind::Constants, false)
+                && (0..6).all(|entry| shape.entries.iter().any(|e| e.place == (Place::Table { slot: 0, entry })
+                    && e.uav == (entry >= 3) && matches!(e.kind, Kind::Image(ImageUse { dim: 1, integers, .. }) if integers == (entry < 3)))) =>
+            Some(BufferCase::RiverPatches { lanes: if tag == 0xa4dc62c703ff4983 { 32 } else { 64 } }),
+        tag @ (0xe02e73a603ff3d63 | 0xfd59bbe003ffc7cf)
+            if has(7, Kind::Raw, false) && in_table(1, 0, Kind::Structured(312), false)
+                && in_table(1, 1, Kind::Structured(100), false) => {
+            let cell = tag == 0xfd59bbe003ffc7cf;
+            let entry = if cell { 3 } else { 2 };
+            ((!cell || in_table(1, 2, Kind::Structured(4), false)) && shape.entries.iter().any(|e|
+                e.place == (Place::Table { slot: 1, entry }) && e.uav
+                    && matches!(e.kind, Kind::Image(ImageUse { dim: 2, channels: 1, .. }))))
+                .then_some(BufferCase::WindBoundary { cell })
+        }
+        tag @ (0x9ff421c903ff55c4 | 0x34e1a72903fe7b13)
+            if has(40, Kind::Raw, false)
+                && in_table(1, 0, Kind::Structured(32), false) && in_table(1, 1, Kind::Structured(84), false)
+                && in_table(1, 2, Kind::Structured(16), true) && in_table(1, 3, Kind::Structured(4), true)
+                && in_table(1, 4, Kind::Constants, false) =>
+            Some(BufferCase::VehicleLights { occlusion: tag == 0x34e1a72903fe7b13 }),
+        tag @ (0x14993f7f03fea929 | 0xfcb0632d03ff4908 | 0xd86196c203fe79c8)
+            if has(1, Kind::Structured(48), false) && has(21, Kind::Structured(336), false)
+                && has(36, Kind::Raw, true) =>
+            Some(BufferCase::GuidePose { slot: if tag == 0xd86196c203fe79c8 { 2 } else { 1 } }),
+        tag @ (0x0da7a0bb03ffb1b9 | 0x0f567de303fe3d30 | WAVEFORM) => {
+            let chroma = tag == 0x0f567de303fe3d30;
+            let args = if chroma { 3 } else { 6 };
+            (has(4, Kind::Structured(16), false)
+                && shape.entries.iter().any(|e| e.place == (Place::Table { slot: 1, entry: 0 })
+                    && !e.uav && matches!(e.kind, Kind::Image(ImageUse { dim: 1, .. })))
+                && in_table(1, 1, Kind::Structured(4), true)
+                && (2..args).all(|i| in_table(1, i, Kind::Typed(22), true) || in_table(1, i, Kind::Typed(20), true))
+                && in_table(1, args, Kind::Constants, false)).then_some(BufferCase::Scope { chroma, waveform: tag == WAVEFORM })
+        }
+        0x0888a01303ffb754 if has(0, Kind::Raw, false) && has(1, Kind::Raw, true)
+            && has(2, Kind::Constants, false) => Some(BufferCase::Blendshapes),
+        0x19eb25f503ff9fb2 if in_table(1, 0, Kind::Structured(48), true)
+            && in_table(1, 1, Kind::Structured(4), true) && in_table(1, 2, Kind::Typed(22), true)
+            && in_table(1, 3, Kind::Structured(4), true) && in_table(1, 4, Kind::Constants, false) =>
+            Some(BufferCase::FlareBins),
+        0xa0986e7b03fe3746 if in_table(1, 0, Kind::Raw, true) && in_table(1, 1, Kind::Structured(4), true)
+            && in_table(1, 2, Kind::Raw, true) && in_table(1, 3, Kind::Structured(200), true)
+            && in_table(1, 4, Kind::Constants, false) => Some(BufferCase::RemoveTrail),
+        0xd519553803ff9d90 if in_table(1, 0, Kind::Typed(22), false)
+            && in_table(1, 4, Kind::Structured(200), true) && in_table(1, 5, Kind::Structured(32), true) =>
+            Some(BufferCase::TrailIndices),
+        0x1a5d5ca803fe8d74 if [2, 3].into_iter().all(|entry| {
+            shape.entries.iter().any(|e| e.place == (Place::Table { slot: 1, entry })
+                && e.uav == (entry == 3) && matches!(e.kind, Kind::Image(ImageUse { dim: 1, .. })))
+        }) => Some(BufferCase::WeatherTiles),
+        0x93124e8803fe3dbf if in_table(1, 0, Kind::Typed(77), true)
+            && in_table(1, 1, Kind::Raw, true) => Some(BufferCase::FoamArgs),
+        tag @ (0x01648d0903fee734 | 0x8831c0c303fea72b)
+            if in_table(1, 2, Kind::Typed(22), true) && [1, 3, 4].into_iter().all(|entry| {
+                shape.entries.iter().any(|e| e.place == (Place::Table { slot: 1, entry })
+                    && e.uav == (entry != 1) && matches!(e.kind, Kind::Image(ImageUse { dim: 1, .. })))
+            }) => Some(BufferCase::FacingCounts { bounded: tag == 0x01648d0903fee734 }),
+        0xdb98610b03fe5fd6 if has(2, Kind::Structured(4), false) && has(8, Kind::Structured(16), true) =>
+            Some(BufferCase::VertexMoves),
+        tag @ (0xd4feda9f03fe9760 | 0xc9a51ed603fe9709 | 0xc601bd2703ff93b8 | 0xf3bd069203ff7545)
+            if in_table(1, 1, Kind::Structured(8), false) =>
+            Some(BufferCase::ScatterMips { prefilter: matches!(tag, 0xc601bd2703ff93b8 | 0xf3bd069203ff7545) }),
+        tag @ (0x466a2a6f03fe4920 | 0x9d05305c03fe9958 | 0x1acaf06203ff0181 | 0x8a82f1e103fefbba)
+            if has(27, Kind::Structured(512), false) && has(178, Kind::Constants, false)
+                && in_table(1, 3, Kind::Structured(8), false) && in_table(1, 4, Kind::Structured(288), false)
+                && in_table(1, 7, Kind::Typed(22), true) && in_table(1, 8, Kind::Structured(12), true) =>
+            Some(BufferCase::ShadowGenerate { hair: matches!(tag, 0x466a2a6f03fe4920 | 0x9d05305c03fe9958) }),
+        tag @ (0x8c2966d803fec9c1 | 0xc05e050103ff291c | 0x50461e8403ff8377 | 0x18913f9103ffc593)
+            if has(178, Kind::Constants, false) && in_table(1, 0, Kind::Structured(12), true) =>
+            Some(BufferCase::ShadowMask { packed: matches!(tag, 0xc05e050103ff291c | 0x50461e8403ff8377) }),
+        DOF_BOUNDARY if in_table(1, 2, Kind::Structured(4), true) && in_table(1, 3, Kind::Typed(77), true)
+            && in_table(1, 4, Kind::Structured(4), true) && in_table(1, 5, Kind::Constants, false)
+            && in_table(1, 6, Kind::Constants, false) && shape.entries.iter().any(|e| matches!(e,
+                Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Image(ImageUse {
+                    dim: 1, floats: true, filtered: true, channels: 1, .. }), uav: false })) => Some(BufferCase::DofBoundary),
+        tag @ (RASTER_LISTS | RT_LISTS) if has(60, Kind::Typed(77), true)
+            && in_table(1, 1, Kind::Structured(8), true)
+            && in_table(1, 2, Kind::Structured(100), true) && in_table(1, 0, Kind::Structured(288), false)
+            && in_table(1, 3, Kind::Constants, false) => Some(BufferCase::ShadowLists { rt: tag == RT_LISTS }),
+        tag if LIGHT_ATLASES.contains(&tag) && has(38, Kind::Structured(16), false)
+            && in_table(1, 9, Kind::Structured(164), false)
+            && in_table(1, 20, Kind::Constants, false) => Some(BufferCase::LightAtlas { trail: matches!(tag, 0xd57f4c4303fe1132 | 0x8129330303feb9f6) }),
+        0x8bf1b4c903fff73f | 0x7663f1a903ff8b6e if has(17, Kind::Structured(420), false)
+            && has(40, Kind::Structured(1472), false) && has(108, Kind::Structured(12), true)
+            && in_table(1, 4, Kind::Structured(16), true) && in_table(1, 5, Kind::Structured(4), true)
+            && in_table(1, 13, Kind::Constants, false) => Some(BufferCase::DecalTile { resolve: true }),
+        0x722f7e8603fea5fc | 0x4dd1f12c03ff3f89 if has(17, Kind::Structured(420), false)
+            && has(40, Kind::Structured(1472), false) && has(108, Kind::Structured(12), true)
+            && in_table(1, 2, Kind::Structured(16), true) && in_table(1, 3, Kind::Structured(4), true)
+            && in_table(1, 4, Kind::Constants, false) => Some(BufferCase::DecalTile { resolve: false }),
+        tag @ (0x09efe03403ff73d9 | 0x1979253603fe9dc2) if has(178, Kind::Constants, false)
+            && has(24, Kind::Structured(2048), false) && in_table(1, 0, Kind::Structured(288), false)
+            && in_table(1, 8, Kind::Structured(12), true) && in_table(1, 10, Kind::Constants, false) =>
+            Some(BufferCase::ShadowDenoise { packed: tag == 0x1979253603fe9dc2 }),
+        tag @ (0xcd584aac03fe17af | 0xd033acec03fe55b0)
+            if in_table(1, 2, Kind::Typed(77), true) && in_table(1, 3, Kind::Typed(22), true)
+                && in_table(1, 5, Kind::Constants, false)
+                && [0, 4].into_iter().all(|entry| shape.entries.iter().any(|e|
+                    e.place == Place::Table { slot: 1, entry } && e.uav == (entry == 4)
+                        && matches!(e.kind, Kind::Image(u) if u.dim == 1))) => {
+            let weighted = tag == 0xd033acec03fe55b0;
+            (!weighted || in_table(1, 1, Kind::Typed(22), true)).then_some(BufferCase::HistogramMean { weighted })
+        }
+        tag @ (0x8c3f04ba03ff1ba5 | 0x0f0375f203ffe999) if has(4, Kind::Structured(16), false)
+            && in_table(1, 5, Kind::Structured(4), true) && in_table(1, 6, Kind::Constants, false) => {
+            let weighted = tag == 0x8c3f04ba03ff1ba5;
+            (!weighted || in_table(1, 4, Kind::Structured(4), true)).then_some(BufferCase::Luminance { weighted })
+        }
+        0x6fdd1b0803fea1e4 if has(38, Kind::Raw, false) && in_table(1, 0, Kind::Structured(56), false)
+            && in_table(1, 1, Kind::Structured(20), true) => Some(BufferCase::DecalHit),
+        0xba55d7fd03ffe7ce if has(2, Kind::Typed(22), false) && has(22, Kind::Typed(22), false)
+            && has(20, Kind::Structured(2044), false) && has(17, Kind::Structured(16), false)
+            && in_table(1, 0, Kind::Typed(64), false) && in_table(1, 7, Kind::Typed(22), false)
+            && in_table(1, 13, Kind::Typed(77), true) && in_table(1, 14, Kind::Typed(77), true)
+            && in_table(1, 15, Kind::Typed(22), true) && in_table(1, 18, Kind::Constants, false) =>
+            Some(BufferCase::Probe(ProbePass::Verify)),
+        0x2948c76d03fe3fc7 | 0x760803c403ff1954 if in_table(1, 2, Kind::Typed(22), false)
+            && in_table(1, 6, Kind::Structured(4), true) => Some(BufferCase::Probe(ProbePass::Bins { hits: 2 })),
+        0x8788cd3903fe2f43 if in_table(1, 1, Kind::Typed(22), false) && in_table(1, 6, Kind::Structured(4), true) =>
+            Some(BufferCase::Probe(ProbePass::Bins { hits: 1 })),
+        0xea73edc303ff0db9 if has(9, Kind::Structured(28), false) && in_table(1, 0, Kind::Typed(77), true) =>
+            Some(BufferCase::Probe(ProbePass::Activate)),
+        0x2b547a9a03ffbb41 if in_table(1, 1, Kind::Typed(22), false) && in_table(1, 4, Kind::Constants, false) =>
+            Some(BufferCase::Probe(ProbePass::Change)),
+        0xedaed7c003fecdd6 if has(20, Kind::Structured(2044), false) && in_table(1, 4, Kind::Constants, false) =>
+            Some(BufferCase::Probe(ProbePass::Depth)),
+        0x592e813403ffcd8e if has(3, Kind::Constants, false) =>
+            Some(BufferCase::WaterTile { slot: 0, params: 3 }),
+        0xe7952a9a03fe7732 | 0x908c42b603fed786 | 0x3df55dbd03fe437f
+            if in_table(1, 1, Kind::Constants, false) && has(146, Kind::Constants, false) =>
+                Some(BufferCase::WaterTile { slot: 1, params: 1 }),
+        0x0107d00003ff8394 | 0x8ba49a4503fe07a0
+            if in_table(1, 2, Kind::Constants, false) && has(146, Kind::Constants, false) =>
+                Some(BufferCase::WaterTile { slot: 1, params: 2 }),
+        0x8d3fa65b03fe639b | 0x4b0f317203ff59a6 | 0xe2f67bc903fe05a4 | 0xebe9ca7b03ff6fb5
+            if in_table(1, 3, Kind::Constants, false) =>
+                Some(BufferCase::WaterTile { slot: 1, params: 3 }),
+        0xf5bf5d2b03fe7351 | 0x48f9408c03ffd563 | 0x587d71c003fe11e7 if has(3, Kind::Constants, false)
+            && (0..3).all(|i| has(i, Kind::Typed(69), true)) => Some(BufferCase::Matrix(GraphOp::Product)),
+        0x59242f2703fee5b4 | 0x0a5af82903fe9d9b | 0x69cbb5a803fe97e2 | 0xdb08f04003fe81fa
+            if has(3, Kind::Constants, false) && (0..3).all(|i| has(i, Kind::Typed(69), true) || has(i, Kind::Typed(11), true)) =>
+                Some(BufferCase::Matrix(GraphOp::Vector)),
+        0xa8737b6503ff9172 if has(0, Kind::Typed(11), true) && has(1, Kind::Typed(11), true)
+            && has(2, Kind::Typed(69), true) && has(3, Kind::Constants, false) =>
+                Some(BufferCase::Matrix(GraphOp::Broadcast)),
+        0x42938f3d03fed5d0 | 0xa6bb604b03fe6122 | 0xf5640d4503ff2952 | 0x7592fe9e03fe3520 if batch =>
+            Some(BufferCase::Instances(InstanceBatch::Inverse)),
+        0xa128652703ff1535 | 0x1c4b7a2b03fea1ec if batch => Some(BufferCase::Instances(InstanceBatch::Slod)),
+        0xbc43e4cb03fe11ed | 0xa1f1b2d703feb7bd | 0x4ac75ae703fe6f76
+        | 0x8b7b2b5e03ffd174 | 0xad4f176703fe7903 | 0x796ff5a003fe35a2
+        | 0x8e6be1fb03ff03ce | 0x775124ab03fe63e4 | 0xad6b385d03fedb0a | 0xf53514e603fff91f
+        | 0x635c9c6503febb7c | 0x6e1d559a03ff13a7 | 0x38f75dc103fe01d0 | 0x51a160a703ff0d3a
+        | 0xe304f27803fedb05 | 0x5318cfb303ffdd48 | 0x96c61bd703fee1e2 if batch =>
+            Some(BufferCase::Instances(InstanceBatch::Standard)),
+        0xc6707e4603fff7ed | 0x54f6aac303ffab05 if has(1, Kind::Constants, false) => Some(BufferCase::SparseClear),
+        0x3457b44f03ff11ec | 0x2bb6cc6103ff0f8d | 0xd598980903fef554 if has(2, Kind::Constants, false) => Some(BufferCase::SparseDecode),
+        0xf536f77503ff89db | 0x52a3415203fe5730 | 0xa50f2d6103ff3d45 if has(6, Kind::Constants, false) => Some(BufferCase::SparseEncode),
+        0x5bde80a003ff8b9d | 0x2acaa10803febbcd if has(0, Kind::Raw, true) && has(1, Kind::Constants, false) => Some(BufferCase::Allocation),
+        0x2498355403fe9507 if has(0, Kind::Typed(22), false) && has(1, Kind::Structured(4), true) && has(2, Kind::Raw, true) => Some(BufferCase::MeshletCount),
+        0xc76a2b4803fff7ac | 0xa969aaca03ffd986 | 0x430dbecf03ffb744 => relocate(Kind::Raw, 4),
+        0xff3fdec503fed309 => relocate(Kind::Structured(200), 4),
+        0xfe559d9203ffa5c1 if in_table(1, 4, Kind::Raw, true) => relocate(Kind::Structured(200), 5),
+        _ => None,
+    }
+}
+
+// A 12-byte prefix, one 16-byte meshlet header, a packed triangle
+// list and three u16 vertex IDs. Counts in the header are minus one.
+fn particle_indices(bytes: &mut [u8], triangles: u32) -> Option<()> {
+    if !(1..=128).contains(&triangles) { return None; }
+    let header = [1, triangles, 0, 2 | ((triangles - 1) << 7), 0, 0, 0];
+    let faces = std::iter::repeat_n((1 << 7) | (2 << 14), triangles as usize);
+    let words = header.into_iter().chain(faces).chain([1 << 16, 2]);
+    for (i, x) in words.enumerate() {
+        bytes.get_mut(4 * i..4 * i + 4)?.copy_from_slice(&x.to_le_bytes());
+    }
+    Some(())
+}
+
+// Static emitters choose a 1420-byte parameter record via s6. Their
+// vector lists use a 16-byte step and a 12-byte load. Keep every valid
+// count and replace only counts which can run into another record.
+fn static_counts(record: &mut [u8], box_shape: bool) {
+    let mut bound = |off: usize, start: usize| {
+        let count = u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
+        if count as usize > 1 + (record.len() - start - 12) / 16 {
+            record[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+    };
+    if box_shape { bound(0x4c, 92); }
+    bound(0xc8, 216);
+}
+
+fn static_particles(code: &[u8], w: &mut World) -> Option<()> {
+    let box_shape = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x9d281bcd03fe594c => true,
+        0xcbae6a4a03fe139f | 0xa7ccf86b03ff17f0 | 0x7ad729ed03fe0530 => false,
+        _ => return None,
+    };
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize, stride| {
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        (!view.uav && view.kind == Kind::Structured(stride)).then_some(view.buffer)
+    };
+    let (mesh, params) = (at(0, 164)?, at(6, 1420)?);
+    let first = *w.constants.iter().find(|c| c.0 == 2)?.1.first()? as usize;
+    let [mesh_buffer, params_buffer] = w.buffers.get_disjoint_mut([mesh, params]).ok()?;
+    let record = Arc::make_mut(&mut params_buffer.bytes).chunks_exact_mut(1420).nth(first)?;
+    static_counts(record, box_shape);
+    // Unlike the dynamic pass, the static mesh is always record zero.
+    // Use one meshlet and keep both triangle selection paths in range.
+    let data = &mut mesh_buffer.bytes;
+    if data.get(64)? & 8 != 0 {
+        let index = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+        let view = w.views.get((*w.heap.get(index)?)?)?;
+        if view.uav || view.kind != Kind::Typed(22) { return None; }
+        let count = u32::from_le_bytes(data.get(48..52)?.try_into().ok()?).clamp(1, 128);
+        Arc::make_mut(data)[48..52].copy_from_slice(&count.to_le_bytes());
+        for off in [0x1bc, 0x1c0] {
+            let n = u32::from_le_bytes(record[off..off + 4].try_into().ok()?);
+            record[off..off + 4].copy_from_slice(&n.min(count).to_le_bytes());
+        }
+        particle_indices(Arc::make_mut(&mut w.buffers[view.buffer].bytes).as_mut_slice(), count)?;
+    }
+    Some(())
+}
+
+/// Dynamic particle emission uses a triangle list and two heap indices in
+/// the first mesh record. The count pass binds the same inputs at different
+/// offsets. Keep the generated descriptors and the other particle properties.
+pub fn particle_triangle(w: &mut World, count_only: bool, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (region, mesh, params, counter, limit) = if count_only {
+        (at(0)?, at(1)?, at(3)?, at(4)?, at(5)?)
+    } else {
+        (at(1)?, at(3)?, at(9)?, at(14)?, at(16)?)
+    };
+    let picked = |off: usize| {
+        let bytes = w.buffers[mesh].bytes.get(off..off + 4)?;
+        let index = u32::from_le_bytes(bytes.try_into().ok()?) as usize;
+        Some(w.views.get((*w.heap.get(index)?)?)?.buffer)
+    };
+    if seed == 0 {
+        // Ordinary packed inputs otherwise interpret random words as
+        // offsets into a 1 KiB index buffer. Retain the mesh count and
+        // all vertex data. Unpacked streams already use direct indices.
+        // s7 selects the first 164-byte mesh record. These inputs
+        // dispatch two groups along X and one along Z.
+        let first = *w.constants.iter().find(|c| c.0 == 2)?.1.get(1)? as usize;
+        let offset = first.checked_mul(164)?;
+        let record = w.buffers[mesh].bytes.get(offset..)?.get(..164)?;
+        let count = u32::from_le_bytes(record[48..52].try_into().ok()?);
+        if record[64] & 8 != 0 && count != 0 {
+            let indices = picked(offset)?;
+            particle_indices(Arc::make_mut(&mut w.buffers[indices].bytes).as_mut_slice(), count)?;
+        }
+        return Some(());
+    }
+    let (indices, vertices) = (picked(0)?, picked(4)?);
+    let constants = w.constants.iter_mut().find(|c| c.0 == 2)?;
+    constants.1.get_mut(..2)?.fill(0);
+    w.groups = [1; 3];
+    if seed > 4 {
+        particle_indices(Arc::make_mut(&mut w.buffers[indices].bytes).as_mut_slice(), 1)?;
+    }
+    let mut put = |buf: usize, off: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers[buf].bytes).get_mut(off..off + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    put(limit, 0, 1)?;
+    put(counter, 0, 0)?;
+    if !count_only {
+        put(at(6)?, 0, 4)?;
+        put(at(8)?, 0, 0)?;
+        put(at(8)?, 4, 0)?;
+    }
+    // One triangle, no bone transform, identity mesh transform.
+    for (off, value) in [(8, 12), (12, 0), (48, 1), (52, u32::MAX), (64, 0)] {
+        put(mesh, off, value)?;
+    }
+    for j in 0..12 {
+        put(mesh, 116 + j * 4, if j % 5 == 0 { 1f32.to_bits() } else { 0 })?;
+    }
+    if seed > 4 {
+        put(mesh, 64, 8)?;
+    } else {
+        for i in 0..3 {
+            put(indices, 4 * i, i as u32)?;
+        }
+    }
+    let seed = if seed > 4 { seed - 4 } else { seed };
+    for (i, x) in [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].into_iter().enumerate() {
+        put(vertices, 4 * i, x.to_bits())?;
+    }
+    // A single region crossing two edges. Area 1/2 times twice the
+    // seed produces an integer count, within the four available slots.
+    for (i, x) in [0.25f32, 0.25, 0., 0.5, 1., 1., 1., 1., 1., 1.].into_iter().enumerate() {
+        put(region, 4 * i, x.to_bits())?;
+    }
+    for off in [12, 0x230, 0x244, 0x260] {
+        put(params, off, 0)?;
+    }
+    // The weighted sampling path looks up a second triangle. Both
+    // the search limit and the final index check must use this mesh.
+    put(params, 0x1bc, 1)?;
+    put(params, 0x1c0, 1)?;
+    put(params, 0x4e4, 1)?; // bound the per-particle iteration count
+    put(params, 0xc8, 1)?; // bound the lookup at byte 216 to one element
+    put(params, 0x220, 1)?;
+    put(params, 0x234, (2.0 * seed as f32).to_bits())?;
+    if let Some(grid) = at(12) {
+        // The hash-grid variant reads a 20-bit list offset and 12-bit
+        // length from the first channel. One cell references one region.
+        let (cell, list) = (at(0)?, at(2)?);
+        put(params, 0x164, 0)?;
+        put(list, 0, 0)?;
+        for (i, x) in [0f32, 0., 0., 4., 1., 1., 1., 1., 1., 1., 0.].into_iter().enumerate() {
+            put(cell, 4 * i, x.to_bits())?;
+        }
+        put(cell, 44, 1)?;
+        let b = &mut w.buffers[grid];
+        let d = b.image.as_mut()?;
+        d.width = 1;
+        d.height = 1;
+        d.depth = 0;
+        d.max_mip = 0;
+        d.last_level = 0;
+        d.format = 20; // R32_UINT
+        d.dst_sel = [4, 0, 0, 1];
+        b.bytes = (1u32 << 20).to_le_bytes().to_vec().into();
+    }
+    Some(())
+}
+
+// The seed is a u32 at byte 32 of each particle. Small integers
+// compare as nearly identical subnormals under float tolerance.
+fn water_seed_words(w: &World) -> Option<impl Iterator<Item = (usize, usize)>> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let view = w.views.get((*table.entries.get(1)?)?)?;
+    if !view.uav || view.kind != Kind::Structured(48) {
+        return None;
+    }
+    let b = view.buffer;
+    let count = w.buffers.get(b)?.bytes.len() / 48;
+    Some((0..count).map(move |i| (b, 12 * i + 8)))
+}
+
+/// Enable all emission classes for a 32-candidate GenerateParticles world.
+/// Also used to exercise fresh random inputs beyond the four archive cases.
+pub fn water_generate(w: &mut World) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (source, pool, range, counter, config) = (at(0)?, at(1)?, at(2)?, at(3)?, at(4)?);
+    w.buffers[source].bytes.get(..32 * 16)?;
+    w.buffers[pool].bytes.get(..32 * 48)?;
+    w.groups = [1; 3];
+    *w.constants.iter_mut().find(|(slot, _)| *slot == 2)?.1.first_mut()? = 0;
+    Arc::make_mut(&mut w.buffers[range].bytes).get_mut(..8)?.fill(0);
+    Arc::make_mut(&mut w.buffers[counter].bytes).get_mut(..4)?.fill(0);
+    // Thirty-two candidates. Enable all four emission classes and
+    // accept the full random range while retaining the scene tests.
+    let bytes = Arc::make_mut(&mut w.buffers[config].bytes).get_mut(..64)?;
+    bytes[..4].copy_from_slice(&32u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(-1f32).to_le_bytes());
+    for word in bytes[32..48].chunks_exact_mut(4) { word.copy_from_slice(&15u32.to_le_bytes()); }
+    for word in bytes[48..64].chunks_exact_mut(4) {
+        word.copy_from_slice(&1f32.to_le_bytes());
+    }
+    Some(())
+}
+
+fn particle_collision(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (prev, count, config, base, params) = (at(0)?, at(1)?, at(2)?, at(3)?, at(4)?);
+    let (depth, surface, pool, counter, view) = (at(5)?, at(6)?, at(10)?, at(11)?, at(12)?);
+    let n = seed.clamp(1, 4) as usize;
+    w.groups = [1; 3];
+    w.constants.iter_mut().find(|(slot, _)| *slot == 2)?.1.fill(0);
+    for (i, len) in [(prev, n * 12), (count, 4), (config, 288), (base, 12), (params, 1420),
+                     (pool, n * 96), (counter, 4), (view, 416)] {
+        Arc::make_mut(&mut w.buffers[i].bytes).get_mut(..len)?.fill(0);
+    }
+    for i in [depth, surface] { Arc::make_mut(&mut w.buffers[i].bytes).fill(0); }
+    let mut put = |i: usize, byte: usize, x: u32| {
+        Arc::make_mut(&mut w.buffers[i].bytes)[byte..byte+4].copy_from_slice(&x.to_le_bytes());
+    };
+    put(count, 0, n as u32);
+    put(params, 0x380, 1f32.to_bits()); // Always test for collision.
+    put(params, 0x384, 1); // Accept surface class zero.
+    // Zero depth reconstructs to 1. Project w = z with a small screen
+    // offset to keep point samples away from texel boundaries.
+    put(config, 8, 1f32.to_bits());
+    put(view, 0x160 + 40, 1f32.to_bits());
+    put(view, 0x160 + 44, 1f32.to_bits());
+    put(view, 0x160 + 48, 0.073f32.to_bits());
+    put(view, 0x160 + 52, 0.117f32.to_bits());
+    for i in 0..n {
+        put(prev, i * 12 + 8, 0.9375f32.to_bits());
+        for offset in [0, 4, 48, 60] { put(pool, i * 96 + offset, 1f32.to_bits()); }
+        put(pool, i * 96 + 8, 1.25f32.to_bits());
+    }
+    Some(())
+}
+
+fn hair_visibility(w: &mut World, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(entry)?)?)?.buffer)
+    };
+    let (scene, points, transform, strand) = (at(0, 13)?, at(0, 15)?, at(0, 18)?, at(0, 21)?);
+    let (width, output, dims, view) = (at(0, 29)?, at(1, 0)?, at(1, 1)?, at(1, 2)?);
+    w.groups = [1; 3];
+    let root = &mut w.constants.iter_mut().find(|(slot, _)| *slot == 2)?.1;
+    *root.first_mut()? = u32::from(seed > 2);
+    *root.get_mut(3)? = 0;
+    for (i, len) in [(scene, 2048), (points, 32), (transform, 176), (strand, 336), (dims, 16), (view, 416)] {
+        Arc::make_mut(&mut w.buffers[i].bytes).get_mut(..len)?.fill(0);
+    }
+    Arc::make_mut(&mut w.buffers[output].bytes).fill(0);
+    // Width one in the texture's red channel.
+    let unit = 1f32.to_le_bytes();
+    let texel: &[u8] = match w.buffers[width].image.as_ref()?.format {
+        1 | 14 => &[255],
+        22 => &unit,
+        _ => return None,
+    };
+    for dst in Arc::make_mut(&mut w.buffers[width].bytes).chunks_exact_mut(texel.len()) {
+        dst.copy_from_slice(texel);
+    }
+    let mut put = |i: usize, byte: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers[i].bytes)[byte..byte+4].copy_from_slice(&value.to_le_bytes());
+    };
+    // Two vertices in either stream. Enable all four pixel parities.
+    put(strand, 84, 0x0202_0000);
+    put(strand, 260, 1);
+    put(strand, 140, 0xff00_ffff);
+    put(strand, 92, 0x3c00_3c00);
+    // Half-precision bias and scale map unorm16 endpoints to a horizontal
+    // or diagonal line in the middle of the viewport, at depth 0.5.
+    for offset in [96, 100] { put(strand, offset, 0x3c00_b800); }
+    put(strand, 104, 0x3800);
+    put(points, 12, 0x3c00);
+    put(points, 16, 65535);
+    if seed % 2 == 0 { put(points, 20, 65535); }
+    put(points, 28, 0x3c00);
+    for offset in [48, 68, 88] { put(transform, offset, 1f32.to_bits()); }
+    for offset in [64, 84, 352, 372, 392, 412] { put(view, offset, 1f32.to_bits()); }
+    for offset in [0, 4] { put(dims, offset, 4f32.to_bits()); }
+    put(dims, 8, 1f32.to_bits());
+    Some(())
+}
+
+// InstanceCulling uses the first group index to fetch a byte offset
+// from table 1. The batch, its distance ranges and inline instances
+// all live in the same raw buffer at table 0 entry 86.
+fn meshlet_batch(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (keys, records, counters) = (at(0)?, at(2)?, at(5)?);
+    if seed == 0 {
+        // The split 18-bit key selects both a list and a byte-strided
+        // counter. Keep valid random keys and wrap others into both views.
+        let root = &w.constants.iter().find(|(slot, _)| *slot == 1)?.1;
+        let stride = (*root.get(1)? & 0x3ff_ffff) as usize;
+        let mut limit = w.buffers[keys].bytes.len() / 4;
+        if stride != 0 {
+            limit = limit.min(w.buffers[counters].bytes.len().checked_sub(4)? / stride + 1);
+        }
+        if limit == 0 { return None; }
+        let bytes = Arc::make_mut(&mut w.buffers[records].bytes);
+        for group in 0..w.groups[0] {
+            let pos = root.first()?.wrapping_add(group) as usize * 16 + 4;
+            let Some(pair) = bytes.get_mut(pos..pos+8) else { continue };
+            let lo = u32::from_le_bytes(pair[..4].try_into().ok()?);
+            let hi = u32::from_le_bytes(pair[4..].try_into().ok()?);
+            let key = ((lo >> 22) | ((hi >> 24) << 10)) % limit as u32;
+            pair[..4].copy_from_slice(&((lo & 0x3f_ffff) | (key << 22)).to_le_bytes());
+            pair[4..].copy_from_slice(&((hi & 0xff_ffff) | ((key >> 10) << 24)).to_le_bytes());
+        }
+        return Some(());
+    }
+    let params = at(1)?;
+    let data = w.views.get((*w.heap.get(2)?)?)?.buffer;
+    let root = &mut w.constants.iter_mut().find(|(slot, _)| *slot == 1)?.1;
+    root.get_mut(..2)?.copy_from_slice(&[0, 4]);
+    w.groups = [1; 3];
+    let mut put = |b: usize, at: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers[b].bytes).get_mut(at..at+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    // Key one selects the second counter. A missing list only counts.
+    // Otherwise append from slot 16, with a transform in heap entry one
+    // and the meshlet count and bounds in heap entry two.
+    let flags = match seed { 1 | 2 => 0, 3 => 1, 4 => 4, _ => return None };
+    put(keys, 4, if seed == 1 { u32::MAX } else { 1 })?;
+    put(records, 0, 2 | (flags << 21))?;
+    put(records, 4, (1 << 22) | 1)?;
+    put(records, 8, 0)?;
+    put(records, 12, 0x10000)?;
+    put(counters, 4, 0)?;
+    // The projected bounds test takes log2 of half the viewport.
+    put(params, 68, 64f32.to_bits())?;
+    put(params, 72, 64f32.to_bits())?;
+    put(data, 0, 4)
+}
+
+fn aero_wake(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (grid, wake, out) = (at(0)?, at(1)?, at(2)?);
+    w.groups = [1; 3];
+    *w.constants.iter_mut().find(|(slot, _)| *slot == 2)?.1.first_mut()? = 1;
+    Arc::make_mut(&mut w.buffers[grid].bytes).get_mut(..312)?.fill(0);
+    Arc::make_mut(&mut w.buffers[wake].bytes).get_mut(..796)?.fill(0);
+    Arc::make_mut(&mut w.buffers[out].bytes).fill(0);
+    let mut put = |i: usize, offset: usize, value: f32| {
+        Arc::make_mut(&mut w.buffers[i].bytes)[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+    };
+    // Cell centers at 0.5 through 3.5, with an identity transform.
+    // The upper corner admits 1, 8, 27 or 64 cells of the group.
+    put(grid, 168, 1.);
+    put(grid, 196, 10.);
+    for axis in 0..3 {
+        put(wake, 16 * axis, 1.);
+        put(wake, 60 + 4 * axis, seed as f32);
+    }
+    // Radial wake with negative selector, radius eight and strength two.
+    put(wake, 80, 1.);
+    put(wake, 84, -1.);
+    put(wake, 140, 8.);
+    put(wake, 148, 2.);
+    Arc::make_mut(&mut w.buffers[wake].bytes)[76..80].copy_from_slice(&4u32.to_le_bytes());
+    Some(())
+}
+
+fn water_emit(w: &mut World, seed: u32) -> Option<()> {
+    let index = |slot, entry: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(entry)?)?)?.buffer)
+    };
+    let (scene, velocity, globals, grid) = (index(0, 55)?, index(0, 116)?, index(0, 194)?, index(0, 196)?);
+    let (terrain, level, foam) = (index(1, 1)?, index(1, 2)?, index(1, 3)?);
+    let (ranges, count, origin, params) = (index(1, 5)?, index(1, 6)?, index(1, 7)?, index(1, 8)?);
+    w.groups = [1; 3];
+    *w.constants.iter_mut().find(|(slot, _)| *slot == 2)?.1.first_mut()? = 0;
+    for i in [velocity, terrain, foam, ranges, count, origin, params, globals, grid] {
+        Arc::make_mut(&mut w.buffers[i].bytes).fill(0);
+    }
+    Arc::make_mut(&mut w.buffers[scene].bytes).get_mut(..2048)?.fill(0);
+    for v in Arc::make_mut(&mut w.buffers[level].bytes).chunks_exact_mut(2) {
+        v.copy_from_slice(&0x3c00u16.to_le_bytes());
+    }
+    let mut put = |i: usize, byte: usize, x: u32| {
+        Arc::make_mut(&mut w.buffers[i].bytes).get_mut(byte..byte+4)?.copy_from_slice(&x.to_le_bytes());
+        Some(())
+    };
+    // Positive extents for both water maps and a 64-cell gather grid.
+    for offset in [0x35c, 0x360] { put(scene, offset, 128f32.to_bits())?; }
+    for offset in (0..0x300).step_by(4) { put(globals, offset, 1f32.to_bits())?; }
+    for offset in [0x1b0, 0x1b4, 0x1c0, 0x1c4] { put(globals, offset, 128f32.to_bits())?; }
+    for offset in [0x1a0, 0x1a4] {
+        put(globals, offset, 64f32.to_bits())?;
+        put(globals, offset + 8, (1f32 / 64.).to_bits())?;
+    }
+    // Vary the sampling probability and keep the four emission ramps open.
+    put(params, 0, (seed as f32 * 0.05).to_bits())?;
+    for offset in [16, 24, 32, 52] {
+        put(params, offset, (-2f32).to_bits())?;
+        put(params, offset + 4, (-1f32).to_bits())?;
+    }
+    put(ranges, 0, u32::MAX)
+}
+
+fn vegetation(w: &mut World, obb: bool, seed: u32) -> Option<()> {
+    let (count, start) = match seed {
+        1 => (1, 0),
+        2 => (4, 3),
+        3 => (8, 0),
+        4 => (4, 2048),
+        _ => return None,
+    };
+    w.groups = [1; 3];
+    if obb { *w.constants.iter_mut().find(|(slot, _)| *slot == 1)?.1.first_mut()? = 0; }
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let mut write = |entry: usize, words: &[u32]| {
+        let b = w.views.get((*table.entries.get(entry)?)?)?.buffer;
+        let bytes = Arc::make_mut(&mut w.buffers[b].bytes);
+        for (dst, word) in bytes.get_mut(..words.len() * 4)?.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        Some(())
+    };
+    let one = 1f32.to_bits();
+    let neg = (-1f32).to_bits();
+    let half = 0.5f32.to_bits();
+    let low = (-0.5f32).to_bits();
+    write(3, &[u32::MAX, 0])?;
+    write(4, &[start])?;
+    write(5, &[0, 0, 0, count, 4f32.to_bits(), one, one, 0,
+        neg, neg, neg, seed, one, one, one, 0, one])?;
+    // Identity-oriented box or a diagonal line through the origin.
+    if obb {
+        write(0, &[low, low, low, 0, half, half, half, 0,
+            one, 0, 0, 0, 0, one, 0, 0, 0, 0, one, 0])?;
+    } else {
+        write(1, &[0, 0, 0, one, one, one])?;
+    }
+    // Offset alternate boxes beyond both tests on the mixed input.
+    let mut instances = [0u32; 32];
+    for (i, record) in instances.chunks_exact_mut(4).take(count as usize).enumerate() {
+        if seed == 3 && i % 2 == 1 { record[0] = 0xffff; }
+        record[2] = 0xff00_00ff | ((i as u32) << 8);
+    }
+    write(usize::from(obb), &instances[..count as usize * 4])
+}
+
+fn underwater(w: &mut World, meshlets: bool, seed: u32) -> Option<()> {
+    if !(1..=4).contains(&seed) { return None; }
+    let count = 1 + (seed - 1) / 2;
+    let indexed = seed % 2 == 0;
+    w.groups = [1; 3];
+    let root = &mut w.constants.iter_mut().find(|(slot, _)| *slot == 1)?.1;
+    root.get_mut(..2)?.copy_from_slice(&[count, 0.5f32.to_bits()]);
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let mut write = |entry: usize, offset: usize, words: &[u32]| {
+        let b = w.views.get((*table.entries.get(entry)?)?)?.buffer;
+        let bytes = Arc::make_mut(&mut w.buffers[b].bytes);
+        for (i, word) in words.iter().enumerate() {
+            let at = offset + 4 * i;
+            bytes.get_mut(at..at + 4)?.copy_from_slice(&word.to_le_bytes());
+        }
+        Some(())
+    };
+    let one = 1f32.to_bits();
+    let neg = (-1f32).to_bits();
+    write(4, 0, &[0, 0])?;
+    write(5, 32, &[4])?;
+    write(5, 64, &[neg, neg, one, one])?;
+    write(6, 0, &[one,0,0,0, 0,one,0,0, 0,0,one,0, 0,0,0,one])?;
+    write(6, 64, &[0, 12])?;
+    write(6, 120, &[indexed as u32])?;
+    // Two triangles sharing the diagonal of a square.
+    write(1, 0, &[neg,neg,0, one,neg,0, neg,one,0, neg,one,0, one,neg,0, one,one,0])?;
+    if indexed && meshlets {
+        // One meshlet, packed seven-bit local indices, then a u16 vertex map.
+        write(2, 0, &[1, count, 0, 0, 0, 0, 0])?;
+        write(2, 28, &[1 << 7 | 2 << 14, 2 | 1 << 7 | 3 << 14])?;
+        write(2, 28 + 4 * count as usize, &[1 << 16, 2 | 5 << 16])?;
+    } else if indexed {
+        write(0, 0, &[0, 1, 2, 2, 1, 5])?;
+    }
+    Some(())
+}
+
+fn instance_batch(w: &mut World, count: u32, batch: InstanceBatch) -> Option<()> {
+    if !(1..=4).contains(&count) { return None; }
+    w.groups = [1; 3];
+    *w.constants.iter_mut().find(|(slot, _)| *slot == 2)?.1.first_mut()? = 0;
+    for table in &w.tables {
+        for (entry, view) in table.entries.iter().enumerate() {
+            let Some(i) = *view else { continue };
+            let buf = &mut w.buffers[w.views[i].buffer];
+            let len = buf.bytes.len().min(2048);
+            let bytes = Arc::make_mut(&mut buf.bytes);
+            bytes[..len].fill(0);
+            if table.slot == 0 && entry == 29 {
+                bytes.get_mut(28..36)?.copy_from_slice(&1f32.to_le_bytes().repeat(2));
+            }
+        }
+    }
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let i = w.views.get((*table.entries.get(86)?)?)?.buffer;
+    let bytes = Arc::make_mut(&mut w.buffers[i].bytes);
+    let mut put = |offset: usize, value: u32| {
+        bytes.get_mut(offset..offset + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    // Separate the indirect counters from the two output lists.
+    // Descriptor zero selects inline instance data at byte 2048.
+    for (offset, value) in [
+        (0, 512), (8, 1024), (12, 512), (28, 768), (44, 2048), (48, 400), (52, u32::MAX),
+        (64, count), (80, 4), (84, 256), (88, 320), (92, 4), (256, 1),
+        (400, if batch == InstanceBatch::Inverse { u32::MAX } else { 0 }),
+    ] { put(offset, value)?; }
+    // Positive LOD distances and a single draw in the first range.
+    put(1024 + 48, 1f32.to_bits())?;
+    for (i, distance) in [10f32, 20., 30., 40., 10., 20.].into_iter().enumerate() {
+        put(1024 + 72 + 4 * i, distance.to_bits())?;
+    }
+    for (offset, value) in [(96, 4), (108, 1), (112, 1), (116, 1), (124, 1), (128, 1), (132, 1)] {
+        put(1024 + offset, value)?;
+    }
+    // SLOD reads the count here. The tree imposter instead uses
+    // bytes 120 and 124 as the start and end of a half-open range.
+    if batch == InstanceBatch::Slod { put(1024 + 120, 1)?; }
+    for instance in 0..count as usize {
+        let base = 2048 + instance * 64;
+        for word in 0..16 {
+            let unit = matches!(word, 0 | 5 | 10 | 12 | 14);
+            put(base + 4 * word, if unit { 1f32.to_bits() } else { 0 })?;
+        }
+    }
+    Some(())
+}
+
+// The lightning pass adds to cube record 19 without a group index.
+// A second group races the first on all three output components.
+fn ambient_lightning(code: &[u8], shape: &Shape) -> bool {
+    code.get(16..24) == Some(&0x6e3aed0c03fe77d1u64.to_le_bytes()[..])
+        && shape.entries.contains(&Entry { place: Place::Table { slot: 1, entry: 0 }, kind: Kind::Structured(12), uav: true })
+        && shape.entries.contains(&Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Constants, uav: false })
+}
+
+/// Recognize the list layout before using the tile sort's count fields.
+pub fn ray_tile_sort(code: &[u8], shape: &Shape) -> bool {
+    let has = |slot, entry, kind, uav| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav });
+    code.get(16..24) == Some(&0xc07426fa03fec341u64.to_le_bytes()[..])
+        && has(0, 101, Kind::Constants, false) && has(1, 0, Kind::Raw, true)
+        && has(1, 1, Kind::Typed(77), true) && has(1, 2, Kind::Typed(77), true)
+}
+
+/// CS_SortRayTiles indexes each typed list at group * c0 * c1.
+/// An arbitrary count can run millions of iterations outside the buffer.
+/// Split both lists into disjoint slices and exercise the wave boundaries.
+fn ray_tile_lists(w: &mut World) -> Option<()> {
+    let view = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        w.views.get((*table.entries.get(entry)?)?).copied()
+    };
+    let params = view(0, 101)?.buffer;
+    let counts = view(1, 0)?.buffer;
+    let list = view(1, 2)?;
+    let groups = w.groups[0] as usize;
+    let capacity = |entry| {
+        let view = view(1, entry)?;
+        let Kind::Typed(format) = view.kind else { return None };
+        w.buffers.get(view.buffer)?.bytes.len().checked_div(format_bytes(format) as usize)
+    };
+    let stride = capacity(1)?.min(capacity(2)?).checked_div(groups)?;
+    let stride = u32::try_from(stride).ok()?.min(254);
+    if stride == 0 {
+        return None;
+    }
+    let put = |w: &mut World, buffer: usize, offset: usize, x: u32| {
+        let bytes = Arc::make_mut(&mut w.buffers.get_mut(buffer)?.bytes);
+        bytes.get_mut(offset..offset + 4)?.copy_from_slice(&x.to_le_bytes());
+        Some(())
+    };
+    put(w, params, 0x970, stride)?;
+    put(w, params, 0x974, 1)?;
+    let Kind::Typed(format) = list.kind else { return None };
+    let bytes = format_bytes(format) as usize;
+    if bytes < 4 {
+        return None;
+    }
+    for g in 0..groups {
+        let count = match w.seed {
+            1 => g as u32,
+            2 => 63 + g as u32,
+            3 => 65 + g as u32,
+            _ => stride,
+        };
+        let count = count.min(stride);
+        put(w, counts, g * 32, count)?;
+        if w.seed != 3 {
+            // Distinct keys in each byte avoid dependence on the order of LDS adds.
+            // Keep seed three's original words for scatter collisions.
+            for i in 0..count {
+                let key = (i * 71 + 11) % 254 + 1;
+                let tag = (key << 24) | ((255 - key) << 16);
+                let offset = (g * stride as usize + i as usize) * bytes;
+                let data = Arc::make_mut(&mut w.buffers.get_mut(list.buffer)?.bytes);
+                data.get_mut(offset + 2..offset + 4)?.copy_from_slice(&tag.to_le_bytes()[2..]);
+            }
+        }
+    }
+    Some(())
+}
+
+const DOF_BOUNDARY: u64 = 0x435b94d003ffb959;
+const RT_LISTS: u64 = 0x5533a01103fe7b73;
+const RASTER_LISTS: u64 = 0xe0eabb9303ff87e9;
+
+fn dof_boundary(w: &mut World, seed: u32) -> Option<()> {
+    let t = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*t.entries.get(entry)?)?)?.buffer);
+    let mut write = |entry, word: usize, value: u32| {
+        let bytes = Arc::make_mut(&mut w.buffers[at(entry)?].bytes);
+        bytes.get_mut(word*4..word*4+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    // Each selected tile reserves a 3 by 3 block in both counters.
+    write(2, 11, 0)?;
+    write(4, 16, 0)?;
+    write(5, 28, seed)?;
+    write(5, 32, 9)?;
+    write(5, 57, 0.5f32.to_bits())?;
+    for i in 4..8 { write(6, i, 0.125f32.to_bits())?; }
+    write(6, 10, 8)?;
+    write(6, 11, 8)?;
+    let buffer = &mut w.buffers[at(1)?];
+    let image = buffer.image.as_mut()?;
+    image.format = 22;
+    image.dst_sel = [4, 0, 0, 1];
+    image.width = 8;
+    image.height = 8;
+    image.last_level = 0;
+    image.max_mip = 0;
+    let bytes = Arc::make_mut(&mut buffer.bytes);
+    bytes.resize(64 * 4, 0);
+    for (i, pixel) in bytes.chunks_exact_mut(4).enumerate() {
+        let hot = match seed {
+            1 => false,
+            2 => i == 0,
+            3 => i == 35,
+            _ => (i + i / 8) % 2 == 0,
+        };
+        pixel.copy_from_slice(&if hot { 1f32 } else { 0f32 }.to_le_bytes());
+    }
+    Arc::make_mut(&mut w.buffers[at(3)?].bytes).resize(16 * (64 * 9 + 8), 0);
+    w.groups = [1; 3];
+    Some(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaterJob { Glue, Primary, Secondary, Finest }
+
+impl WaterJob {
+    fn header(self) -> usize {
+        match self {
+            Self::Glue => 5,
+            Self::Primary => 6,
+            Self::Secondary | Self::Finest => 7,
+        }
+    }
+
+    fn place(self, w: &mut World, seed: u32) -> Option<()> {
+        let at = |slot, entry: usize| {
+            let table = w.tables.iter().find(|t| t.slot == slot)?;
+            Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+        };
+        let put = |b: &mut Buffer, byte: usize, value: u32| {
+            Arc::make_mut(&mut b.bytes).get_mut(byte..byte+4)?.copy_from_slice(&value.to_le_bytes());
+            Some(())
+        };
+        if seed == 0 {
+            // Use up to one group for glue and four secondary jobs,
+            // as in the directed secondary tests.
+            // A float bit pattern interpreted as a count can otherwise
+            // keep a group looping for millions of rounds.
+            if matches!(self, Self::Glue | Self::Secondary) {
+                let (slot, params, count, limit) = match self {
+                    Self::Glue => (0, 12, 65, 256),
+                    _ => (1, 14, 69, 4),
+                };
+                let base = &w.buffers[at(slot, params)?].bytes;
+                let first = u32::from_le_bytes(base.get(12..16)?.try_into().ok()?);
+                let buffer = &mut w.buffers[at(slot, self.header())?];
+                let bytes = Arc::make_mut(&mut buffer.bytes);
+                for group in 0..w.groups[0] {
+                    let record = first.wrapping_add(group) as usize;
+                    let byte = (record * 76 + count) * 4;
+                    if let Some(field) = bytes.get_mut(byte..byte+4) {
+                        let n = u32::from_le_bytes(field[..].try_into().ok()?);
+                        field.copy_from_slice(&n.min(limit).to_le_bytes());
+                    }
+                }
+                if self == Self::Glue { return Some(()); }
+            }
+            // The ordinary random worlds can produce a cyclic region list.
+            // Preserve their boxes and job counts, but follow a finite
+            // chain of 128-byte records before the scale data at byte 512.
+            let b = &mut w.buffers[at(0, 146)?];
+            for (i, next) in [1, 2, 3, 5].into_iter().enumerate() {
+                put(b, i * 128 + 4, next)?;
+                put(b, i * 128 + 8, next)?;
+            }
+            return put(&mut w.buffers[at(1, 13)?], 0, 0);
+        }
+        // One group reads a 76-word job header in 19 four-word loads.
+        // Its four columns occupy separate arrays in shared memory.
+        w.groups = [1; 3];
+        if self == Self::Glue {
+            for entry in [self.header(), 6, 8, 9, 10, 12] {
+                Arc::make_mut(&mut w.buffers[at(0, entry)?].bytes).fill(0);
+            }
+            // LDS byte 216 reads column one, row 16 of the header.
+            put(&mut w.buffers[at(0, self.header())?], 4 * 65, 1)?;
+            return Some(());
+        }
+        let header = at(1, self.header())?;
+        let tree = at(0, 146)?;
+        for index in [header, tree, at(1, 11)?, at(1, 12)?, at(1, 13)?, at(1, 14)?] {
+            Arc::make_mut(&mut w.buffers[index].bytes).fill(0);
+        }
+        // End the region walk at the first node. Five is the sentinel
+        // for both the first link and the next link in this layout.
+        let b = &mut w.buffers[tree];
+        put(b, 4, 5)?;
+        put(b, 8, 5)?;
+        for (i, bound) in [-1f32, 1., -1., 1.].into_iter().enumerate() {
+            put(b, 16 + i * 4, bound.to_bits())?;
+        }
+        put(b, 512, 1f32.to_bits())?;
+        put(b, 520, 1)?;
+        put(b, 0x35c, 1)?;
+        put(&mut w.buffers[at(1, 12)?], 8, seed)?;
+        for offset in [12, 16, 20, 24, 28] {
+            put(&mut w.buffers[at(1, 13)?], offset, 4)?;
+        }
+        if self == Self::Secondary {
+            // LDS byte 220 reads column one, row 17.
+            put(&mut w.buffers[header], 4 * 69, seed)?;
+        } else {
+            put(&mut w.buffers[at(1, 11)?], 0x120, 8)?;
+        }
+        let source = if self == Self::Primary { 4 } else { 3 };
+        Arc::make_mut(&mut w.buffers[at(1, source)?].bytes).fill(0);
+        Some(())
+    }
+}
+
+fn hair_resolve(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    // The fourth list starts after eight header words and three lists
+    // of equal capacity. Select one 8x8 tile at the origin.
+    let list = Arc::make_mut(&mut w.buffers[at(1)?].bytes);
+    list.get_mut(12..16)?.copy_from_slice(&1u32.to_le_bytes());
+    list.get_mut(44..48)?.fill(0);
+    let params = Arc::make_mut(&mut w.buffers[at(14)?].bytes);
+    for (dst, value) in params.get_mut(..12)?.chunks_exact_mut(4).zip([8u32, 8, 1]) {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    // Alternate empty pixels with a nonzero 64-bit visibility record.
+    // Depth in the upper 24 bits passes the zero-depth comparison.
+    Arc::make_mut(&mut w.buffers[at(2)?].bytes).fill(0);
+    let buffer = &mut w.buffers[at(3)?];
+    let image = buffer.image.as_mut()?;
+    image.format = 75;
+    image.dst_sel = [4, 5, 6, 7];
+    image.width = 8;
+    image.height = 8;
+    image.last_level = 0;
+    image.max_mip = 0;
+    let mut pixels = vec![0; 8 * 8 * 16];
+    for (i, pixel) in pixels.chunks_exact_mut(16).enumerate() {
+        if (i + seed as usize) % 3 != 0 { pixel[7] = 128; }
+    }
+    buffer.bytes = pixels.into();
+    w.groups = [1; 3];
+    Some(())
+}
+
+fn cascade_tile(w: &mut World, input: u32) -> Option<()> {
+    let mut word = |slot, entry: usize, offset: usize, value: u32| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        let i = w.views.get((*t.entries.get(entry)?)?)?.buffer;
+        Arc::make_mut(&mut w.buffers[i].bytes).get_mut(offset..offset+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    // Class zero selects the first list. Its first tile has origin (0, 0)
+    // in the low half and shadow flags in the high half.
+    word(1, 6, 0, 0)?;
+    word(1, 1, 0, 0)?;
+    let flags = [0u32, 1, 0x4001, 0xffff][(input as usize - 1) % 4];
+    word(0, 60, 0, flags << 16)?;
+    for (i, n) in [4f32, 4., 0.25, 0.25].into_iter().enumerate() {
+        word(1, 4, 68 + i * 4, n.to_bits())?;
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+fn shadow_lists(w: &mut World, seed: u32, rt: bool) -> Option<()> {
+    // Test a single tile, a full wave and partial second waves and groups.
+    let count = *[1u32, 64, 65, 1101].get(seed as usize - 1)?;
+    let groups = count.div_ceil(1024);
+    let t = w.tables.iter().find(|t| t.slot == 1)?;
+    let mut write = |entry: usize, offset: usize, word: u32| {
+        let index = w.views.get((*t.entries.get(entry)?)?)?.buffer;
+        Arc::make_mut(&mut w.buffers[index].bytes).get_mut(offset..offset+4)?.copy_from_slice(&word.to_le_bytes());
+        Some(())
+    };
+    write(0, 68, 1024f32.to_bits())?;
+    write(0, 72, ((16 * count.div_ceil(64)) as f32).to_bits())?;
+    // The RT program always has a second class for eligible tiles.
+    // Bits 22..23 select quality. Bits 18 and 7 enable per-tile changes.
+    let options = if rt { ((seed - 1) << 22) | (1 << 18) | (1 << 7) } else { 0 };
+    write(3, 0, options)?;
+    write(3, 4, count)?;
+    write(3, 8, 64)?;
+    // Reserve a separate list for every class, split by group so the
+    // prefix sums never direct two independent groups to the same slot.
+    for class in 0..25 {
+        write(1, class * 8, (3 + class as u32) * count)?;
+        for group in 0..groups {
+            write(2, group as usize * 100 + class * 4, group * 1024)?;
+        }
+    }
+    let t = w.tables.iter().find(|t| t.slot == 0)?;
+    let index = w.views.get((*t.entries.get(60)?)?)?.buffer;
+    let bytes = Arc::make_mut(&mut w.buffers[index].bytes);
+    bytes.resize(28 * count as usize * 16, 0);
+    bytes.fill(0);
+    for tile in 0..count {
+        let bits = tile.wrapping_mul(0x9e37_79b9);
+        let flags = if rt { (bits >> 16) | u32::from(seed != 4) } else { 0x4001 | (bits >> 18) };
+        let at = (2 * count + tile) as usize * 16;
+        bytes[at..at+4].copy_from_slice(&flags.to_le_bytes());
+    }
+    w.groups = [groups, 1, 1];
+    Some(())
+}
+
+// Sprite and trail lighting, with and without local lights. All four
+// kernels share the dispatch records, tile addressing and RGB9E5 view.
+const LIGHT_ATLASES: [u64; 4] = [
+    0x00e387bf03ff1b2a, 0xd57f4c4303fe1132, 0x0402a2af03ff6541, 0x8129330303feb9f6,
+];
+
+fn light_atlas(w: &mut World, seed: u32, trail: bool) -> Option<()> {
+    let exposure = w.tables.iter().find(|t| t.slot == 0)?;
+    let index = w.views.get((*exposure.entries.get(38)?)?)?.buffer;
+    Arc::make_mut(&mut w.buffers[index].bytes).get_mut(4..8)?.copy_from_slice(&1f32.to_le_bytes());
+    let t = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize| Some(w.views.get((*t.entries.get(entry)?)?)?.buffer);
+    let mut write = |entry, offset, word: u32| {
+        let bytes = Arc::make_mut(&mut w.buffers[at(entry)?].bytes);
+        bytes.get_mut(offset..offset+4)?.copy_from_slice(&word.to_le_bytes());
+        Some(())
+    };
+    let packed = seed & 1 == 0;
+    let level = if seed <= 2 { 3 } else { 2 };
+    // One 8x8 sprite or four 4x4 sprites in Morton order. Select
+    // the first dispatch record, the direct count and lighting mode 4.
+    let count = 1 << (6 - 2 * level);
+    write(17, 0x2bc, 0)?;
+    write(7, 0, 0)?;
+    write(7, 4, 1)?;
+    write(20, 4, 4)?;
+    write(14, 12, 0)?;
+    write(14, 16, 0)?;
+    write(14, 36, count)?;
+    write(14, 252, if packed { 16 } else { 0 })?;
+    write(1, 0, 0)?;
+    write(2, 0, level)?;
+    // Bit 29 enables the sprite. Its low bits choose the tile.
+    for i in 0..count as usize {
+        write(9, 164 * i + 84, 0x20000000 | i as u32)?;
+    }
+    if trail {
+        // Connect each record to a distinct endpoint. Unit width,
+        // nonzero normals and positive alpha keep the segments live.
+        for i in 0..4 {
+            let base = 164 * i;
+            for (c, value) in [0.75f32, 0.5, 0.25, 1.0, i as f32, 0.0, 0.0].into_iter().enumerate() {
+                write(9, base + c * 4, value.to_bits())?;
+            }
+            write(9, base + 124, 1f32.to_bits())?;
+            write(9, base + 132, ((i + 1) % 4) as u32)?;
+            write(3, i * 8, 0x3ff80200)?;
+            write(3, i * 8 + 4, 0x3ff80200)?;
+        }
+    }
+    for entry in [12, 13] {
+        let buffer = &mut w.buffers[at(entry)?];
+        let image = buffer.image.as_mut()?;
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        image.width = 8;
+        image.height = 8;
+        image.last_level = 0;
+        image.max_mip = 0;
+        buffer.label = format!("table 1 entry {entry} (atlas 8x8 RGBA32F)");
+        buffer.bytes = Arc::new(vec![0x42; 64 * 16]);
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+const FIRE_VOLUMES: u64 = 0xaa3c2d1a03fe75ef;
+
+fn fire_volumes(w: &mut World, seed: u32) -> Option<()> {
+    let (_, constants) = w.constants.iter_mut().find(|(slot, _)| *slot == 2)?;
+    *constants.get_mut(2)? = 0; // s8 selects the 176-byte job.
+    place_fire_list(w, false, [8, 10, 22])?;
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let mut put = |entry: usize, at: usize, value: u32| {
+        let k = w.views.get((*table.entries.get(entry)?)?)?.buffer;
+        Arc::make_mut(&mut w.buffers[k].bytes).get_mut(at..at + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    // Select entity zero, header zero and the first material. The store
+    // subtracts one from the job's byte offset before adding 4 * lane.
+    put(18, 0, 0)?;
+    put(18, 4, 1 + seed * 16)?;
+    put(25, 20, 0)?;
+    put(17, 116, 0)?;
+    if seed != 0 {
+        // Sample a unit cube against a volume at the origin. Give the
+        // last three cubes a wider extent along one axis.
+        for axis in 0..3 {
+            put(18, 160 + axis * 4, if seed == axis as u32 + 2 { 0x40000000 } else { 0x3c000000 })?;
+        }
+        for (i, word) in [0, 0x3c000000, 0x21180000, 0x3c003c00, 0x3c003c00, 0x3c003c00, 0, 0x00ff0000].into_iter().enumerate() {
+            put(5, 4 * i, word)?;
+        }
+    }
+    // Stores pack three bytes. A nonzero high byte exposes missing lanes.
+    let output = w.views.get((*table.entries.get(34)?)?)?.buffer;
+    Arc::make_mut(&mut w.buffers[output].bytes).fill(0xa5);
+    w.groups = [8, 1, 1];
+    Some(())
+}
+
+fn fire_reduce(w: &mut World, seed: u32, reverse: bool) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let find = |kind| w.heap.iter().enumerate().find_map(|(i, view)| {
+        let v = w.views.get((*view)?)?;
+        (v.kind == kind).then_some((i as u32, v.buffer))
+    });
+    let (indices, ib) = find(Kind::Typed(22))?;
+    let (vertices, vb) = find(Kind::Raw)?;
+    let mut write = |index: usize, offset: usize, words: &[u32]| {
+        let bytes = Arc::make_mut(&mut w.buffers[index].bytes).get_mut(offset..offset + 4 * words.len())?;
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(words) { dst.copy_from_slice(&word.to_le_bytes()); }
+        Some(())
+    };
+    // Six 8x8 tiles including a partial row and column. Keep one
+    // sentinel and dispatch from opposite ends of the same list.
+    write(at(1, 2)?, 0, &[19, 13, 3, 2])?;
+    let mut list = [0, 1, 2, u32::MAX, 0x10001, 0x10002];
+    if reverse { list.reverse(); }
+    write(at(1, 1)?, 0, &list)?;
+    write(at(0, 43)?, 20, &[if seed >= 3 { 1 << 16 } else { 0 }])?;
+    write(at(0, 108)?, 0, &[indices, vertices, 0])?;
+    write(ib, 0, &[0, 1, 2])?;
+    // All three vertices at the origin. The nonzero upper half
+    // of the entity flag selects index record one, then header zero.
+    write(vb, 0, &[0; 16])?;
+    write(at(0, 16)?, 12, &[0; 3])?;
+    // Record zero is distant. The final case links to a volume
+    // enclosing the origin before the terminator.
+    write(at(0, 19)?, 0, &[0; 15])?;
+    write(at(0, 19)?, 4, &[16])?;
+    write(at(0, 38)?, 0, &[0, 0, 0, 0, 0x10000, if seed == 4 { 0x20001 } else { 0xffff }, 0xffff])?;
+    for i in 0..2 {
+        let volume = at(0, 11)?;
+        write(volume, i * 48, &[0; 12])?;
+        write(volume, i * 48, &[if i == 0 { 0x4800 } else { 0 }])?;
+        write(volume, i * 48 + 12, &[0x3c003c00, 0x3c003c00, 0x3c003c00, 0x3c000000])?;
+    }
+    let buffer = &mut w.buffers[at(1, 0)?];
+    let image = buffer.image.as_mut()?;
+    image.format = 75;
+    image.dst_sel = [4, 5, 6, 7];
+    image.width = 19;
+    image.height = 13;
+    image.last_level = 0;
+    image.max_mip = 0;
+    let bytes = Arc::make_mut(&mut buffer.bytes);
+    bytes.resize(19 * 13 * 16, 0);
+    for (i, pixel) in bytes.chunks_exact_mut(16).enumerate() {
+        let visible = match seed {
+            0 => pixel[4] & 1 != 0,
+            1 => false,
+            2 => true,
+            _ => matches!((i % 19, i / 19), (7, 7) | (18, 12)),
+        };
+        pixel.fill(0);
+        pixel[4] = u8::from(visible);
+    }
+    w.groups = [if seed == 0 { 2 } else { 6 }, 1, 1];
+    Some(())
+}
+
+fn decal_tile(w: &mut World, seed: u32, resolve: bool) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let find = |kind| w.heap.iter().enumerate().find_map(|(i, view)| {
+        let v = w.views.get((*view)?)?;
+        (v.kind == kind).then_some((i as u32, v.buffer))
+    });
+    let (indices, ib) = find(Kind::Typed(22))?;
+    let (vertices, vb) = find(Kind::Raw)?;
+    let mut write = |index: usize, offset: usize, words: &[u32]| {
+        let bytes = Arc::make_mut(&mut w.buffers[index].bytes).get_mut(offset..offset + 4 * words.len())?;
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(words) { dst.copy_from_slice(&word.to_le_bytes()); }
+        Some(())
+    };
+    // The scalar list runs forward, the vector list backward. A one-tile
+    // viewport makes both start at record zero.
+    let (params, tiles, masks, vis) = if resolve { (13, 5, 4, 3) } else { (4, 3, 2, 1) };
+    write(at(1, params)?, 0, &[8, 8, 1, 1, 63, 192])?;
+    write(at(1, tiles)?, 0, &[0])?;
+    let mask = if resolve { [1, 0, if seed == 4 { 2 } else { 0 }, 0] } else { [0x55555555; 4] };
+    write(at(1, masks)?, 0, &mask)?;
+    write(at(0, 43)?, 28, &[0, 1])?;
+    write(at(0, 30)?, 8, &[0])?;
+    write(at(0, 108)?, 0, &[indices, vertices, 0])?;
+    write(ib, 0, &[0, 1, 2])?;
+    // Float3 positions and packed normals pointing along positive Z.
+    write(vb, 0, &[3 | (4 << 5) | (4 << 9), 6 | (4 << 5) | (7 << 9), 7 | (4 << 5) | (7 << 9)])?;
+    for i in 0..3 {
+        let xy = |j| if i == j { 0.25f32.to_bits() } else { 0 };
+        write(vb, 16 + 16 * i, &[xy(1), xy(2), 0, 0xfff80200])?;
+    }
+    // Reduction starts with an empty tile. Resolve starts with an
+    // out-of-range decal, then a back face, one decal and two decals.
+    let pass = seed + u32::from(resolve);
+    // Bits 0 and 65 exercise both halves of the scalar mask.
+    let view = at(0, 40)?;
+    let x = if pass == 2 { 4.0f32 } else { 0.0 };
+    write(view, 128, &[x.to_bits(), 0, 0])?;
+    write(view, 144, &[1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits(), 0, 0])?;
+    write(view, 448, &[1, 0, 2, 0])?;
+    let one = 1f32.to_bits();
+    for i in [0, 65] {
+        let d = at(0, 17)?;
+        let base = 420 * i;
+        let dir = if pass == 3 { -1.0f32 } else { 1.0 };
+        write(d, base, &[0; 105])?;
+        write(d, base + 12, &[one, 0, 0, dir.to_bits(), 0, one, 0, 0, 0, 0, one, 0])?;
+        // Unit radius, opacity and projection scale. Remap the mask
+        // over [0, 1] and disable the secondary mask.
+        write(d, base + 0xa0, &[0x3c003c00; 12])?;
+        write(d, base + 0xb0, &[0x3c00, 0x3c003c00, 0, 0])?;
+        write(d, base + 0xcc, &[0x3c00])?;
+        write(d, base + 0xd0, &[0x3c003c00, 0x3c003c00, !0, 0, 0, one, one])?;
+    }
+    let mut images = vec![(at(0, 59)?, 20), (at(1, vis)?, 75)];
+    let mut material = None;
+    if resolve {
+        // A constant material texture isolates blending from filtering.
+        let (slot, tex) = w.heap.iter().enumerate().find_map(|(i, view)| {
+            let v = w.views.get((*view)?)?;
+            matches!(v.kind, Kind::Image(_)).then_some((i as u32, v.buffer))
+        })?;
+        write(at(0, 24)?, 0, &[slot, slot, slot, 0, slot, slot, 0xffff0000, 0xffff0000])?;
+        write(at(0, 1)?, 356, &[0])?;
+        write(at(0, 12)?, 0, &[one; 3])?;
+        write(at(0, 23)?, 0x134, &[one])?;
+        write(at(0, 23)?, 0x620, &[one])?;
+        write(at(0, 23)?, 0x6c0, &[0, one])?;
+        write(at(1, 2)?, 0, &[0; 24])?;
+        write(at(1, 2)?, 8, &[one])?;
+        write(at(1, 2)?, 0x18, &[one])?;
+        write(at(1, 2)?, 0x44, &[8f32, 8., 0.125, 0.125].map(f32::to_bits))?;
+        material = Some(tex);
+        images.extend([(tex, 77), (at(0, 74)?, 22)]);
+        for entry in 6..12 { images.push((at(1, entry)?, 77)); }
+    }
+    for (index, format) in images {
+        let channels = if matches!(format, 75 | 77) { 4 } else { 1 };
+        let buffer = &mut w.buffers[index];
+        let image = buffer.image.as_mut()?;
+        image.format = format;
+        image.dst_sel = if channels == 4 { [4, 5, 6, 7] } else { [4, 0, 0, 1] };
+        image.width = 8;
+        image.height = 8;
+        image.last_level = 0;
+        image.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.resize(64 * channels * 4, 0);
+        bytes.fill(0);
+        if matches!(format, 22 | 77) {
+            let rgba = if Some(index) == material { [0.75f32, 0.5, 0.5, 1.] } else { [0.25, 0.5, 0.5, 0.125] };
+            for (i, word) in bytes.chunks_exact_mut(4).enumerate() {
+                word.copy_from_slice(&rgba[i % channels].to_le_bytes());
+            }
+        } else if format == 75 && pass != 1 {
+            for (i, pixel) in bytes.chunks_exact_mut(16).enumerate().skip(usize::from(!resolve)) {
+                pixel[4] = 1;
+                if resolve {
+                    // Octahedral normal in the high bytes of both barycentrics.
+                    pixel[11] = 128;
+                    pixel[15] = 128;
+                }
+                pixel[10] = ((i % 8) * 16) as u8;
+                pixel[14] = ((i / 8) * 16) as u8;
+            }
+        }
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+// Project a point onto an indexed triangle in the XY plane. The first
+// three queries land inside it. The last lies outside the search radius.
+fn decal_hit(w: &mut World, seed: u32) -> Option<()> {
+    let table = |slot, entry: usize| {
+        let entries = &w.tables.iter().find(|t| t.slot == slot)?.entries;
+        Some(w.views.get((*entries.get(entry)?)?)?.buffer)
+    };
+    let (list, query) = (table(0, 38)?, table(1, 0)?);
+    let find = |kind| w.heap.iter().enumerate().find_map(|(i, view)| {
+        let v = w.views.get((*view)?)?;
+        (v.kind == kind).then_some((i as u32, v.buffer))
+    });
+    let (indices, ib) = find(Kind::Typed(22))?;
+    let (vertices, vb) = find(Kind::Constants)?;
+    let mut write = |index: usize, words: &[u32]| {
+        let bytes = Arc::make_mut(&mut w.buffers[index].bytes).get_mut(..4*words.len())?;
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(words) { dst.copy_from_slice(&word.to_le_bytes()); }
+        Some(())
+    };
+    write(list, &[indices, vertices, 1, 0, 0])?;
+    write(ib, &[0, 1, 2])?;
+    // Type 3, stride 12 bytes, vertex data starts after the 16-byte header.
+    let mut data = [0; 13];
+    data[0] = 3 | (3 << 5) | (4 << 9);
+    data[4..].copy_from_slice(&[-1f32, -1., 0., 0., 1., 0., 1., -1., 0.].map(f32::to_bits));
+    write(vb, &data)?;
+    let z = if seed == 4 { 8.0 } else { seed as f32 * 0.25 };
+    write(query, &[0f32, 0., z, 2., 0., 0., 0., 0., -1., -1., -1., 0.5, 0.5, 0.5].map(f32::to_bits))?;
+    w.constants.iter_mut().find(|c| c.0 == 2)?.1.get_mut(..2)?.fill(0);
+    w.groups = [1; 3];
+    Some(())
+}
+
+// Shade a dark probe and compare it with white cached radiance. Keep
+// the fourth input black on both sides as a no-append control.
+fn shade_verify(w: &mut World, seed: u32) -> Option<()> {
+    let count = *[1, 17, 32, 32].get(seed.checked_sub(1)? as usize)?;
+    w.groups = [1; 3];
+    for buffer in &mut w.buffers { Arc::make_mut(&mut buffer.bytes).fill(0); }
+    let at = |slot, entry: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(entry)?)?)?.buffer)
+    };
+    for (slot, entry) in [(1, 10), (0, 59)] {
+        let b = w.buffers.get_mut(at(slot, entry)?)?;
+        let image = b.image.as_mut()?;
+        image.width = 16;
+        image.height = 16;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        let value = if slot == 1 && seed == 4 { 0f32 } else { 1. };
+        b.bytes = Arc::new(value.to_le_bytes().repeat(16 * 16 * 4));
+    }
+    // Each ray uses six byte values in separate typed words. The
+    // high bit of the fourth byte marks a surface hit.
+    let rays = Arc::make_mut(&mut w.buffers[at(1, 7)?].bytes);
+    rays.resize(64 * 24, 0);
+    for ray in rays.chunks_exact_mut(24) { ray[12] = 128; }
+    // Distinguish an append containing zeros from an untouched record.
+    Arc::make_mut(&mut w.buffers[at(1, 14)?].bytes).fill(0x42);
+    let mut put = |slot, entry, offset: usize, value: u32| {
+        let bytes = Arc::make_mut(&mut w.buffers[at(slot, entry)?].bytes);
+        bytes.get_mut(offset..offset + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    put(1, 15, 72, 3)?;
+    put(1, 15, 76, count)?;
+    put(1, 18, 20, 64)?;
+    put(1, 18, 0x21c, 0.5f32.to_bits())?;
+    put(0, 17, 8, 1f32.to_bits())?;
+    put(0, 20, 0x58c, 4)?;
+    put(0, 20, 0x590, 4)?;
+    for i in 0..count as usize {
+        put(1, 0, 8 * i, i as u32)?;
+        put(1, 0, 8 * i + 4, i as u32)?;
+        if seed == 3 && i % 3 == 1 { put(0, 22, 4 * i, u32::MAX)?; }
+    }
+    Some(())
+}
+
+fn probe_tile(w: &mut World, pass: ProbePass, seed: u32) -> Option<()> {
+    let index = |slot, i: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(i)?)?)?.buffer)
+    };
+    let mut put = |slot, entry, word: usize, value: u32| {
+        let bytes = Arc::make_mut(&mut w.buffers[index(slot, entry)?].bytes);
+        bytes.get_mut(4*word..4*word+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    match pass {
+        ProbePass::Verify => return shade_verify(w, seed),
+        ProbePass::Bins { hits } => {
+            // A 4x4x2 alpha group or the first wave of a single 8x8 probe.
+            if hits == 1 {
+                for (i, n) in [4, 4, 2].into_iter().enumerate() { put(0, 20, 251+i, n)?; }
+            } else {
+                put(1, 0, 0, 0)?;
+                put(1, 0, 1, 0)?;
+                if index(0, 20).is_some() { put(0, 20, 354, 8)?; }
+            }
+            // Both geometry streams start at material zero. Give each
+            // active ray its own bin, counter and output record.
+            for entry in [hits-1, hits+1] { put(1, entry, 13, 0)?; }
+            for i in 0..32 {
+                put(1, hits, 3*i+1, i as u32)?;
+                let flags = if (i + seed as usize) % 2 == 0 { 0x80000000 } else { 0xa0000000 };
+                put(1, hits, 3*i+2, if i < 8 * seed as usize { flags } else { 0 })?;
+                put(0, 13, 29*i, 0)?;
+                put(1, 4, i, i as u32)?;
+                put(1, 6, i, 0)?;
+            }
+        }
+        ProbePass::Activate => {
+            // Up to four probes, each with a disjoint 4x4x4 brick.
+            for i in 0..7 * seed as usize { put(0, 9, i, 0)?; }
+            for i in [397, 398, 399, 400, 420] { put(0, 20, i, 0)?; }
+            for (i, n) in [(355, 4), (356, 4), (460, 1)] { put(0, 20, i, n)?; }
+            *w.constants.iter_mut().find(|c| c.0 == 2)?.1.first_mut()? = seed;
+        }
+        ProbePass::Change | ProbePass::Depth => {
+            // One probe at the atlas origin. Cap the LDS tile at 8x8
+            // before the shader squares its side and walks it in waves.
+            for i in 0..2 { put(1, 0, i, 0)?; }
+            for (i, n) in [(354, seed*2), (258, 8), (259, 8)] { put(0, 20, i, n)?; }
+            if pass == ProbePass::Depth {
+                for i in [263, 283] { put(0, 20, i, 1f32.to_bits())?; }
+                put(1, 4, 1, 1)?;
+            } else {
+                put(1, 1, 8, 1)?;
+                put(1, 2, 0, seed*255)?;
+                for i in [120, 128] { put(1, 4, i, 0)?; }
+            }
+        }
+    }
+    w.groups = [1, 1, 1];
+    Some(())
+}
+
+fn scatter_mips(w: &mut World, seed: u32, prefilter: bool) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let mut write = |entry, offset: usize, value: u32| {
+        let buf = &mut w.buffers[at(1, entry)?];
+        Arc::make_mut(&mut buf.bytes)
+            .get_mut(offset..offset + 4)?
+            .copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    write(1, 0, 0)?;
+    write(1, 4, 0)?;
+    if prefilter {
+        write(0, 8, 1f32.to_bits())?;
+        write(0, 12, 0)?;
+        write(0, 68, 16f32.to_bits())?;
+        write(0, 72, 16f32.to_bits())?;
+    }
+    // Place a single tile at the origin of a 16x16 atlas for both tile sizes.
+    let params = if prefilter { 14 } else { 9 };
+    for level in 0..4 {
+        let side = 16 >> level;
+        write(params, 64 + level * 8, side)?;
+        write(params, 68 + level * 8, side)?;
+    }
+    if prefilter {
+        for entry in 4..10 {
+            Arc::make_mut(&mut w.buffers[at(1, entry)?].bytes).fill(0);
+        }
+    }
+    let mut image = |slot, entry, side: usize, format, sample: &dyn Fn(usize) -> [u32; 4]| {
+        let buffer = &mut w.buffers[at(slot, entry)?];
+        let image = buffer.image.as_mut()?;
+        image.width = side as u32;
+        image.height = side as u32;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = format;
+        image.dst_sel = if format == 77 {
+            [4, 5, 6, 7]
+        } else {
+            [4, 0, 0, 1]
+        };
+        let channels = if format == 77 { 4 } else { 1 };
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.resize(side * side * channels * 4, 0);
+        for (i, texel) in bytes.chunks_exact_mut(channels * 4).enumerate() {
+            for (word, value) in texel.chunks_exact_mut(4).zip(sample(i)) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        Some(())
+    };
+    if prefilter {
+        image(1, 3, 1, 20, &|_| [u32::from(seed != 1); 4])?;
+        image(1, 2, 16, 20, &|_| [0x780f01e0; 4])?;
+        image(0, 110, 16, 22, &|_| [0.5f32.to_bits(); 4])?;
+        for entry in [73, 94, 158] {
+            image(0, entry, 16, 77, &|i| {
+                let material = match seed {
+                    1 | 2 => 19,
+                    3 => {
+                        if i % 16 < 8 {
+                            21
+                        } else {
+                            22
+                        }
+                    }
+                    _ => i % 32,
+                };
+                [0.5, 0.5, 0.5, material as f32 / 255.0].map(f32::to_bits)
+            })?;
+        }
+    }
+    let valid = |i: usize, side: usize| match seed {
+        1 => i == 1,
+        2 => i % 2 == 1,
+        3 => i / side % 2 == 1,
+        _ => (i + i / side) % 2 == 1,
+    };
+    for (level, entry) in [8, 5, 7, 6].into_iter().enumerate() {
+        let side = 16 >> level;
+        image(
+            1,
+            if prefilter { entry + 5 } else { entry },
+            side,
+            77,
+            &|i| {
+                if prefilter {
+                    [0x42424242; 4]
+                } else if valid(i, side) {
+                    [i as f32 / 256., 0.5, 0.75, 1.].map(f32::to_bits)
+                } else {
+                    [0; 4]
+                }
+            },
+        )?;
+    }
+    if !prefilter {
+        for (level, entry) in [0, 4, 2, 3].into_iter().enumerate() {
+            let side = 16 >> level;
+            let bytes = Arc::make_mut(&mut w.buffers[at(1, entry)?].bytes);
+            bytes.fill(0);
+            for i in 0..side * side {
+                if valid(i, side) {
+                    bytes[i / 8] |= 1 << (i % 8);
+                }
+            }
+        }
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+// (World seed, light index). Seeds 35 and 7 allocate nonuniform
+// checkerboard tiles, 14 and 11 do the same for hair-only masks.
+const SHADOW_TILES: [(u64, usize); 4] = [(35, 0), (14, 1), (7, 2), (11, 2)];
+
+// One 8x8 tile, or its checkerboard half. Slice zero holds the inclusive
+// range of light words (0..=0). Slice one selects a single light in it.
+fn generate_shadow(w: &mut World, hair: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let (_, light) = *SHADOW_TILES.get(seed.checked_sub(1)? as usize)?;
+    let mut put = |index: usize, offset, word: u32| {
+        Arc::make_mut(&mut w.buffers[index].bytes).get_mut(offset..offset+4)?.copy_from_slice(&word.to_le_bytes());
+        Some(())
+    };
+    let viewport = at(1, 4)?;
+    for (i, value) in [8f32, 8., 0.125, 0.125].into_iter().enumerate() {
+        put(viewport, 68 + i * 4, value.to_bits())?;
+    }
+    // Two cells per row, four available, one sample required.
+    let atlas = at(0, 178)?;
+    for (i, value) in [2, 4, 1].into_iter().enumerate() {
+        put(atlas, 80 + i * 4, value)?;
+    }
+    // The light's low nine bits index the origin table. Place it at (0,0).
+    let lights = at(0, 27)?;
+    let offset = light * 512 + 84;
+    let flags = Arc::make_mut(&mut w.buffers[lights].bytes).get_mut(offset..offset+2)?;
+    flags[0] = 0;
+    flags[1] &= !1;
+    Arc::make_mut(&mut w.buffers[at(1, 3)?].bytes).get_mut(..8)?.fill(0);
+    Arc::make_mut(&mut w.buffers[at(1, 7)?].bytes).get_mut(..16)?.fill(0);
+    for entry in [5, 6, 12, 13, 14] {
+        let buffer = &mut w.buffers[at(1, entry)?];
+        let image = buffer.image.as_mut()?;
+        let output = entry >= 12;
+        image.format = 20;
+        image.dst_sel = [4, 0, 0, 1];
+        image.width = if output { 16 } else { 1 };
+        image.height = image.width;
+        image.depth = u16::from(entry == 6);
+        image.last_level = 0;
+        image.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.clear();
+        match entry {
+            5 => bytes.extend_from_slice(&(u32::from(hair) << 6).to_le_bytes()),
+            6 => {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+                bytes.extend_from_slice(&(1u32 << light).to_le_bytes());
+            }
+            _ => bytes.resize(16 * 16 * 4, 0x5a),
+        }
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+fn shadow_mask(w: &mut World, packed: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let mut put = |index: usize, offset, word: u32| {
+        Arc::make_mut(&mut w.buffers[index].bytes).get_mut(offset..offset+4)?.copy_from_slice(&word.to_le_bytes());
+        Some(())
+    };
+    let atlas = at(0, 178)?;
+    put(atlas, 0x50, 2)?;
+    put(atlas, 0x88, u32::from(packed))?;
+    // The direct packed kernel handles two adjacent tiles per group.
+    // Each record selects a cell and the matching depth tile.
+    let records = at(1, 0)?;
+    for i in 0..2 {
+        put(records, i * 12, i as u32)?;
+        put(records, i * 12 + 4, i as u32)?;
+    }
+    for (slot, entry) in [(0, 124), (1, 1), (1, 2), (1, 3)] {
+        let buffer = &mut w.buffers[at(slot, entry)?];
+        let image = buffer.image.as_mut()?;
+        image.format = if matches!(entry, 2 | 124) { 22 } else { 20 };
+        image.dst_sel = [4, 0, 0, 1];
+        image.width = 16;
+        image.height = 8;
+        image.last_level = 0;
+        image.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.resize(16 * 8 * 4, 0);
+        for (i, word) in bytes.chunks_exact_mut(4).enumerate() {
+            let value = match entry {
+                124 => if seed == 4 && i % 16 >= 4 { 0.75f32.to_bits() } else { 0.5f32.to_bits() },
+                1 => (i as u32 * 13 + seed) & 255,
+                2 => 1f32.to_bits(),
+                3 if seed == 1 => 7,
+                3 if seed == 3 => 256,
+                3 if seed == 4 => 257,
+                _ => 256 + (i as u32 & 1),
+            };
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+fn shadow_denoise(w: &mut World, packed: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    // The ordinary kernel fills an 8x8 tile. The packed kernel reads
+    // two records and fills adjacent 4x8 tiles in the same 64 lanes.
+    let atlas = at(0, 178)?;
+    let records = at(1, 8)?;
+    let params = at(1, 0)?;
+    let matrix = at(1, 10)?;
+    let scene = at(0, 24)?;
+    let put = |b: &mut Buffer, i: usize, x: u32| {
+        Arc::make_mut(&mut b.bytes).get_mut(i..i+4)?.copy_from_slice(&x.to_le_bytes());
+        Some(())
+    };
+    put(&mut w.buffers[atlas], 0x50, 2)?;
+    put(&mut w.buffers[atlas], 0x88, u32::from(packed))?;
+    put(&mut w.buffers[params], 8, 1f32.to_bits())?;
+    put(&mut w.buffers[params], 12, 0)?;
+    for i in 0..8 {
+        put(&mut w.buffers[matrix], 0x80 + 4*i, if matches!(i, 0 | 5) { 1f32.to_bits() } else { 0 })?;
+    }
+    for i in 0..2 {
+        put(&mut w.buffers[scene], 0x5fc + i*4, seed)?;
+        put(&mut w.buffers[records], i*12, i as u32)?;
+        put(&mut w.buffers[records], i*12+4, i as u32)?;
+    }
+    // Cells 0 and 1 select atlas tiles 256 and 257. Seed one
+    // repacks the input directly. The others vary the filter radius
+    // and the last also exercises the high-radius wave reads.
+    let radius = *[0, 1, 7, 12].get(seed.checked_sub(1)? as usize)?;
+    for (slot, entry) in [(0,110),(0,146),(1,1),(1,2),(1,3),(1,4),(1,5),(1,6),(1,7),(1,9)] {
+        let buffer = &mut w.buffers[at(slot, entry)?];
+        let image = buffer.image.as_mut()?;
+        let channels = if entry == 146 { 4 } else { 1 };
+        image.format = match entry { 146 => 77, 110 | 9 => 22, _ => 20 };
+        image.dst_sel = if channels == 4 { [4,5,6,7] } else { [4,0,0,1] };
+        image.width = 16;
+        image.height = 8;
+        image.last_level = 0;
+        image.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.resize(16 * 8 * channels * 4, 0);
+        for (i, word) in bytes.chunks_exact_mut(4).enumerate() {
+            let x = match entry {
+                110 => 0.5f32.to_bits(),
+                146 => 0.25f32.to_bits(),
+                4 => (i as u32 * 13 + seed) & 255,
+                5 => radius,
+                6 => 256 + (i as u32 & 1),
+                9 => 1f32.to_bits(),
+                _ => 0,
+            };
+            word.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+// The reduction reads both range endpoints from the green and blue
+// channels and writes a float4 of regional means. R32 would lose both
+// endpoints. Exercise all 256 bins and both tails of the distribution.
+fn histogram_mean(w: &mut World, weighted: bool, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (input, bins, output, args) = (at(0)?, at(3)?, at(4)?, at(5)?);
+    let weights = if weighted { Some(at(1)?) } else { None };
+    let (low, high, phase) = match seed {
+        1 => (0.01f32, 16.0f32, 1),
+        2 => (0.12, 256.0, 7),
+        3 => (0.015625, 16.0, 16),
+        _ => (0.01, 3.5, 57),
+    };
+    for k in [input, output] {
+        let b = &mut w.buffers[k];
+        let image = b.image.as_mut()?;
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        image.width = 1;
+        image.height = 1;
+        image.last_level = 0;
+        image.max_mip = 0;
+        let rgba = if k == input { [1.0, low, high, 0.0] } else { [-1.0; 4] };
+        b.bytes = Arc::new(rgba.into_iter().flat_map(f32::to_le_bytes).collect());
+    }
+    let mut total = 0;
+    for i in 0..256 {
+        let count = 1 + ((i * 37 + phase * 53) % 31) as u32;
+        total += count;
+        let range = i * 4..i * 4 + 4;
+        Arc::make_mut(&mut w.buffers[bins].bytes).get_mut(range.clone())?.copy_from_slice(&count.to_le_bytes());
+        if let Some(k) = weights {
+            // The weighted pass divides the accumulated weights by 16384.
+            let weight = 256 + ((i * 57 + phase * 5) % 255) as u32 * 63;
+            Arc::make_mut(&mut w.buffers[k].bytes).get_mut(range)?.copy_from_slice(&(count * weight).to_le_bytes());
+        }
+    }
+    let constants = Arc::make_mut(&mut w.buffers[args].bytes);
+    for (i, x) in [(8, 0f32), (9, 0.), (10, 1.), (11, 1.), (14, total as f32), (15, 1.),
+        (16, 0.125), (17, 0.125), (21, 0.), (22, 12.), (23, 1.5), (24, 0.), (25, 1.),
+        (26, 1.), (27, 0.), (28, 1.), (29, 1.)] {
+        constants.get_mut(i * 4..i * 4 + 4)?.copy_from_slice(&x.to_le_bytes());
+    }
+    w.groups = [1; 3];
+    Some(())
+}
+
+fn luminance_histogram(w: &mut World, weighted: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let exposure = at(0, 4)?;
+    let args = at(1, 6)?;
+    // Each group walks 16 columns in strips of 16 rows. Non-power-of-two
+    // viewport sizes exercise reciprocal rounding in both depth coordinates.
+    // Include a partial group and depth textures at a different resolution.
+    let (width, height, depth_width, depth_height) = match seed {
+        5 => (13, 16, 13, 16),
+        6 => (37, 24, 37, 24),
+        7 => (24, 13, 49, 27),
+        8 => (45, 30, 90, 60),
+        _ => (16, 8 * seed, 16, 8 * seed),
+    };
+    let constants = Arc::make_mut(&mut w.buffers[args].bytes);
+    for (i, value) in [(8, 0.0f32), (9, 0.0), (10, 1.0), (11, 1.0), (14, width as f32), (15, height as f32),
+        (18, 1.0), (30, (seed % 2) as f32), (39, 0.0), (40, depth_width as f32), (41, depth_height as f32),
+        (42, 0.25), (43, 0.5), (44, 1.0), (45, 0.75), (46, 0.25)] {
+        constants.get_mut(i*4..i*4+4)?.copy_from_slice(&value.to_le_bytes());
+    }
+    Arc::make_mut(&mut w.buffers[exposure].bytes).get_mut(..4)?.copy_from_slice(&1f32.to_le_bytes());
+    // The green and blue channels at the origin give the range
+    // [1, 256]. Powers 2^1 through 2^7 fall inside seven distinct
+    // log bins. The depth ramp crosses both weighting intervals.
+    for entry in 0..if weighted { 4 } else { 3 } {
+        let (width, height) = if entry == 3 { (depth_width, depth_height) } else { (width, height) };
+        let buffer = &mut w.buffers[at(1, entry)?];
+        let image = buffer.image.as_mut()?;
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        image.width = width;
+        image.height = height;
+        image.last_level = 0;
+        image.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buffer.bytes);
+        bytes.resize((width * height * 16) as usize, 0);
+        for (i, texel) in bytes.chunks_exact_mut(16).enumerate() {
+            let gray = (1 << (1 + (i + entry) % 7)) as f32;
+            let rgba = match entry {
+                0 => [0.0, 1.0, 256.0, 1.0],
+                3 => [0.0, (i % 9) as f32 / 8.0, 0.0, 1.0],
+                _ => [gray, gray, gray, 1.0],
+            };
+            for (dst, value) in texel.chunks_exact_mut(4).zip(rgba) {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    for entry in (if weighted { 4 } else { 5 })..=5 {
+        Arc::make_mut(&mut w.buffers[at(1, entry)?].bytes).get_mut(..1024)?.fill(0);
+    }
+    w.groups = [width.div_ceil(16), 1, 1];
+    Some(())
+}
+
+fn shallow_water(w: &mut World, output: usize, params: usize, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let mut rng = Rng::new(w.seed);
+    let phase = if seed == 0 { rng.below(4) } else { seed % 4 };
+    let timestep = if seed == 0 { rng.finite(0.005, 0.03) } else { (seed as f32 / 128.0).to_bits() };
+    // Each group stages a one-cell border around a 16x16 tile in LDS.
+    // Keep the four tiles disjoint and vary the dispatch order.
+    let jobs = Arc::make_mut(&mut w.buffers[at(0)?].bytes);
+    for i in 0..4 {
+        let tile = (i as u32 + phase) % 4;
+        jobs[16*i..16*i+4].copy_from_slice(&(tile % 2).to_le_bytes());
+        jobs[16*i+4..16*i+8].copy_from_slice(&(tile / 2).to_le_bytes());
+    }
+    let cb = Arc::make_mut(&mut w.buffers[at(params)?].bytes);
+    for (offset, word) in [(16, 32u32), (20, 32), (24, 1f32.to_bits()), (28, 1f32.to_bits()), (52, 0)] {
+        cb[offset..offset+4].copy_from_slice(&word.to_le_bytes());
+    }
+    for entry in [1, 2, output] {
+        let buf = &mut w.buffers[at(entry)?];
+        let image = buf.image.as_mut()?;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.width = if entry == 1 { 1 } else { 32 };
+        image.height = image.width;
+        let bytes = Arc::make_mut(&mut buf.bytes);
+        if entry == 1 {
+            image.format = 22;
+            image.dst_sel = [4, 0, 0, 1];
+            *bytes = timestep.to_le_bytes().to_vec();
+            continue;
+        }
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        bytes.resize(32 * 32 * 16, 0);
+        if entry == output {
+            bytes.fill(0xa5);
+            continue;
+        }
+        for (i, pixel) in bytes.chunks_exact_mut(16).enumerate() {
+            if seed == 0 {
+                for (dst, (lo, hi)) in pixel.chunks_exact_mut(4).zip([(0.0, 2.0), (-0.5, 0.5), (-0.5, 0.5), (0.0, 0.25)]) {
+                    dst.copy_from_slice(&rng.finite(lo, hi).to_le_bytes());
+                }
+                continue;
+            }
+            let (x, y) = (i % 32, i / 32);
+            let depth = match seed {
+                1 => 1.0,
+                2 => if x < 16 { 0.0 } else { 1.0 },
+                3 => if (14..18).contains(&x) && (14..18).contains(&y) { 2.0 } else { 0.5 },
+                _ => ((3*x + 5*y) % 17) as f32 / 16.0,
+            };
+            let u = (x as f32 - 16.0) / 64.0;
+            let v = (16.0 - y as f32) / 64.0;
+            let bed = ((x + y) % 7) as f32 / 32.0;
+            for (dst, value) in pixel.chunks_exact_mut(4).zip([depth, u, v, bed]) {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    w.groups = [4, 1, 1];
+    Some(())
+}
+
+// The above-water pass packs one mask per column of a 16x16 tile.
+// Keep the two jobs disjoint, with a partial second tile only for the
+// bounds-checked variant. Initialize both outputs to nonzero sentinels.
+fn facing_counts(w: &mut World, bounded: bool, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    w.groups = [2, 1, 1];
+    let list = Arc::make_mut(&mut w.buffers[at(2)?].bytes);
+    for i in 0..2 {
+        let tile = (i as u32 ^ (seed & 1)) * 0x10001;
+        list.get_mut(4*i..4*i+4)?.copy_from_slice(&tile.to_le_bytes());
+    }
+    for entry in [1, 3, 4] {
+        let buf = &mut w.buffers[at(entry)?];
+        let image = buf.image.as_mut()?;
+        image.format = 22;
+        image.dst_sel = [4, 0, 0, 1];
+        image.width = if bounded { 29 } else { 32 };
+        image.height = if entry != 1 { 2 } else if bounded { 23 } else { 32 };
+        image.last_level = 0;
+        image.max_mip = 0;
+        let size = (image.width * image.height) as usize;
+        let mut bytes = vec![0xff; size * 4];
+        if entry == 1 {
+            for (i, pixel) in bytes.chunks_exact_mut(4).enumerate() {
+                let x = i as u32 % image.width;
+                let y = i as u32 / image.width;
+                let pair = match seed {
+                    1 => 0x0001_0001u32,
+                    2 => 0xffff_0000,
+                    3 if (x + y) % 2 == 0 => 0x0000_ffff,
+                    3 => 0,
+                    _ => (x << 16) | y,
+                };
+                pixel.copy_from_slice(&pair.to_le_bytes());
+            }
+        }
+        buf.bytes = bytes.into();
+    }
+    Some(())
+}
+
+// A 64-lane group scans 1,024 trail records. Give it one live record
+// with a matching owner and map a single vertex index without freeing it.
+fn trail_indices(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let constants = &mut w.constants.iter_mut().find(|c| c.0 == 2)?.1;
+    constants.get_mut(..2)?.copy_from_slice(&[7, 1]);
+    w.groups = [1; 3];
+    let (old, count) = [(0, 1u32), (31, 16), (32, 64), (63, 65)]
+        .get(seed.checked_sub(1)? as usize).copied()?;
+    let remap = old | ((64 + seed) << 16);
+    Arc::make_mut(&mut w.buffers[at(0)?].bytes).get_mut(..4)?.copy_from_slice(&remap.to_le_bytes());
+    let records = Arc::make_mut(&mut w.buffers[at(4)?].bytes);
+    records.clear();
+    records.resize(1024 * 200, 0);
+    let base = 200 * (seed as usize * 127);
+    for (offset, value) in [(0, 1u32), (16, 32), (20, count - 1), (24, 7)] {
+        records[base+offset..base+offset+4].copy_from_slice(&value.to_le_bytes());
+    }
+    let vertices = Arc::make_mut(&mut w.buffers[at(5)?].bytes);
+    vertices.resize(32 * (count as usize + 1), 0);
+    for (i, vertex) in vertices.chunks_exact_mut(32).enumerate().skip(1) {
+        vertex[4..8].copy_from_slice(&(((i as u32) << 16) | old).to_le_bytes());
+    }
+    Some(())
+}
+
+// The instance record selects a packed guide buffer and a joint remap.
+// Positions, joint indices and weights occupy disjoint eight-byte arrays.
+fn guide_pose(w: &mut World, slot: u8, seed: u32) -> Option<()> {
+    let i = seed.checked_sub(1)? as usize;
+    let count = *[1u32, 32, 64, 65].get(i)?;
+    let points = 1 << i;
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (poses, instance, output) = (at(1)?, at(21)?, at(36)?);
+    let picked = |off: usize| {
+        let bytes = w.buffers[instance].bytes.get(off..off+4)?;
+        let index = u32::from_le_bytes(bytes.try_into().ok()?) as usize;
+        Some(w.views.get((*w.heap.get(index)?)?)?.buffer)
+    };
+    let (remap, guides) = (picked(224)?, picked(288)?);
+    // The fourth root constant selects the instance, in s8 or s9.
+    *w.constants.iter_mut().find(|c| c.0 == slot)?.1.get_mut(3)? = 0;
+    w.groups = [count.div_ceil(64), 1, 1];
+    Arc::make_mut(&mut w.buffers[output].bytes).fill(0);
+    let mut put = |buf: usize, off: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers[buf].bytes).get_mut(off..off+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    for (off, value) in [(228, 0), (232, 0), (236, 8), (324, seed * 16)] {
+        put(instance, off, value)?;
+    }
+    for (off, value) in [(16, 128), (20, 768), (68, 1408), (88, count), (92, points)] {
+        put(guides, off, value)?;
+    }
+    for row in 0..3 {
+        for col in 0..4 {
+            put(instance, row*16 + col*4, if row == col { 1f32.to_bits() } else { 0 })?;
+        }
+    }
+    for joint in 0..8 {
+        put(remap, joint*4, (7 - joint) as u32)?;
+        for pose in 0..2 {
+            for row in 0..3 {
+                for col in 0..4 {
+                    let value = if row == col {
+                        1.0 + (pose * (row+1)) as f32 / 16.0
+                    } else if col == 3 {
+                        (1 + joint + row + pose*(joint+4)) as f32 * 0.125
+                    } else { 0.0 };
+                    put(poses, (pose*8 + joint)*48 + row*16 + col*4, value.to_bits())?;
+                }
+            }
+        }
+    }
+    for guide in 0..count as usize {
+        let mut weights = [0u8; 8];
+        weights[..points as usize].fill((255 / points) as u8);
+        weights[0] += (255 % points) as u8;
+        for k in 0..2 {
+            let indices = std::array::from_fn(|j| ((guide + 4*k + j) % 8) as u8);
+            put(guides, 128 + guide*8 + k*4, u32::from_le_bytes(indices))?;
+            put(guides, 768 + guide*8 + k*4, u32::from_le_bytes(weights[4*k..4*k+4].try_into().ok()?))?;
+        }
+        for point in 0..points as usize {
+            let base = 1408 + (guide*points as usize + point)*8;
+            put(guides, base, 0x38003c00 + ((guide + point) as u32 * 8))?;
+            put(guides, base + 4, 0x0000b400)?;
+        }
+    }
+    Some(())
+}
+
+// One 32x32 group builds either four separate histograms or a
+// two-dimensional chroma histogram. Include clipped and full tiles.
+fn scope_tile(w: &mut World, chroma: bool, waveform: bool, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let global = w.tables.iter().find(|t| t.slot == 0)?;
+    let exposure = w.views.get((*global.entries.get(4)?)?)?.buffer;
+    // Waveform groups process a single column of up to 1024 pixels.
+    // Use disjoint 1024-bin ranges so the reads after atomic adds are defined.
+    let sizes = if waveform { [(1, 1), (1, 35), (1, 544), (1, 1024)] }
+        else { [(1u32, 1u32), (7, 5), (32, 17), (32, 32)] };
+    let (width, height) = *sizes.get(seed.checked_sub(1)? as usize)?;
+    w.groups = [1; 3];
+    Arc::make_mut(&mut w.buffers[exposure].bytes).get_mut(..4)?.copy_from_slice(&0.5f32.to_le_bytes());
+    let args = if chroma { 3 } else { 6 };
+    let params = Arc::make_mut(&mut w.buffers[at(args)?].bytes);
+    for (i, value) in [(4, 0), (5, 1f32.to_bits()), (20, width), (21, height),
+        (24, if chroma { 16 } else { 256 }), (25, if waveform { 1024 } else { 16 }), (34, seed & 1), (35, (seed - 1) >> 1)]
+    {
+        params.get_mut(4*i..4*i+4)?.copy_from_slice(&value.to_le_bytes());
+    }
+    for i in 1..args {
+        let bytes = Arc::make_mut(&mut w.buffers[at(i)?].bytes);
+        // Each of the 1024 lanes flushes its LDS bin, even when empty.
+        if !chroma && i >= 2 { bytes.resize(1024 * 4, 0); }
+        bytes.fill(0);
+    }
+    let src = &mut w.buffers[at(0)?];
+    let image = src.image.as_mut()?;
+    image.format = 77;
+    image.dst_sel = [4, 5, 6, 7];
+    image.width = width;
+    image.height = height;
+    image.last_level = 0;
+    image.max_mip = 0;
+    let bytes = Arc::make_mut(&mut src.bytes);
+    bytes.resize((width * height * 16) as usize, 0);
+    for (i, texel) in bytes.chunks_exact_mut(16).enumerate() {
+        let rgb = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+            [0.0; 3], [1.0; 3], [0.25, 0.5, 0.75], [2.0, 0.25, 0.0]][i % 7];
+        for (dst, value) in texel.chunks_exact_mut(4).zip([rgb[0], rgb[1], rgb[2], 1.0]) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Some(())
+}
+
+fn index_jobs(w: &mut World, case: BufferCase, seed: u32) -> Option<()> {
+    let slot = if case == BufferCase::Blendshapes { 0 } else { 1 };
+    let table = w.tables.iter().find(|t| t.slot == slot)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let put = |bytes: &mut Vec<u8>, offset: usize, value: u32| {
+        bytes.get_mut(offset..offset+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    let i = seed.checked_sub(1)? as usize;
+    w.groups = [1; 3];
+    match case {
+        BufferCase::Blendshapes => {
+            // Only B6-tagged records update the one-based destination.
+            // Keep destinations disjoint, including across the group boundary.
+            let last = *[1usize, 31, 255, 256].get(i)?;
+            if last >= 256 { w.groups[0] = 2; }
+            let params = Arc::make_mut(&mut w.buffers[at(2)?].bytes);
+            put(params, 0, last as u32 + 1)?;
+            put(params, 24, 16)?;
+            put(params, 28, 16)?;
+            let src = Arc::make_mut(&mut w.buffers[at(0)?].bytes);
+            src.fill(0);
+            for (lane, parent, dst) in [(0, 0xffff, 1), (last, 2 + seed, 32)] {
+                let base = 16 + 16 * lane;
+                put(src, base, parent << 16)?;
+                put(src, base + 4, dst << 16)?;
+                put(src, base + 12, 0xb6000000)?;
+            }
+            Arc::make_mut(&mut w.buffers[at(1)?].bytes).fill(0xcc);
+        }
+        BufferCase::FlareBins => {
+            // Four 64-pixel cells, each visited once. Rotate the full
+            // cell and the last available slot between lanes.
+            put(Arc::make_mut(&mut w.buffers[at(4)?].bytes), 52, 2)?;
+            put(Arc::make_mut(&mut w.buffers[at(2)?].bytes), 4, 4)?;
+            Arc::make_mut(&mut w.buffers[at(3)?].bytes).fill(0xff);
+            for lane in 0..4 {
+                let cell = (lane + i) % 4;
+                let flares = Arc::make_mut(&mut w.buffers[at(0)?].bytes);
+                put(flares, lane * 48, 64 * (cell as u32 % 2) + 63)?;
+                put(flares, lane * 48 + 4, 64 * (cell as u32 / 2))?;
+                put(Arc::make_mut(&mut w.buffers[at(1)?].bytes), cell * 4, [0, 1, 63, 64][lane])?;
+            }
+        }
+        BufferCase::RemoveTrail => {
+            // One matching live trail, a live neighbor with another owner,
+            // and an empty free list. Bit 31 marks a free-list entry.
+            *w.constants.iter_mut().find(|c| c.0 == 2)?.1.first_mut()? = 7;
+            let params = Arc::make_mut(&mut w.buffers[at(4)?].bytes);
+            for (offset, value) in [(12, 2), (20, 4), (24, 0), (36, 4), (40, 256)] {
+                put(params, offset, value)?;
+            }
+            let records = Arc::make_mut(&mut w.buffers[at(3)?].bytes);
+            records.clear();
+            records.resize(1024 * 200, 0);
+            let base = 200 * [1, 63, 64, 1023].get(i)?;
+            put(records, base, 1)?;
+            put(records, base + 24, 7)?;
+            put(records, 0, 1)?;
+            put(records, 24, 8)?;
+            let header = 256 * i + 16;
+            put(records, base + 16, if i == 0 { u32::MAX } else { header as u32 + 4 })?;
+            let mesh = Arc::make_mut(&mut w.buffers[at(0)?].bytes);
+            put(mesh, header, 0x80000002)?;
+            put(mesh, header + 12, 0x80000001)?;
+            Arc::make_mut(&mut w.buffers[at(1)?].bytes).fill(0xff);
+            put(Arc::make_mut(&mut w.buffers[at(1)?].bytes), 0, 0)?;
+            Arc::make_mut(&mut w.buffers[at(2)?].bytes).fill(0xff);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn weather_tiles(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    w.groups = [2, 2, 1];
+    for entry in [2, 3] {
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        let buf = w.buffers.get_mut(view.buffer)?;
+        let image = buf.image.as_mut()?;
+        image.format = if entry == 2 { 22 } else { 20 };
+        image.dst_sel = [4, 0, 0, 1];
+        image.width = if entry == 2 { 64 } else { 2 };
+        image.height = image.width;
+        image.last_level = 0;
+        image.max_mip = 0;
+        let bytes = Arc::make_mut(&mut buf.bytes);
+        bytes.clear();
+        // One positive sample in a different 32x32 tile on each input.
+        // The output accumulates flags with atomic OR.
+        if entry == 2 {
+            bytes.resize(64 * 64 * 4, 0);
+            let tile = seed.checked_sub(1)? as usize;
+            let pixel = 4 * 32 * (tile % 2 + 64 * (tile / 2));
+            bytes.get_mut(pixel..pixel+4)?.copy_from_slice(&1f32.to_le_bytes());
+        } else {
+            for _ in 0..4 { bytes.extend_from_slice(&0x100u32.to_le_bytes()); }
+        }
+    }
+    Some(())
+}
+
+// Far scatter fades in over 500..600 units. Include near and already
+// processed records as controls beside the partial and full fades.
+fn far_scatter(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (count, particles, camera) = (at(0)?, at(3)?, at(5)?);
+    w.groups = [1; 3];
+    Arc::make_mut(&mut w.buffers[count].bytes).get_mut(..4)?.copy_from_slice(&6u32.to_le_bytes());
+    Arc::make_mut(&mut w.buffers[camera].bytes).get_mut(192..204)?.fill(0);
+    let data = Arc::make_mut(&mut w.buffers[particles].bytes);
+    for (i, distance) in [499f32, 500., 525., 550., 625., 900.].into_iter().enumerate() {
+        let record = data.get_mut(i*164..(i+1)*164)?;
+        let position = match seed {
+            1 => [distance, 0., 0.],
+            2 => [0., -distance, 0.],
+            3 => [0., 0., distance],
+            _ => [-0.6 * distance, 0.8 * distance, 0.],
+        };
+        for (dst, value) in record[16..28].chunks_exact_mut(4).zip(position) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        record[66] = if i == 5 { 255 } else { 0 };
+    }
+    Some(())
+}
+
+fn entity_edge(w: &mut World, seed: u32) -> Option<()> {
+    let at = |slot, i: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(i)?)?)?.buffer)
+    };
+    let (view, mask, color, motion) = (at(0, 23)?, at(1, 0)?, at(1, 1)?, at(1, 2)?);
+    // One complete group per 8x8 tile. The shader cooperatively fills a
+    // 12x12 LDS tile from channel Y bit 4, clamping its two-pixel border.
+    let side = if seed == 4 { 16u32 } else { 8 };
+    w.groups = [side / 8, side / 8, 1];
+    let params = Arc::make_mut(&mut w.buffers[view].bytes);
+    params.get_mut(0x7cc..0x7d4)?.copy_from_slice(&(side as f32).to_le_bytes().repeat(2));
+    for (index, format, stride) in [(mask, 27, 4), (color, 77, 16), (motion, 64, 8)] {
+        let buffer = &mut w.buffers[index];
+        let image = buffer.image.as_mut()?;
+        image.width = side;
+        image.height = side;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = format;
+        image.dst_sel = if index == color { [4, 5, 6, 7] } else { [4, 5, 0, 1] };
+        let mut data = vec![0; side as usize * side as usize * stride];
+        for (i, pixel) in data.chunks_exact_mut(stride).enumerate() {
+            let (x, y) = (i as u32 % side, i as u32 / side);
+            if index == mask {
+                let hole = match seed {
+                    1 => x == 3 && y == 4,
+                    2 => x == 0 && y == 0,
+                    3 => x >= 4,
+                    4 => (x + y) % 7 == 0,
+                    _ => return None,
+                };
+                pixel.copy_from_slice(&(if hole { 0xffef0010u32 } else { 0xffff0000 }).to_le_bytes());
+            } else {
+                for (k, word) in pixel.chunks_exact_mut(4).enumerate() {
+                    word.copy_from_slice(&(((i % 16 + 1) * (k + 1)) as f32 / 64.).to_le_bytes());
+                }
+            }
+        }
+        buffer.bytes = Arc::new(data);
+    }
+    Some(())
+}
+
+// Supply four HDR planes and sample texel centers along the diagonal.
+// Initialize sum, maximum, minimum and group count for atomic reduction.
+fn hdr_luminance(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (output, params) = (at(4)?, at(5)?);
+    let width = if seed == 4 { 32u32 } else { 16 };
+    w.groups = [width / 16, 1, 1];
+    for plane in 0..4 {
+        let buffer = &mut w.buffers[at(plane)?];
+        let image = buffer.image.as_mut()?;
+        image.width = width;
+        image.height = width;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = 22;
+        image.dst_sel = [4, 0, 0, 1];
+        let mut data = vec![0; (width * width * 4) as usize];
+        for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+            let x = i as u32 % width;
+            let y = i as u32 / width;
+            let value = match plane {
+                0 => match seed {
+                    1 => 0.25,
+                    2 => 0.5,
+                    3 => 0.125 + (x + y) as f32 / 64.,
+                    4 => if x < 16 { 0.375 } else { 0.625 },
+                    _ => return None,
+                },
+                1 if seed >= 3 => 0.5625,
+                2 if seed >= 3 => 0.4375,
+                3 => 0.03125,
+                _ => 0.5f32,
+            };
+            pixel.copy_from_slice(&value.to_le_bytes());
+        }
+        buffer.bytes = Arc::new(data);
+    }
+    let inv = 1. / width as f32;
+    let bytes = Arc::make_mut(&mut w.buffers[params].bytes);
+    let values = [1., 0., 0., 0., 1., 1., -0.5, -0.5, 0., 0., inv, inv, 1., 1., 1., 1.];
+    for (word, value) in bytes.get_mut(..64)?.chunks_exact_mut(4).zip(values) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    let counters = Arc::make_mut(&mut w.buffers[output].bytes).get_mut(..16)?;
+    counters.fill(0);
+    counters[8..12].fill(255);
+    Some(())
+}
+
+fn decode_patches(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (input, output, params, matrix) = (at(0)?, at(1)?, at(2)?, at(3)?);
+    // Each lane consumes 15 words and adds an 8x8 block to the prior frame.
+    // Cover both axes of clipping and cross the 64-word input row boundary.
+    let (x, y, cols, rows, scale) = match seed {
+        1 => (0u32, 0u32, 1u32, 1u32, 1f32),
+        2 => (11, 12, 1, 1, -0.5),
+        3 => (2, 3, 2, 2, 0.25),
+        4 => (0, 0, 8, 4, 0.75),
+        _ => return None,
+    };
+    w.groups = [1; 3];
+    for (index, width, height) in [(input, 64, 8), (output, if seed == 4 { 64 } else { 16 }, if seed == 4 { 32 } else { 16 })] {
+        let buffer = &mut w.buffers[index];
+        let image = buffer.image.as_mut()?;
+        image.width = width;
+        image.height = height;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = if index == input { 20 } else { 22 };
+        image.dst_sel = [4, 0, 0, 1];
+        let mut data = vec![0; (width * height * 4) as usize];
+        for (i, word) in data.chunks_exact_mut(4).enumerate() {
+            let bits = if index == input {
+                (i as u32 + seed).wrapping_mul(0x9e3779b9)
+            } else {
+                ((i % 31 + 1) as f32 / 32.).to_bits()
+            };
+            word.copy_from_slice(&bits.to_le_bytes());
+        }
+        buffer.bytes = Arc::new(data);
+    }
+    let bytes = Arc::make_mut(&mut w.buffers[params].bytes);
+    for (word, value) in bytes.get_mut(..32)?.chunks_exact_mut(4).zip([x, y, cols, rows, (-1f32).to_bits(), 1f32.to_bits(), scale.to_bits(), 0]) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    let bytes = Arc::make_mut(&mut w.buffers[matrix].bytes);
+    for (i, word) in bytes.get_mut(..64)?.chunks_exact_mut(4).enumerate() {
+        let value = if (i & (i >> 2)).count_ones() % 2 == 0 { 0.5f32 } else { -0.5 };
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    Some(())
+}
+
+// The river encoder reserves slot zero. A selected lane consumes one
+// 8x8 patch and appends its coefficient and range records to 32-wide images.
+fn river_patches(w: &mut World, lanes: u32, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (matrix, limits) = (at(6)?, at(7)?);
+    let mut indices = [0; 6];
+    for (i, b) in indices.iter_mut().enumerate() { *b = at(i)?; }
+    w.groups = [1; 3];
+    let (bits, prefix, radius) = match seed {
+        1 => (1u64, 0u32, 255u32),
+        2 => (1 << (lanes - 1), 31, 255),
+        3 => (u64::MAX, 0, 32),
+        4 => (0x5555555555555555, 30, 255),
+        _ => return None,
+    };
+    for (entry, index) in indices.into_iter().enumerate() {
+        let buffer = &mut w.buffers[index];
+        let image = buffer.image.as_mut()?;
+        let (width, height) = match entry {
+            1 => (lanes / 32, 1), 3 | 4 => (32, 3), 5 => (8 * lanes, 8), _ => (1, 1),
+        };
+        image.width = width;
+        image.height = height;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = match entry { 3 => 77, 4 | 5 => 22, _ => 20 };
+        image.dst_sel = if entry == 3 { [4, 5, 6, 7] } else { [4, 0, 0, 1] };
+        let mut data = vec![0; (width * height) as usize * if entry == 3 { 16 } else { 4 }];
+        match entry {
+            0 => data.copy_from_slice(&prefix.to_le_bytes()),
+            1 => data.copy_from_slice(&bits.to_le_bytes()[..(lanes / 8) as usize]),
+            2 => data.copy_from_slice(&radius.to_le_bytes()),
+            5 => for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
+                let sample = ((i as u32 * 17 + seed) % 127) as f32 / 128.;
+                pixel.copy_from_slice(&sample.to_le_bytes());
+            },
+            _ => data.fill(0x55),
+        }
+        buffer.bytes = Arc::new(data);
+    }
+    let matrix = Arc::make_mut(&mut w.buffers[matrix].bytes).get_mut(64..128)?;
+    matrix.fill(0);
+    for i in 0..4 { matrix[20*i..20*i+4].copy_from_slice(&1f32.to_le_bytes()); }
+    let limits = Arc::make_mut(&mut w.buffers[limits].bytes).get_mut(64..84)?;
+    for (dst, bits) in limits.chunks_exact_mut(4).zip([0, 1f32.to_bits(), 8 * lanes, 0.5f32.to_bits(), 0]) {
+        dst.copy_from_slice(&bits.to_le_bytes());
+    }
+    Some(())
+}
+
+// Both wind passes see the same unit grid and identity transform. Each
+// voxel maps to a unique cell so the atomic pass has no competing writers.
+fn wind_boundary(w: &mut World, cell: bool, seed: u32) -> Option<()> {
+    let at = |slot, i: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(i)?)?)?.buffer)
+    };
+    let (mask, grid, boundary, out) = (at(0, 7)?, at(1, 0)?, at(1, 1)?, at(1, if cell { 3 } else { 2 })?);
+    let indices = if cell { Some(at(1, 2)?) } else { None };
+    let put = |b: &mut [u8], byte: usize, v: u32| b[byte..byte + 4].copy_from_slice(&v.to_le_bytes());
+    let grid = Arc::make_mut(&mut w.buffers[grid].bytes).get_mut(..312)?;
+    grid.fill(0);
+    for byte in [144, 148, 152] { put(grid, byte, 4); }
+    for byte in [168, 172] { put(grid, byte, 1f32.to_bits()); }
+    let record = Arc::make_mut(&mut w.buffers[boundary].bytes).get_mut(..100)?;
+    record.fill(0);
+    for byte in [0, 20, 40] { put(record, byte, 1f32.to_bits()); }
+    for byte in [60, 64, 68] { put(record, byte, 4f32.to_bits()); }
+    for byte in [72, 76, 80] { put(record, byte, 4); }
+    // The first two cases cover the entire box. The others consult
+    // alternating bits in the occupancy mask, one bit per voxel.
+    put(record, 84, if seed <= 2 { u32::MAX } else { 0 });
+    put(record, 88, if seed == 1 { 0 } else { 0.5f32.to_bits() });
+    put(record, 92, 0.75f32.to_bits());
+    put(record, 96, seed - 1);
+    Arc::make_mut(&mut w.buffers[mask].bytes).get_mut(..8)?.fill(if seed == 3 { 0x55 } else { 0xaa });
+    if let Some(index) = indices {
+        // One-based boundary index followed by a zero terminator.
+        let list = Arc::make_mut(&mut w.buffers[index].bytes).get_mut(..256)?;
+        for item in list.chunks_exact_mut(4) { put(item, 0, 1); }
+    }
+    let buffer = &mut w.buffers[out];
+    let image = buffer.image.as_mut()?;
+    image.width = 4;
+    image.height = 4;
+    image.depth = 3;
+    image.format = 20;
+    image.dst_sel = [4, 0, 0, 1];
+    image.last_level = 0;
+    image.max_mip = 0;
+    buffer.bytes = Arc::new(vec![0; 256]);
+    w.groups = [1; 3];
+    Some(())
+}
+
+// CS_ComputeLensParameters reads the first two components of one texel
+// and updates a single focus distance and velocity. Approach the same
+// target from either side, reset invalid history, then hold the old state.
+fn autofocus(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (input, history, params) = (at(0)?, at(1)?, at(4)?);
+    let b = w.buffers.get_mut(input)?;
+    let image = b.image.as_mut()?;
+    image.width = 1;
+    image.height = 1;
+    image.last_level = 0;
+    image.max_mip = 0;
+    image.format = 77;
+    image.dst_sel = [4, 5, 6, 7];
+    b.bytes = Arc::new([6f32, 10., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect());
+    let distance = *[2f32, 16., f32::NAN, 4.].get(seed.checked_sub(1)? as usize)?;
+    let state = Arc::make_mut(&mut w.buffers.get_mut(history)?.bytes);
+    state.get_mut(..4)?.copy_from_slice(&distance.to_le_bytes());
+    state.get_mut(4..8)?.copy_from_slice(&0.25f32.to_le_bytes());
+    let data = Arc::make_mut(&mut w.buffers.get_mut(params)?.bytes);
+    data.get_mut(148..224)?.fill(0);
+    for (byte, value) in [(148, 1f32), (152, 0.5), (156, 80.), (160, 1.), (164, 6.), (168, 1. / 60.),
+        (172, 50.), (176, 2.8), (204, 0.125), (212, 0.75), (216, 0.5)]
+    {
+        data[byte..byte + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    if seed == 4 { data[220..224].copy_from_slice(&1u32.to_le_bytes()); }
+    Some(())
+}
+
+// Both horizon-light kernels walk the two directional counts at byte
+// 28 of a segment. Bound the nested loop and give each direction a
+// nonzero length. The occlusion pass also reads a projected depth tile.
+fn vehicle_lights(w: &mut World, occlusion: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let (segments, params, args, camera, view) = (at(1, 0)?, at(1, 1)?, at(1, 2)?, at(1, 4)?, at(0, 40)?);
+    for (index, size) in [(view, 972), (params, 84), (camera, 416)] {
+        Arc::make_mut(&mut w.buffers[index].bytes).get_mut(..size)?.fill(0);
+    }
+    let mut put = |index: usize, byte: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers[index].bytes).get_mut(byte..byte+4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    let samples = if seed & 1 == 0 { 2 } else { 1 };
+    for (i, counts) in [1, 1, 256, 257, 0, 1].into_iter().enumerate() {
+        let x = if i == 1 { 48. } else { 1. + i as f32 };
+        for (j, value) in [x, 2., 3., x + 0.5, 2., 3.].into_iter().enumerate() {
+            put(segments, 32 * i + 4 * j, value.to_bits())?;
+        }
+        put(segments, 32 * i + 24, 0x3800 | samples << 16)?;
+        put(segments, 32 * i + 28, 0x3800 | counts << 16)?;
+    }
+    let near = if seed == 3 { 5. } else { 0. };
+    for (byte, value) in [(52, 1f32), (60, near), (64, 16.), (68, 1.), (72, 0.25), (80, 1.)] {
+        put(params, byte, value.to_bits())?;
+    }
+    put(args, 4, 0)?;
+    put(view, 276, 32)?;
+    put(view, 280, 1f32.to_bits())?;
+    for i in [0, 5, 10, 15, 26, 31] { put(camera, 4 * i, 1f32.to_bits())?; }
+    for i in [16, 21] { put(camera, 4 * i, 0.1f32.to_bits())?; }
+    if occlusion {
+        // Use the first heap image for depth. Pair the same two-sample
+        // segments against full and empty depth, then split at column 12.
+        let index = w.views.get((*w.heap.first()?)?)?.buffer;
+        let buffer = w.buffers.get_mut(index)?;
+        let image = buffer.image.as_mut()?;
+        image.width = 16;
+        image.height = 16;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        let mut bytes = vec![0; 16 * 16 * 16];
+        for (i, texel) in bytes.chunks_exact_mut(16).enumerate() {
+            if seed == 2 || (seed == 3 && i % 16 >= 12) {
+                texel[..4].copy_from_slice(&1f32.to_le_bytes());
+            }
+        }
+        buffer.bytes = Arc::new(bytes);
+    }
+    w.constants.iter_mut().find(|c| c.0 == 2)?.1.get_mut(..2)?.copy_from_slice(&[6, 0]);
+    w.groups = [1; 3];
+    Some(())
+}
+
+// A random meshlet can read vertices that no thread wrote into LDS.
+// Pack two disjoint records while keeping random counts, primitive bits,
+// vertex data, scene parameters and bin counters. Offsets are relative to
+// the end of the header array, in dwords for triangles and u16s for vertices.
+fn terrain_stream(stream: &mut [u8], first: &mut u32) -> Option<()> {
+    const BASE: usize = 12 + 2 * 16;
+    let stream = stream.get_mut(..BASE + 2 * (512 + 256))?;
+    let put = |b: &mut [u8], i: usize, x: u32| b[i..i+4].copy_from_slice(&x.to_le_bytes());
+    *first = 0;
+    put(stream, 0, 2);
+    put(stream, 4, 256);
+    for group in 0..2 {
+        let header = 12 + group * 16;
+        let counts = u32::from_le_bytes(stream[header..header+4].try_into().ok()?) & 0x3fff;
+        let vertices = ((counts & 127) + 1).max(3);
+        put(stream, header, (counts & !127) | (vertices - 1));
+        put(stream, header + 4, group as u32 * (128 | (128 << 16)));
+        for i in 0..=(counts >> 7) as usize {
+            let at = BASE + group * 512 + 4 * i;
+            let mut tri = u32::from_le_bytes(stream[at..at+4].try_into().ok()?);
+            for shift in [0, 7, 14] {
+                let index = ((tri >> shift) & 127) % vertices;
+                tri = (tri & !(127 << shift)) | (index << shift);
+            }
+            put(stream, at, tri);
+        }
+        for i in 0..vertices as usize {
+            let at = BASE + 1024 + group * 256 + i * 2;
+            stream[at+1] = 0;
+        }
+    }
+    Some(())
+}
+
+// Clip one flat patch to 1, 2, 4 or 8 cells per side. The two
+// triangles per cell append independently to a one-based array.
+fn surface_patch(w: &mut World, seed: u32) -> Option<()> {
+    let side = *[1f32, 2., 4., 8.].get(seed.checked_sub(1)? as usize)?;
+    w.groups = [1; 3];
+    for b in &mut w.buffers { Arc::make_mut(&mut b.bytes).fill(0); }
+    let at = |slot, entry: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(entry)?)?)?.buffer)
+    };
+    for entry in [149, 151] {
+        for word in Arc::make_mut(&mut w.buffers[at(0, entry)?].bytes).chunks_exact_mut(4) {
+            word.copy_from_slice(&0.25f32.to_le_bytes());
+        }
+    }
+    let mut put = |entry, offset: usize, value: u32| {
+        let bytes = Arc::make_mut(&mut w.buffers[at(1, entry)?].bytes);
+        bytes.get_mut(offset..offset + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    put(11, 4, 1f32.to_bits())?;
+    for i in [28, 32] { put(2, i, 8f32.to_bits())?; }
+    put(2, 64, 0x0808)?;
+    put(2, 40, 0x0a00_0000)?;
+    put(10, 32, 128)?;
+    for i in [72, 76] { put(10, i, (side - 0.5).to_bits())?; }
+    for i in [92, 108, 124, 140] { put(10, i, 1)?; }
+    for i in [8, 16] { put(8, i, f32::INFINITY.to_bits())?; }
+    Some(())
+}
+
+// One 8x8 patch from a geometry image. Keep a one-tile border for
+// neighbor LOD reads and project each cell onto a 2x2 pixel square.
+fn geometry_image(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+    let (job, viewport, positions, lod, output) = (at(0)?, at(1)?, at(2)?, at(3)?, at(4)?);
+    let (camera, object, index) = (at(5)?, at(6)?, at(7)?);
+    w.groups = [1; 3];
+    let mut put = |i: usize, offset: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers.get_mut(i)?.bytes).get_mut(offset..offset + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    put(job, 0, 8 | (8 << 12))?;
+    put(index, 0, 0)?;
+    for i in 0..16 {
+        let value = if i % 5 == 0 { 1f32 } else { 0. };
+        put(camera, 0x160 + 4 * i, value.to_bits())?;
+        put(object, 4 * i, value.to_bits())?;
+    }
+    put(object, 64, 3)?;
+    for i in [0, 4] {
+        put(object, 80 + i, 32)?;
+        put(viewport, 68 + i, 32f32.to_bits())?;
+    }
+    // The output packs x, y and depth into three adjacent 32x32 planes.
+    for (i, width, height) in [(positions, 32, 32), (lod, 4, 4), (output, 96, 32)] {
+        let buffer = w.buffers.get_mut(i)?;
+        let image = buffer.image.as_mut()?;
+        image.width = width;
+        image.height = height;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = if i == positions { 77 } else { 20 };
+        image.dst_sel = if i == positions { [4, 5, 6, 7] } else { [4, 0, 0, 1] };
+        let stride = if i == positions { 16 } else { 4 };
+        buffer.bytes = Arc::new(vec![0; (width * height) as usize * stride]);
+    }
+    for (i, texel) in Arc::make_mut(&mut w.buffers[positions].bytes).chunks_exact_mut(16).enumerate() {
+        let x = (i % 32) as f32;
+        let y = (i / 32) as f32;
+        let z = match seed {
+            1 => 0.25,
+            2 => 0.5,
+            3 => 0.25 + x / 32.,
+            4 => if x < 12. { -0.5 } else { 0.75 },
+            _ => return None,
+        };
+        let px = if seed == 2 { 12. - x } else { x - 12. };
+        for (word, value) in texel.chunks_exact_mut(4).zip([px / 8., (12. - y) / 8., z, 1.]) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Some(())
+}
+
+// Each lane scans an inclusive rectangle of CPU depth samples. Dividing
+// a positive extent by zero can make the last coordinate UINT_MAX, so
+// the increment wraps before the loop can exit. Preserve the existing
+// zero-numerator controls (the shader uses legacy multiplication).
+fn depth_pyramid(w: &mut World, init: bool, directed: bool) -> Option<()> {
+    let buffer = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let (cpu, sizes, src) = (buffer(0, 0)?, buffer(1, 0)?, buffer(0, 1)?);
+    let image = w.buffers[src].image?;
+    for (axis, extent) in [image.width, image.height].into_iter().enumerate() {
+        let offset = axis * 4;
+        let word = &mut Arc::make_mut(&mut w.buffers[cpu].bytes)[offset..offset + 4];
+        if directed {
+            word.copy_from_slice(&u32::from(extent).to_le_bytes());
+        } else if word == [0; 4] {
+            continue;
+        }
+        // Two 8x8 groups and a 2x source grid. Only the initialization
+        // shaders consume the second pair of dimensions.
+        let size = if axis == 0 { 16u32 } else { 8 };
+        for level in 0..=usize::from(init) {
+            let start = level * 8 + offset;
+            let dst = &mut Arc::make_mut(&mut w.buffers[sizes].bytes)[start..start + 4];
+            if directed || dst == [0; 4] {
+                dst.copy_from_slice(&(size << level).to_le_bytes());
+            }
+        }
+    }
+    Some(())
+}
+
+fn place_buffer_case(w: &mut World, case: BufferCase, seed: u32) -> Option<()> {
+    if let BufferCase::DepthPyramid { init } = case { return depth_pyramid(w, init, seed != 0); }
+    if case == BufferCase::Surface { return surface_patch(w, seed); }
+    if case == BufferCase::GeometryImage { return geometry_image(w, seed); }
+    if case == BufferCase::WaterGenerate { return water_generate(w); }
+    if case == BufferCase::ParticleCollision { return particle_collision(w, seed); }
+    if case == BufferCase::HairVisibility { return hair_visibility(w, seed); }
+    if case == BufferCase::MeshletBatch { return meshlet_batch(w, seed); }
+    if case == BufferCase::AeroWake { return aero_wake(w, seed); }
+    if case == BufferCase::WaterEmit { return water_emit(w, seed); }
+    if let BufferCase::Vegetation { obb } = case { return vegetation(w, obb, seed); }
+    if let BufferCase::Underwater { meshlets } = case { return underwater(w, meshlets, seed); }
+    if let BufferCase::WaterJobs(job) = case { return job.place(w, seed); }
+    if case == BufferCase::HairResolve { return hair_resolve(w, seed); }
+    if let BufferCase::CascadeTile { inputs } = case { return cascade_tile(w, inputs[seed as usize - 1]); }
+    if case == BufferCase::FarScatter { return far_scatter(w, seed); }
+    if let BufferCase::EntityEdge = case { return entity_edge(w, seed); }
+    if let BufferCase::HdrLuminance = case { return hdr_luminance(w, seed); }
+    if let BufferCase::DecodePatches = case { return decode_patches(w, seed); }
+    if let BufferCase::RiverPatches { lanes } = case { return river_patches(w, lanes, seed); }
+    if let BufferCase::WindBoundary { cell } = case { return wind_boundary(w, cell, seed); }
+    if case == BufferCase::Autofocus {
+        // Both lens outputs use fixed addresses. A second group also
+        // races the first group's read of its previous focus state.
+        w.groups = [1; 3];
+        return if seed == 0 { Some(()) } else { autofocus(w, seed) };
+    }
+    if let BufferCase::VehicleLights { occlusion } = case { return vehicle_lights(w, occlusion, seed); }
+    if let BufferCase::GuidePose { slot } = case { return guide_pose(w, slot, seed); }
+    if let BufferCase::Scope { chroma, waveform } = case { return scope_tile(w, chroma, waveform, seed); }
+    if matches!(case, BufferCase::Blendshapes | BufferCase::FlareBins | BufferCase::RemoveTrail) {
+        return index_jobs(w, case, seed);
+    }
+    if case == BufferCase::WeatherTiles { return weather_tiles(w, seed); }
+    if case == BufferCase::TrailIndices { return trail_indices(w, seed); }
+    if let BufferCase::FacingCounts { bounded } = case {
+        return facing_counts(w, bounded, seed);
+    }
+    if case == BufferCase::FoamArgs {
+        let table = w.tables.iter().find(|t| t.slot == 1)?;
+        let view = w.views.get((*table.entries.first()?)?)?;
+        let args = Arc::make_mut(&mut w.buffers[view.buffer].bytes);
+        let count = [0u32, 1024, 2048, 2049].get(seed.checked_sub(1)? as usize)?;
+        args.get_mut(..4)?.copy_from_slice(&count.to_le_bytes());
+        w.groups = [1; 3];
+        return Some(());
+    }
+    if let BufferCase::ShallowWater { output, params } = case {
+        return shallow_water(w, output, params, seed);
+    }
+    if case == BufferCase::FireVolumes { return fire_volumes(w, seed); }
+    if let BufferCase::FireReduce { reverse } = case { return fire_reduce(w, seed, reverse); }
+    if let BufferCase::Compact { counter, reverse } = case {
+        // One group compacts the list in place, 1024 entries at a time.
+        // The vector pass starts at width * height - 1 and scans backwards.
+        w.groups = [1; 3];
+        let table = w.tables.iter().find(|t| t.slot == 1)?;
+        let at = |i: usize| Some(w.views.get((*table.entries.get(i)?)?)?.buffer);
+        let items = at(1 - counter)?;
+        let capacity = if seed == 4 { 2048usize } else { 1024 };
+        let count = if seed == 0 {
+            [0, 1, 127, 256][w.seed.wrapping_sub(1) as usize % 4].min(w.buffers[items].bytes.len() / 4)
+        } else { capacity };
+        let offset = if reverse { 32 } else { 0 };
+        Arc::make_mut(&mut w.buffers[at(counter)?].bytes).get_mut(offset..offset + 4)?
+            .copy_from_slice(&(count as u32).to_le_bytes());
+        if reverse {
+            let dims = Arc::make_mut(&mut w.buffers[at(2)?].bytes);
+            dims.get_mut(8..12)?.copy_from_slice(&32u32.to_le_bytes());
+            dims.get_mut(12..16)?.copy_from_slice(&((capacity / 32) as u32).to_le_bytes());
+        }
+        // Every lane reads, even in a partial block. Pad with the rejection
+        // sentinel. Exercise an empty result, a single active wave and
+        // distinct survivors across waves and across two iterations.
+        let mut list = vec![0xff; capacity * 4];
+        for i in 0..count {
+            let index = if reverse { capacity - 1 - i } else { i };
+            let dst = &mut list[index * 4..index * 4 + 4];
+            match seed {
+                0 => dst.copy_from_slice(&w.buffers[items].bytes[i * 4..i * 4 + 4]),
+                2 if (65..96).contains(&i) => dst.copy_from_slice(&(i as u32).to_le_bytes()),
+                3 if i % 3 == 1 => dst.copy_from_slice(&(i as u32).to_le_bytes()),
+                4 if i % 7 < 2 => dst.copy_from_slice(&(i as u32).to_le_bytes()),
+                _ => {}
+            }
+        }
+        w.buffers[items].bytes = list.into();
+        return Some(());
+    }
+    if case == BufferCase::VertexMoves {
+        let table = w.tables.iter().find(|t| t.slot == 0)?;
+        let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+        let mut put = |entry, index: usize, value: u32| {
+            let bytes = Arc::make_mut(&mut w.buffers[at(entry)?].bytes);
+            bytes.get_mut(4*index..4*index+4)?.copy_from_slice(&value.to_le_bytes());
+            Some(())
+        };
+        // Each band starts with a record count. An unbounded random count
+        // exhausts the interpreter before it reaches the dispatch arguments.
+        // Each of five bands can be empty. The packed
+        // records give the source start and length in bytes one and two.
+        let bands = match seed { 1 => 0, 4 => 2, _ => 1 };
+        for band in 0..bands {
+            put(2, 2*band, 1)?;
+            put(2, 2*band+1, (1 << 16) | (seed & 1))?;
+            put(0, 2*band+1, 0)?;
+        }
+        for i in 2*bands..bands+5 { put(2, i, 0)?; }
+        // Lane 15 reads the first word. Seeds 3 and 4 also activate lane 2.
+        for lane in 0..32 {
+            put(3, 4*lane, 10 + lane as u32)?;
+            put(3, 4*lane+1, u32::from(seed >= 3 && lane % 16 == 2))?;
+            put(1, lane, 100 + lane as u32)?;
+        }
+        for (i, value) in [128, 0, 0, 0, 32, 0].into_iter().enumerate() { put(9, i, value)?; }
+        for i in 0..4 { put(10, i, 0)?; }
+        w.groups = [1; 3];
+        return Some(());
+    }
+    if let BufferCase::ScatterMips { prefilter } = case { return scatter_mips(w, seed, prefilter); }
+    if let BufferCase::ShadowGenerate { hair } = case { return generate_shadow(w, hair, seed); }
+    if let BufferCase::ShadowMask { packed } = case { return shadow_mask(w, packed, seed); }
+    if let BufferCase::ShadowLists { rt } = case { return shadow_lists(w, seed, rt); }
+    if case == BufferCase::DofBoundary { return dof_boundary(w, seed); }
+    if let BufferCase::LightAtlas { trail } = case { return light_atlas(w, seed, trail); }
+    if let BufferCase::ShadowDenoise { packed } = case { return shadow_denoise(w, packed, seed); }
+    if let BufferCase::HistogramMean { weighted } = case { return histogram_mean(w, weighted, seed); }
+    if let BufferCase::Luminance { weighted } = case { return luminance_histogram(w, weighted, seed); }
+    if let BufferCase::DecalTile { resolve } = case { return decal_tile(w, seed, resolve); }
+    if case == BufferCase::DecalHit { return decal_hit(w, seed); }
+    if let BufferCase::Probe(pass) = case { return probe_tile(w, pass, seed); }
+    if let BufferCase::WaterTile { slot, params } = case {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+        let mut side = seed + 1;
+        for entry in 0..params {
+            let image = w.buffers[at(entry)?].image?;
+            side = side.min(image.width).min(image.height);
+        }
+        // Subdivision reads 2x2 children and writes parents in the same
+        // texture. Put the parent square to the right of all children.
+        let parent_x = if params == 1 {
+            let image = w.buffers[at(0)?].image?;
+            side = side.min(image.width / 3).min(image.height / 2);
+            2 * side
+        } else { 0 };
+        if side == 0 { return None; }
+        if slot == 0 {
+            // Histogram cutoff comes from texel zero of the third UAV.
+            Arc::make_mut(&mut w.buffers[at(2)?].bytes).get_mut(..4)?.fill(0);
+        } else if let Some(nodes) = w.tables.iter().find(|t| t.slot == 0)
+            .and_then(|t| t.entries.get(146)).copied().flatten() {
+            // Node zero points to one enclosing node. Index five ends
+            // the linked traversal, including the non-overlap path.
+            let data = Arc::make_mut(&mut w.buffers[w.views[nodes].buffer].bytes);
+            data.get_mut(..1024)?.fill(0);
+            let extent = (side as f32).to_bits();
+            for (i, value) in [(1, 1), (2, 5), (5, extent), (7, extent), (10, side), (11, side),
+                (12, 1f32.to_bits()), (34, 5), (37, extent), (39, extent), (128, 1f32.to_bits()), (129, side)] {
+                data[i*4..i*4+4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let args = Arc::make_mut(&mut w.buffers[at(params)?].bytes);
+        args.get_mut(..84)?.fill(0);
+        for (i, value) in [(1, side), (4, parent_x), (8, side), (9, side), (10, side * side), (14, 1), (15, 1), (20, 1)] {
+            args[i*4..i*4+4].copy_from_slice(&value.to_le_bytes());
+        }
+        w.groups = [1, 1, 1];
+        return Some(());
+    }
+    if let BufferCase::Instances(batch) = case { return instance_batch(w, seed, batch); }
+    if let BufferCase::ParticleTriangle { count_only } = case {
+        return particle_triangle(w, count_only, seed);
+    }
+    let slot = if matches!(case, BufferCase::Relocate { .. } | BufferCase::FreeRequests | BufferCase::Defrag { .. }) { 1 } else { 0 };
+    let table = w.tables.iter().find(|t| t.slot == slot)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    if let BufferCase::Terrain { mesh, params, counter } = case {
+        let meshes = w.tables.iter().find(|t| t.slot == 1)?;
+        let data = w.views.get((*meshes.entries.get(mesh)?)?)?.buffer;
+        let stream = Arc::make_mut(&mut w.buffers[data].bytes);
+        // Cascade draws with one fewer root view put these constants
+        // in slot 3. The other layouts use slot 4.
+        let constants_slot = if w.constants.iter().any(|c| c.0 == 4) { 4 } else { 3 };
+        if seed == 0 {
+            let constants = &mut w.constants.iter_mut().find(|(slot, _)| *slot == constants_slot)?.1;
+            return terrain_stream(stream, constants.get_mut(1)?);
+        }
+        // One primitive with distinct 7-bit local indices. Write all
+        // 128 vertices to LDS before the triangle reads any of them.
+        // The second set crosses both 32- and 64-lane boundaries.
+        let tri = if seed <= 4 {
+            ((seed + 1) << 7) | ((seed + 2) << 14)
+        } else {
+            let (a, b) = if seed % 2 == 1 { (31, 64) } else { (64, 31) };
+            a | (b << 7) | (127 << 14)
+        };
+        for (i, value) in [1u32, 1, 0, 127, 0, 0, 0, tri].into_iter().enumerate() {
+            stream.get_mut(i * 4..i * 4 + 4)?.copy_from_slice(&value.to_le_bytes());
+        }
+        for i in 0..128 {
+            stream.get_mut(32 + 2 * i..34 + 2 * i)?.copy_from_slice(&(i as u16).to_le_bytes());
+        }
+        // Neutral clipping planes, unit tessellation limit, first
+        // meshlet and batch, 64 slots in each of the three bins.
+        let scene = Arc::make_mut(&mut w.buffers[at(params)?].bytes);
+        scene.get_mut(..256)?.fill(0);
+        if params != 191 {
+            scene.get_mut(0x37c..0x380)?.copy_from_slice(&1f32.to_le_bytes());
+        }
+        for &index in table.entries.iter().flatten() {
+            let view = w.views.get(index)?;
+            if view.kind == Kind::Raw && !view.uav {
+                Arc::make_mut(&mut w.buffers[view.buffer].bytes).fill(0);
+            }
+        }
+        Arc::make_mut(&mut w.buffers[at(counter)?].bytes).fill(0);
+        let constants = &mut w.constants.iter_mut().find(|(slot, _)| *slot == constants_slot)?.1;
+        constants.get_mut(..2)?.copy_from_slice(&[(6 << 14) | (6 << 20) | (6 << 26), 0]);
+        w.groups = [1, 1, 1];
+        return Some(());
+    }
+    if case == BufferCase::SparseEncode {
+        // Zero both output offsets. A radius of one around a moving
+        // center limits the LDS append to a single wave.
+        for entry in [1, 2, 4] {
+            let bytes = Arc::make_mut(&mut w.buffers[at(entry)?].bytes);
+            bytes.fill(0);
+            if entry == 4 { *bytes.first_mut()? = 1; }
+        }
+        let args = Arc::make_mut(&mut w.buffers[at(6)?].bytes);
+        for (i, x) in [(seed - 1) as f32 / 256.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0].into_iter().enumerate() {
+            args.get_mut(i * 4..i * 4 + 4)?.copy_from_slice(&x.to_le_bytes());
+        }
+        w.groups = [1, 1, 1];
+        return Some(());
+    }
+    let (first, second) = (at(0)?, at(1)?);
+    let source = w.buffers[first].image;
+    let mut store = |index: usize, word: usize, value: u32| {
+        Arc::make_mut(&mut w.buffers[index].bytes).get_mut(word * 4..word * 4 + 4)?.copy_from_slice(&value.to_le_bytes());
+        Some(())
+    };
+    match case {
+        BufferCase::DepthPyramid { .. } | BufferCase::Surface | BufferCase::GeometryImage | BufferCase::WaterGenerate | BufferCase::ParticleCollision | BufferCase::HairVisibility | BufferCase::MeshletBatch | BufferCase::AeroWake | BufferCase::WaterEmit | BufferCase::Vegetation { .. } | BufferCase::Underwater { .. } | BufferCase::WaterJobs(_) | BufferCase::HairResolve | BufferCase::CascadeTile { .. } | BufferCase::EntityEdge | BufferCase::HdrLuminance | BufferCase::DecodePatches | BufferCase::FarScatter | BufferCase::RiverPatches { .. } | BufferCase::WindBoundary { .. } | BufferCase::Autofocus | BufferCase::VehicleLights { .. } | BufferCase::GuidePose { .. } | BufferCase::Scope { .. } | BufferCase::Blendshapes | BufferCase::FlareBins | BufferCase::RemoveTrail | BufferCase::WeatherTiles | BufferCase::TrailIndices | BufferCase::FacingCounts { .. } | BufferCase::FoamArgs | BufferCase::ShallowWater { .. } | BufferCase::FireVolumes | BufferCase::FireReduce { .. } | BufferCase::Compact { .. } | BufferCase::VertexMoves | BufferCase::ScatterMips { .. } | BufferCase::ShadowGenerate { .. } | BufferCase::ShadowMask { .. } | BufferCase::ShadowLists { .. } | BufferCase::DofBoundary | BufferCase::LightAtlas { .. } | BufferCase::ShadowDenoise { .. } | BufferCase::Luminance { .. } | BufferCase::HistogramMean { .. } | BufferCase::DecalTile { .. } | BufferCase::DecalHit | BufferCase::Probe(_) | BufferCase::WaterTile { .. } | BufferCase::Instances(_) | BufferCase::Terrain { .. } | BufferCase::ParticleTriangle { .. } | BufferCase::SparseEncode => unreachable!(),
+        BufferCase::Matrix(op) => {
+            // Graph ops use half4 matrix rows and either scalar or packed vectors.
+            // The vector kernels add the previous result only when block > 0.
+            // Exercise the tail beyond element 256 with all three views large
+            // enough for the longest matrix, including scalar half views.
+            let tail = op == GraphOp::Vector && seed > 4;
+            let rows = 256 + 4 * seed.saturating_sub(4);
+            let side = seed * 8;
+            let args = at(3)?;
+            let values = match op {
+                GraphOp::Broadcast => [0, 0, 0, side, 4, 1, 0, 0],
+                GraphOp::Vector if tail => [0, 0, 0, 0, 1, rows, 8, 1],
+                _ => [0, 0, 0, 0, side, side, side, 0],
+            };
+            for (i, value) in values.into_iter().enumerate() { store(args, i, value)?; }
+            for (j, index) in [first, second, at(2)?].into_iter().enumerate() {
+                let bytes = Arc::make_mut(&mut w.buffers[index].bytes);
+                if tail { bytes.resize(rows as usize * 8 * 2, 0); }
+                for (i, half) in bytes.chunks_exact_mut(2).enumerate() {
+                    let n = (i * 137 + j * 59 + seed as usize) as u16;
+                    half.copy_from_slice(&(0x3000 | (n & 0x07ff) | ((n & 8) << 12)).to_le_bytes());
+                }
+            }
+            w.groups = [1, 1, 1];
+        }
+        BufferCase::SparseClear => {
+            // Each of the 8x8 lanes clears a square of side (size >> 3).
+            store(second, 2, seed * 8)?;
+            w.groups = [1, 1, 1];
+        }
+        BufferCase::SparseDecode => {
+            // First texel counts the records. Pack distinct x/y and
+            // nonzero 12-bit values into the following texels.
+            let args = at(2)?;
+            let image = source?;
+            let &(_, _, channels, 4, Channel::Uint) = IMAGE_FORMATS.iter().find(|f| f.0 == image.format)? else { return None };
+            let count = seed.min(image.width.checked_sub(1)?);
+            store(first, 0, count)?;
+            for i in 0..count {
+                store(first, (i + 1) as usize * usize::from(channels), (i << 22) | ((3 - i) << 12) | ((i + 1) * 900))?;
+            }
+            for (i, x) in [0, 0, 4, 1f32.to_bits(), 0.5f32.to_bits()].into_iter().enumerate() {
+                store(args, i, x)?;
+            }
+            w.groups = [1, 1, 1];
+        }
+        BufferCase::Allocation => {
+            // PostAllocateValidation copies a footer back to the header.
+            // The low 24 bits give its length in units of 1 << shift.
+            let shift = seed + 1;
+            let header = 16;
+            let units = 3 * seed;
+            let footer = 256 + header + (units << shift);
+            store(second, 3, shift)?;
+            store(second, 5, header)?;
+            store(second, 7, footer)?;
+            store(first, footer as usize / 4, 0x8200_0000 | units)?;
+            w.groups = [1, 1, 1];
+        }
+        BufferCase::FreeRequests => {
+            // Four blocks per page, each with a 16-byte header and footer
+            // around two 16-byte payload units. A set high bit means occupied.
+            let params = at(2)?;
+            let pages = 1usize << seed.saturating_sub(1);
+            for (word, value) in [(3, 4), (4, 2), (5, 16), (6, 256), (9, pages as u32), (10, 256)] {
+                store(params, word, value)?;
+            }
+            for page in 0..pages {
+                let base = 256 + 256 * page;
+                // The ordinary case has no pending free request.
+                store(second, page, if seed == 0 { u32::MAX } else { base as u32 })?;
+                for block in 0..4 {
+                    let free = (seed != 0 && block < 2) || seed == 4 || (seed == 3 && block == 3);
+                    let header = if free { 2 } else { 0x8000_0002 };
+                    let start = base / 4 + 16 * block;
+                    store(first, start, header)?;
+                    store(first, start + 12, header)?;
+                }
+            }
+            w.groups = [1; 3];
+        }
+        BufferCase::Defrag { trail } => {
+            // The free list points to footers, the live list to headers.
+            // Keep both payloads 64-byte aligned. Leave 64 bytes free
+            // or, on ordinary seeds, offer a block too small to use.
+            let params = at(if trail { 6 } else { 5 })?;
+            let heap = at(2)?;
+            let buckets = at(3)?;
+            let units = [4u32, 4, 16, 64, 84][seed as usize];
+            for (word, value) in [(3, 4), (4, 2), (5, 16), (6, 0), (8, 16), (9, 16), (10, 1024)] {
+                store(params, word, value)?;
+            }
+            store(first, 16, 1)?;
+            let available = if seed == 0 { 2 } else { units + 4 };
+            store(first, 0, 4032)?;
+            store(second, 0, 8240)?;
+            store(heap, 4032 / 4, available)?;
+            store(heap, 4032 / 4 - (available as usize + 1) * 4, available)?;
+            for offset in [0, (units as usize + 1) * 4] {
+                store(heap, 8240 / 4 + offset, 0x8000_0000 | units)?;
+                store(heap, 8240 / 4 + offset + 1, seed.max(1) * 4)?;
+            }
+            for i in 0..16 { store(buckets, i, u32::MAX)?; }
+            w.groups = [1; 3];
+        }
+        BufferCase::Relocate { constants } => {
+            // One disjoint move. Each payload starts after a 16-byte header
+            // with a length in 16-byte units and a reference to its owner.
+            let params = at(constants)?;
+            let moves = at(3)?;
+            let (src, dst) = (8192usize, 1024usize);
+            let units = [1, 17, 64, 81][seed as usize - 1];
+            for (word, value) in [(3, 4), (5, 16), (6, 0), (9, 16), (10, 1024)] {
+                store(params, word, value)?;
+            }
+            store(moves, 0, src as u32)?;
+            store(moves, 1, dst as u32)?;
+            store(first, src / 4 - 4, 0x8000_0000 | units)?;
+            store(first, src / 4 - 3, seed * 4)?;
+            store(first, src / 4 + units as usize * 4, 0x8000_0000 | units)?;
+            store(first, dst / 4 - 4, units)?;
+            for bucket in 0..16 { store(second, bucket, u32::MAX)?; }
+            w.groups = [1, 1, 1];
+        }
+        BufferCase::MeshletCount => {
+            // Only negative entries contribute to the batch total. Exercise
+            // both signs across a wave boundary, with distinct counter slots.
+            let records = at(2)?;
+            let count = [1, 32, 65, 127][seed as usize - 1];
+            let constants = &mut w.constants.iter_mut().find(|(slot, _)| *slot == 1)?.1;
+            constants.get_mut(..4)?.copy_from_slice(&[count, 2, 3, 16]);
+            store(second, 2, 0)?;
+            store(second, 3, 0)?;
+            for i in 0..count as usize {
+                store(first, i, if i % 3 == 1 { i as u32 } else { u32::MAX })?;
+                store(records, i * 4, 1 + i as u32)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn foliage_fire_draws(tag: Option<u64>) -> &'static [u64] {
+    match tag {
+        // PropFoliageDeferred fire, color and depth-only variants.
+        Some(0xe7918f4a03febd68 | 0x9b210c0d03ff4bff | 0xf16d42d703fff122 | 0x5fab7ca403ffc7c9) => &[5, 27],
+        Some(0x3bf09deb03ff3779 | 0x5b6ed84e03ff7d13) => &[25, 26],
+        Some(0xc1a22aaf03ff45cb | 0xb205baeb03feb97f | 0x9c49f50603ff7360 | 0x13f4072203fec19b
+            | 0x7c6b27b103ff3986 | 0x4f5e815b03fee913 | 0xed1cf9b003fefda6 | 0x7058753803ff6384
+            | 0x8439aec703ffbb83 | 0xe9b3944e03ff1b9b) => &[20, 29],
+        _ => &[],
+    }
+}
+
+// BakeDecorations reads a 304-byte record array via scalar loads. Its
+// unbounded scalar offset would reserve 16 MiB per draw. Identify the
+// control words and per-record fields together for the two layouts.
+fn decoration_records(shape: &Shape, entry: u32) -> bool {
+    let controls = match entry {
+        0 => 3,
+        1 => 6,
+        _ => return false,
+    };
+    let view = |byte| Word::View { place: Place::Table { slot: 1, entry: controls }, byte };
+    let place = Place::Table { slot: 1, entry };
+    shape.scalar_reach.as_slice() == [(place, u32::MAX)]
+        && shape.words.contains(&(view(120), Class::Offset))
+        && shape.words.contains(&(view(124), Class::Count))
+        && [4, 80, 96, 100, 116, 136].into_iter().all(|byte| shape.words.contains(&(Word::Field { place, byte }, Class::Count)))
+}
+
+// VfxVBuffer variants with 16 MiB scalar-load views. Across draws 1..4
+// the high water marks were 7684, 15884 and 6296 bytes for entries 14, 25
+// and 54 respectively. The matching entry 71 was never read.
+fn vfx_record_table(tag: u64, entry: u32, stride: u32) -> bool {
+    match (entry, stride) {
+        (14, 32) => matches!(tag,
+            0x08f1a4b003fe55bc | 0x0acec56003ffa359 | 0x11f0e7c903ff173e | 0x1fbaf8c903febd31
+            | 0x2044eb2b03ff6d02 | 0x216f7d9903ff4f82 | 0x2912be6803ffb155 | 0x29df5a7703fe4952
+            | 0x302c78ab03ff4b09 | 0x32004f6703ffd1fe | 0x3464dfec03fe4744 | 0x3611b87e03fe4d6f
+            | 0x4c141c6803fe2521 | 0x5368a20b03ffa59b | 0x5708a8fc03fe11d2 | 0x5cb8befb03fe657a
+            | 0x616aa60103fe3b3f | 0x6397b2a103ffeb9d | 0x6e1db5d803ff3df8 | 0x7a6e9c5f03fecf15
+            | 0x7d5ee8cd03fe931a | 0x8186a6c703ffffd5 | 0x86dee3be03ff61fe | 0x8cd20a7003fe692f
+            | 0x902f18cf03ff2334 | 0x90c66ea003ffd9e2 | 0x944f8c6803fe138b | 0x9f11cef703fe9b70
+            | 0xa1a9f4aa03fe1f83 | 0xa45348ea03ff7526 | 0xa7d6859203feb541 | 0xaa60c55203ffa193
+            | 0xabeb7e0403ff5fe9 | 0xadc2b0fc03ffa59b | 0xae00332603ff8794 | 0xb1f85a5c03fe37f6
+            | 0xbce9260003fe3f8e | 0xcb931e6a03febbcf | 0xce265b1703ff4962 | 0xd768fe1c03ffe12a
+            | 0xe80da72803ff43bf | 0xebb05ae903fecf94 | 0xf348d4fd03feb5c2 | 0xf9abc25e03ff7b42
+            | 0xfdd54da303fe7de8),
+        (25, 76) | (71, 84) => matches!(tag,
+            0x08d712d603ffc540 | 0x226a53f703fe7504 | 0x27230eb803ff8929 | 0x468d409a03fe39ef
+            | 0x4b2d585003ff5b61 | 0x56f1f5b803fe5136 | 0x68dc77d503fec175 | 0x6aebab4103fe970a
+            | 0x78d951d303ff1312 | 0x7c96d06a03fff1f7 | 0x7e77b64d03ffb35b | 0x7f3a767203ffcda3
+            | 0x8094ee3b03fe2541 | 0x97d5334603ff5fb2 | 0xe7e8276d03ff6122 | 0xfce9569003feb5fe),
+        (54, 28) => tag == 0x331b2d4303fef3bc,
+        _ => false,
+    }
+}
+
+// TurbulentDisplace looks up gradients in three 256-word bands.
+// Limit only the fixed test draws. Retain a full page of the table.
+fn displacement_table(code: &[u8], seed: u64) -> bool {
+    (1..=4).contains(&seed) && matches!(
+        code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        Some(0x10bb778f03fec161 | 0x13fd99c703ff2fa9 | 0x2171029603fedb95 | 0x24f3d27f03feb982
+            | 0x280e678603fe2162 | 0x2d40306b03fe3f02 | 0x4197f41a03fecf0f | 0x637be4ec03ff712c
+            | 0x6e9d87b703ff37a3 | 0x6f98406603fef751 | 0x71e28c0e03ffcd86 | 0x7691855c03fe134f
+            | 0x7c3e283303fe69cf | 0x821f2f2803ff63f1 | 0x9e1375bf03ff0763 | 0x9e23d5d703fe8106
+            | 0x9f9bb30003fe873f | 0xa10bf7b003fea569 | 0xa60fd0b903ff27a9 | 0xaa645b5003fea704
+            | 0xaf5afe2603feb1c9 | 0xc51fb96c03fed940 | 0xd8302c0703ff4db5 | 0xe029a3c203fe1baa
+            | 0xe5626a7a03ff5da8 | 0xecd12c6d03ff0144 | 0xf749f9ab03fe699c | 0xfca0871803fe4d81)
+    )
+}
+
+// Fixed batch culling reads through byte 3,516 of the 48-byte table.
+// The three read-only imposter shaders use ordinary seeds only.
+fn fixed_instance_inputs(code: &[u8], shape: &Shape, seed: u64) -> bool {
+    if matches!(code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        Some(0xa850f5ab03fffbb0 | 0x29aed52203ff8ba6 | 0x67893dc003feb973))
+    {
+        return (1..=16).contains(&seed);
+    }
+    (1..=4).contains(&(seed & !BUFFER_CASE))
+        && matches!(buffer_case(code, shape), Some(BufferCase::Instances(_)))
+}
+
+// Fixed compute inputs only. The decal resolve reads through byte
+// 27,608 of its 420-byte records. Keep at least 256 complete records.
+fn compute_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    let base = seed & !BUFFER_CASE;
+    if !(1..=12).contains(&base) {
+        return None;
+    }
+    let traced = match (tag, slot, entry, stride) {
+        // Ordinary inputs 1–12 only. The four emitter variants read
+        // through byte 342,320 of the 1,420-byte records.
+        (0xcbae6a4a03fe139f | 0xa7ccf86b03ff17f0 | 0x9d281bcd03fe594c | 0x7ad729ed03fe0530, _, _, _) =>
+            seed == base && matches!((slot, entry, stride), (0, 32, 60) | (0, 83, 144) | (1, 6, 1420)),
+        (0xa36219d603feddf4 | 0xf3131afb03fe1164, 0, 0, 16)
+        | (0x0042091303fe05e0, 0, 18, 176)
+        | (0x0042091303fe05e0 | 0x119bc87403ff3bf8 | 0x22cf51e103fe7125 | 0x88fe46b403ff6746, 0, 21, 336)
+        | (0x2046ce9903ff8963 | 0xe3ed5e5a03ffa31c, 1, 0, 44) => seed == base,
+        (0x89b452f203fefd3e | 0x9ab2468a03fe2726, _, _, _) =>
+            seed == base && matches!((slot, entry, stride), (0, 9, 2044) | (0, 10, 2048) | (1, 1, 8) | (1, 3, 16)),
+        (0xb8753e9303fedbb5, 0, _, _) =>
+            seed == base && matches!((entry, stride), (0, 136) | (22, 2044) | (24, 2048) | (27, 512)),
+        // Hair resolve reaches byte 2,580,796 of the material table
+        // and byte 5,864 of the tile list. Keep both full records.
+        (0x9c4adcb503ffd5f4, 0, 21, 336) if seed == base => return Some(8192 * 336),
+        (0x9c4adcb503ffd5f4, 1, 1, 4) if seed == base => return Some(2048 * 4),
+        (0x9c4adcb503ffd5f4, 0, _, _) => seed == base && matches!((entry, stride),
+            (0, 416) | (9, 420) | (11, 2044) | (13, 2048) | (18, 176) | (23, 1472) | (25, 48)),
+        (0x1c97506d03fe7390, _, _, _) =>
+            seed <= 4 && matches!((slot, entry, stride),
+                (0, 6, 680) | (0, 8 | 16, 60) | (0, 12, 2048) | (0, 14, 176) | (0, 22, 144) | (1, 0, 80)),
+        // Dynamic model emission adds two groups of four directed cases.
+        (0x2b01a64e03ff8be6 | 0x4b0a5f3303ff7b51 | 0xbda469b103ffa5a1 | 0x3b4ebe3d03fe65ca
+            | 0xf55ded2b03fec760 | 0x1a48830303ffdb4f, _, _, _) =>
+            (seed <= 4 || (seed != base && base <= 8))
+                && matches!((slot, entry, stride), (0, 47, 4) | (1, 3, 164) | (1, 9, 1420)),
+        (0x86d021ca03fef9cc | 0xfd35281603fea19e, 1, _, _) =>
+            (seed <= 4 || (seed != base && base <= 8)) && matches!((entry, stride), (1, 164) | (3, 1420)),
+        (0x43e2b9e403ff2d2e, 1, 3, 164) | (0x43e2b9e403ff2d2e, 1, 9, 1420) => seed <= 4,
+        (0x5f802e7403fe9bfa | 0x95761b2303ffe96b, _, _, _) =>
+            seed <= 4 && matches!((slot, entry, stride), (0, 40, 1472) | (1, 1, 284)),
+        // The sprite light atlas also has four directed buffer cases.
+        (0x00e387bf03ff1b2a, 0, entry, stride) =>
+            (seed <= 8 || base <= 4) && matches!((entry, stride),
+                (0, 136) | (15, 8) | (48, 2044) | (53, 2048) | (60, 512)),
+        // Water transmission uses fixed offsets in the two view records.
+        (0x23fe8b3303fe11f7 | 0xab931a8e03ff9f8c | 0xd43ba37c03ffbb03, 0, entry, stride) =>
+            seed <= 8 && matches!((entry, stride),
+                (0, 136) | (4, 8) | (12, 2044) | (15, 2048) | (16, 512) | (18, 16)),
+        (0xd4feda9f03fe9760 | 0xc9a51ed603fe9709, 1, 1, 8)
+        | (0x722f7e8603fea5fc | 0x7663f1a903ff8b6e, 0, 40, 1472)
+        | (0x8bf1b4c903fff73f | 0x7663f1a903ff8b6e, 0, 23, 2048)
+        | (0x7663f1a903ff8b6e, 0, 17, 420)
+        | (0x7663f1a903ff8b6e, 0, 24, 32) => base <= 4,
+        (0xf8a5421603fe7bc1, 1, 1, 8)
+        | (0xf8a5421603fe7bc1, 0, 9, 2044)
+        | (0xf8a5421603fe7bc1, 0, 10, 2048)
+        | (0x6444243403fe8f76 | 0x764d008703fe3dcb, 1, 0, 44) => seed == base,
+        _ => false,
+    };
+    traced.then(|| (stride * ELEMENTS).max(4096).next_multiple_of(stride) as usize)
+}
+
+// Match the entire layout so that another material using the same
+// entry numbers cannot accidentally inherit these record bounds.
+fn large_tables<const N: usize>(shape: &Shape, views: &[(u8, u32, u32); N]) -> Option<[bool; N]> {
+    let mut seen = [false; N];
+    for e in &shape.entries {
+        let Kind::Structured(bytes) = e.kind else { continue };
+        if e.uav { continue; }
+        let reach = shape.scalar_reach.iter().find(|r| r.0 == e.place).map_or(0, |r| r.1);
+        if bytes.saturating_mul(reach) < 500_000 { continue; }
+        let Place::Table { slot, entry } = e.place else { return None };
+        let index = views.iter().position(|&v| v == (slot, entry, bytes))?;
+        seen[index] = true;
+    }
+    Some(seen)
+}
+
+// Cascade shadow inputs 1-4 reach byte 2,704,064 on the 48-byte
+// fire table. Other measured tables use only the first 256 records.
+fn cascade_shadow_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !(1..=4).contains(&seed) { return None; }
+    let count = match (entry, stride) {
+        (13, 48) => 65536,
+        (8, 72) | (10, 32) | (21, 12) | (22, 8) | (27, 60) | (28, 64)
+        | (31, 172) | (32, 2044) | (36, 2048) | (44, 20) | (52, 1580) | (59, 48) => ELEMENTS,
+        _ => return None,
+    };
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    matches!(tag,
+        0x02ea2ede03ff119c | 0x065799b303fe1116 | 0x0c1bda5a03ffb3c6 | 0x128121bf03ff85dc
+        | 0x14a9188103feb341 | 0x274b202f03fe712e | 0x286d1ec703ff1fe0 | 0x2b81fad403ff8d10
+        | 0x2c3c8f5f03ff77d2 | 0x30e5c3a803fe1fc8 | 0x3361538203ff59a3 | 0x3597649503ff770f
+        | 0x39d604f003fff5f6 | 0x3e2691e403fef1a5 | 0x427a693103fe89b9 | 0x4337521603ff1132
+        | 0x485184fd03ffb789 | 0x49a9bdce03ff0b0f | 0x5065c2e703fe41ad | 0x5ac3f38203ff3369
+        | 0x5f88086003fec1c3 | 0x695fde9d03ffe18d | 0x6e744ce903ffe9c7 | 0x757c0a5203ffabc4
+        | 0x7870b88403ffed63 | 0x791620ea03ff6536 | 0x7a6696a803ffe38c | 0x8371c17303ff97aa
+        | 0x83878bdf03fe8305 | 0x861e2ffd03fff3e1 | 0x888b2c3103fee5b4 | 0x8a4f8f0903ff61a7
+        | 0x8e7f80b503ffa583 | 0x90cfe42603fe933b | 0x928723d303ff693c | 0x96665b7803ffd996
+        | 0x970005e303fe5b9f | 0x970ab59e03feaf13 | 0x99d29b0803fe4587 | 0x9ad20df903fe9752
+        | 0x9c57d1e703fecf64 | 0xa78d63f503ff9bcd | 0xaa8456e603fff918 | 0xbbed48bc03fe932b
+        | 0xbd34ddbf03fe897d | 0xbd8d177603fe7796 | 0xc0a6560803febf41 | 0xc8b232a303ff4514
+        | 0xd447cd5503fe7546 | 0xd7c7ae4003fea9aa | 0xd88a825803ffa7ab | 0xe51666e903ffa993
+        | 0xe643a4b203ff91cb | 0xe695049503ffa341 | 0xe8bb89f903ffe3b5 | 0xede82e8303ffe592
+        | 0xeed4883f03ffc344 | 0xf1b6bb7303ff1fda | 0xf60bf8ed03ffe971 | 0xf967773e03ffd505
+        | 0xfa8c853203ffb1fa | 0xfae47f4b03fef944 | 0xfe3d90e503fed502
+    ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// These livery draws use at most the first 256 records, including
+// the 1,580-byte table (last read ends at 380,160) and both tables
+// of 64-byte records (15,544). Keep the full range on other seeds.
+fn livery_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !matches!(seed, 1..=4) { return None; }
+    match (slot, entry, stride) {
+        (0, 14, 32) | (0, 30, 12) | (0, 50, 2044) | (0, 55, 2048) | (0, 68, 8)
+        | (0, 80, 1580) | (0, 89, 48) | (1, 5 | 6, 64) | (1, 9 | 10, 48) => {}
+        _ => return None,
+    }
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().unwrap());
+    matches!(tag,
+        0x0163d3f503fe9101 | 0x07fdde4d03fe7b6f | 0x0a4ff18603ff55e9 | 0x188d8f7203ffa5ef
+        | 0x20ad20aa03fe2774 | 0x2a1c2c3603ff5fe7 | 0x2ed9781403fe3715 | 0x3367c93c03fe97cf
+        | 0x33a1456103fedfe8 | 0x354bff9a03ff1da7 | 0x3ad6ae5303ff4988 | 0x3d9aa8ad03febbd0
+        | 0x411918e603ff9b65 | 0x41560cd803fe0d6c | 0x4fa538e403ffe95a | 0x5863038d03ff6188
+        | 0x5b92024903fe8d18 | 0x5f3ccdb203ff234b | 0x61484b6403ffe95a | 0x6b400d9b03fe0bca
+        | 0x6c8496cd03ff7f0c | 0x7148bdb603ff4b39 | 0x7f83879e03fe6d49 | 0x810ecf9603fee5ca
+        | 0x83919f2a03ff4d1f | 0x899cdb6c03febbce | 0x8d33e61803ff0916 | 0x94c6a2fe03ff7b7c
+        | 0xa352966503fe031d | 0xb5406b2803febd5a | 0xbcd21d5403ff534c | 0xbe58dbd703ffb7ac
+        | 0xc6a6607903fec9f7 | 0xdc69257203ffa3b9 | 0xded6eea703feabea | 0xeb99e62b03fe7141
+        | 0xf08706bd03ffcf17 | 0xf3be9f3c03ffe560 | 0xf3ed2fd203fe81a1 | 0xf8e8084b03fea314
+        | 0xfaf972c303fe2900 | 0xfb50941b03fe79cf
+    ).then(|| (stride * ELEMENTS.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// These particle draws discard most fragments. The traced surviving
+// draws still read through byte 101,967 of the 512-byte record table.
+fn particle_draw(code: &[u8], seed: u64) -> bool {
+    let Some(bytes) = code.get(16..24) else { return false };
+    let draw = seed & !OTHER_SHADOW_VIEW;
+    match u64::from_le_bytes(bytes.try_into().unwrap()) {
+        0x053d6c7d03fe3da7 | 0x0d6a071803ffd98e | 0x10c3cd3c03ff0758
+        | 0x3ec72ab903ff61e2 | 0x52dae6c603feddaa | 0x5b31544403fead21
+        | 0x9d4d723003fec585 | 0xcfb4b96403ff817a | 0xf57a5a3903ffc9b3
+        | 0x395925e703fe91a5 | 0x4bb5367b03ff1b02 | 0xc64468f203ffb571 => matches!(draw, 1..=12),
+        0x1acb272c03fe81a3 | 0x36019e0103ff01f5 | 0x7847fe7e03ff99b7
+        | 0x797b1dcf03ff0969 | 0x7deb8e9c03ff4d0c | 0xd4068d3803fe3f7e
+        | 0xee5feb3f03fe0142 => matches!(draw, 1..=24),
+        // These are the two extra color draws added by test_seeds.
+        0x158c01a203fe9147 => matches!(draw, 1..=24 | 51 | 62),
+        _ => false,
+    }
+}
+
+fn particle_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !particle_draw(code, seed) { return None; }
+    match (entry, stride) {
+        (0, 136) | (15, 8) | (48, 2044) | (53, 2048) | (60, 512) =>
+            Some((stride * ELEMENTS.max(4096u32.div_ceil(stride))) as usize),
+        _ => None,
+    }
+}
+
+// Only shrink read-only arrays on pedestrian draws with traced accesses.
+// Visible retries and other shadow views have their own seed bits.
+fn pedestrian_draw(code: &[u8], seed: u64) -> bool {
+    let traced = matches!(seed, 1..=4) || matches!(seed ^ VISIBLE_MASK, 1..=4)
+        || matches!(seed ^ OTHER_SHADOW_VIEW, 2 | VISIBLE_QUAD);
+    if !traced { return false; }
+    let Some(bytes) = code.get(16..24) else { return false };
+    let tag = u64::from_le_bytes(bytes.try_into().unwrap());
+    matches!(tag,
+        0x000af2dc03fe6705 | 0x0365521c03ffa5bd | 0x04d975d403ffa106 | 0x04e647c203ff4f96
+        | 0x0548a3d703ff1398 | 0x0704743903fe97c1 | 0x071c57b703ffbb59 | 0x1160040303fe230b
+        | 0x139b708003fecf4a | 0x15a06bca03ffc100 | 0x18c31c1e03fe79ef | 0x1945e2f803fe0771
+        | 0x1a4d0c3003fe8dab | 0x1b60272003ff5bf8 | 0x1bdc7c8703ffd141 | 0x1c81b42603fe5918
+        | 0x1e6fe66b03fe8bc6 | 0x206b31cf03ff37ad | 0x21e4855d03fe1981 | 0x237f0a7803ff415d
+        | 0x2413a49003fea3b4 | 0x2542720003ffef51 | 0x2902bf9c03ff137a | 0x2a6aaad803fec75d
+        | 0x2b7b89c603fee347 | 0x2bdc54c803ffabea | 0x2d1ce5b103fecdc1 | 0x2d43c2d203ff9528
+        | 0x2d8c890803ff8ba5 | 0x2e42a11303ffc5e9 | 0x3110396703ff41db | 0x3119842903ffa76f
+        | 0x31d1630c03fe85db | 0x32a9231e03ffbd76 | 0x360342cc03fe9dc9 | 0x38a2c77a03ff57b3
+        | 0x39621c8603feb511 | 0x3999a65f03fed19b | 0x3b62169503ff01ab | 0x3baf208203febb0c
+        | 0x3ccada5403fe75d5 | 0x401bca1203feafab | 0x41c5bda603fe9bba | 0x44cfa63103fe637a
+        | 0x45506e2a03feb59e | 0x45d3149303ff2551 | 0x4b7ba8fa03ff0d3d | 0x4b81762303fe2d36
+        | 0x4cdb71a803fedbc2 | 0x50bae85703fe5d51 | 0x534ccb5f03fe83fc | 0x55c4351203ff59b7
+        | 0x5896742803fe17a9 | 0x5eb4586903ff8df9 | 0x61594e3803ff156e | 0x63ec536503ff259b
+        | 0x6a04ee8d03ffadea | 0x6a34968d03fe5b2d | 0x6ae2c42b03ffb512 | 0x6b78e91003ffc1c5
+        | 0x6c6ddbff03feb99c | 0x6c90301503fe5b30 | 0x6cc7823703ff8da1 | 0x6d13b0cf03ff5d68
+        | 0x6d5996e903ff897f | 0x6f32f8be03fe890c | 0x6f6f737f03ff07a6 | 0x71136b9103ff8bb4
+        | 0x73a21b1303fe7506 | 0x7490c0a103fe9bc8 | 0x75e1468703ff3591 | 0x7644de5e03fe3fd5
+        | 0x7c81953d03ff99a4 | 0x7df7937c03ffa72c | 0x80943c9703fe395d | 0x816dc36503ff59a8
+        | 0x828d7beb03fef33c | 0x830fc5ba03ffe7b7 | 0x84016f8703fee1e1 | 0x848e71fe03fea59c
+        | 0x8529934f03ffbbf3 | 0x8850add803feff52 | 0x8935eff403ffdfde | 0x8a30f61f03fe933e
+        | 0x8c4dcac203fe73bd | 0x8fd3878a03ff9146 | 0x90c1f57303ffc1a3 | 0x919c281e03ff47ca
+        | 0x9243692c03fff788 | 0x94e887f003ffb7fc | 0x95d8527703ffe935 | 0x9ebcca0003ff65bd
+        | 0xa397c37903feabee | 0xa3f49f9503ff2316 | 0xa8fbef1803ffd9a0 | 0xa9bc843803ff3916
+        | 0xa9c2375803fec50c | 0xaac1996403ffa93a | 0xab28fc7503ffaf7c | 0xab2aa1fe03feabfe
+        | 0xac6f732e03ff3396 | 0xae31cddf03ff17df | 0xaea2944303fe5d48 | 0xb2c54ca403ff7b1d
+        | 0xb3430e6403ffffeb | 0xb345ba7e03ff7933 | 0xb536069903fe317f | 0xb6b6f7c003ff8f17
+        | 0xb7543c6c03ffcbc0 | 0xb8fc3ce103ff15d2 | 0xb93b367803ff6378 | 0xbd24e6d903ff9baf
+        | 0xbf7b4af303ff93e8 | 0xc275a73d03ff276c | 0xc34635c903ffbf28 | 0xc62d385903fed579
+        | 0xc75b5e7703fec14c | 0xc84a1a8a03ffe9c1 | 0xcaf17b3703ff9bd7 | 0xcb7d4adc03ffb37e
+        | 0xce448ed003ffcd49 | 0xd044707b03fec994 | 0xd2cbb48603fea788 | 0xd42f8abb03ffd3da
+        | 0xd618ca4503ffdb7f | 0xd6d665b003fea173 | 0xd99574df03ff815e | 0xda70616e03ffcd4d
+        | 0xdc25287a03fefdd2 | 0xdc36d26b03fe753e | 0xdf2562c503ff499a | 0xe1517b2e03ff6104
+        | 0xe3499dbc03fed1fe | 0xe379771003fefda1 | 0xe99f76ca03ff6f9a | 0xea6d71f403fe9181
+        | 0xea9e84cc03ff697d | 0xf04cd24603ffb9c1 | 0xf13f8fc703ff3d31 | 0xf4cc6b0803ff85fe
+        | 0xf5aefd8203ffff3e | 0xf609a64003feb7cb | 0xf6e6c50603fe8d60 | 0xf899492503febd63
+        | 0xf9f4b13803ffcf1d | 0xfa06d4ea03ff4de8 | 0xfb8b91c903ffb3de | 0xfc43b4ea03ff3dff
+        | 0xfda0473503ffa39c | 0xfe0d390f03ffd5e3
+    )
+}
+
+fn pedestrian_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !pedestrian_draw(code, seed) { return None; }
+    let count = match (entry, stride) {
+        (0, 136) | (1, 416) | (14, 32) | (15, 8) | (23, 100) | (48, 2044)
+        | (53, 2048) | (60, 512) | (63, 16) | (80, 256) | (89, 48) => ELEMENTS,
+        _ => return None,
+    };
+    Some((stride * count.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// Fixed alpha prepass and transmission draws. The visible draw of
+// ca8f76e7a1ebe572 reads through byte 3,149,884 of the 48-byte table.
+fn alpha_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !(matches!(seed, 1..=4) || matches!(seed ^ VISIBLE_MASK, 1..=4)) { return None; }
+    let count = match (entry, stride) {
+        (21, 48) => 69632,
+        (11, 72) | (14, 32) | (23, 100) | (32, 12) | (33, 8) | (42, 60) | (43, 64) | (47, 172)
+        | (48, 2044) | (53, 2048) | (65, 20) | (77, 1580) | (80, 256) | (89, 48) => ELEMENTS,
+        _ => return None,
+    };
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    matches!(tag,
+        0x04d190f903fe116e | 0x05bc4d8003fed752 | 0x06ffa87303ff3363 | 0x093b3cd003ff9d36
+        | 0x0a0ad34403ff4966 | 0x0cb2ef4903feb704 | 0x0d1c51f903fec981 | 0x0d9dd13a03ffff79
+        | 0x0e4b332103ff3d13 | 0x123e6b5c03ffebf0 | 0x152e8cac03ff1bd8 | 0x161b1b0203fe1dc0
+        | 0x17adee7f03feed6b | 0x17d0460803feb1ca | 0x17e9929803ff3ba6 | 0x182e7e0a03fe03be
+        | 0x1d06321703fe7f52 | 0x1dbbed8b03fe5530 | 0x1f32c60103ff037e | 0x1f35eb2403ff1913
+        | 0x1fbf1ec003ffe738 | 0x21c21d0103ff538c | 0x2229372803ff91a8 | 0x24e8fe4503fe4d52
+        | 0x282fa80603fe6103 | 0x283a7da203fe9d40 | 0x28f6748003ff5157 | 0x2a7b3d7803fe6f48
+        | 0x2ae9f67d03ff61d7 | 0x2b7268de03ff852b | 0x2c7da21403fe2328 | 0x2dcb747a03feb113
+        | 0x2e58a59003fe5fce | 0x2ea50fff03fe1d9e | 0x2ee17ca103fe13e5 | 0x2fb1fae303fe5f0d
+        | 0x31c166e903fe9728 | 0x31e1b0d403ff0b93 | 0x330e267f03fef7d7 | 0x349a20b903ff7b24
+        | 0x35d4db0803ffc39f | 0x3686d2d203febfa3 | 0x3a896a7a03fe7b7e | 0x3dd586d503feb544
+        | 0x3f3cbc6a03fe71f5 | 0x3fe80ab303ffefca | 0x406c0aa503ff1dfa | 0x406f779d03fff3c1
+        | 0x40a906f103fef1cd | 0x415eed2e03ffc9fa | 0x417274eb03ffd714 | 0x440c59f803ff4916
+        | 0x4422962003fe99e7 | 0x4479be6b03feed44 | 0x44d1efc003fec7c1 | 0x46e73e4203fe7b25
+        | 0x49e41a9403fe3133 | 0x49fe2a0603ffcba8 | 0x4aa4d4a403fe1792 | 0x4b5194ac03ffabba
+        | 0x4c859ffe03fe0141 | 0x505f085303ff3552 | 0x50c0499803fe1fc6 | 0x5191849703fe0b31
+        | 0x5282419a03ff1900 | 0x53e17f0203fe13c8 | 0x5472bc0603fea7c2 | 0x5597ff3b03ff6f8b
+        | 0x56f0c53603ffe959 | 0x585fb96d03ff83e4 | 0x58e949e803ff4b23 | 0x5a66904d03ffa30d
+        | 0x5b64d73303ff8bcf | 0x5c63c14a03fe8b60 | 0x5ffccc4203fe5974 | 0x600b57b303fe59f2
+        | 0x619dd9b003fe1f39 | 0x683260d503feb798 | 0x6880479003ff35b0 | 0x6abb3a4b03fe6f18
+        | 0x6b1d308c03ff47bc | 0x6de0ba2c03fe3796 | 0x6e11f2ad03fecfa1 | 0x6e967aea03fe178f
+        | 0x6eb98a0803ff87e3 | 0x70e9988303fe331c | 0x7193c4f803fe534b | 0x723b72d503fe0dd0
+        | 0x730d0f0c03ff2df8 | 0x737f5adb03ffd106 | 0x738ef7ad03fe17a2 | 0x742ffb9c03fe59a1
+        | 0x75c21b5803ff15a3 | 0x75e897f203ff87cd | 0x774070ff03ffd193 | 0x7780507303ffa36c
+        | 0x796d6cb903fe1d0a | 0x7a61b5f803fe5f57 | 0x7ad1405b03fe3f1d | 0x7b73aaa003ff6f02
+        | 0x7ce552f803ff0941 | 0x7dcc9ed503ff1be2 | 0x7eab596903fe2903 | 0x7f2fc58603fe3714
+        | 0x7f7694c803ff0966 | 0x803c344003feb730 | 0x81d8c2cb03ff37cf | 0x82c9f2b303fe27ad
+        | 0x83292eeb03fe6191 | 0x83a8516b03fec778 | 0x856fa28e03fead34 | 0x85ab741003fe3b3b
+        | 0x866fcc3b03ffbba4 | 0x88b38eed03ff7b84 | 0x89510f9903ffabe3 | 0x8b8d35cc03fe9fe1
+        | 0x8b9d464d03fff11c | 0x8caef00e03fedd51 | 0x92af3cad03ffaf04 | 0x92e1b8cc03fe1b00
+        | 0x94474f9e03ffa33e | 0x97c5e92b03ff2fd1 | 0x9b5e281403fef50b | 0x9d4fdefe03ff1b08
+        | 0x9e0b542c03ffdd16 | 0x9e2b292503ff81ed | 0x9e8e096c03ffaf42 | 0x9eaeb67703ff3933
+        | 0xa32ac60903fe0979 | 0xa3be727503ffcd52 | 0xa3d902bd03ff7d7b | 0xa3e6b11003fe17ce
+        | 0xa53405bf03ffeb0d | 0xa53bbd2f03febf44 | 0xa5a3730c03ff1d65 | 0xa617e32a03ff0703
+        | 0xa6ac04e703ff8916 | 0xa7b82f0703feebc9 | 0xa7c1ca6d03ff75f7 | 0xa8f2960003ff8f22
+        | 0xaa5e2b9403fe2982 | 0xac65a6a503ffdb13 | 0xac7e846603ff1ff2 | 0xacf8552903ff4f2b
+        | 0xadf4ef4103feeb04 | 0xae98c2de03ff35ad | 0xafa4901c03fe2d70 | 0xafb853d303feb7bf
+        | 0xb03263c203ff3f1a | 0xb2965dc703ff7f0c | 0xb2f61c7f03ff25d0 | 0xb3620d0903fedb2f
+        | 0xb383343303fee3f3 | 0xb4d528cf03ffa53b | 0xb58a420503fe4588 | 0xb5e1bf2303ff29cb
+        | 0xb71e6c5f03fe7d1a | 0xb996443103fe63ce | 0xbb8ea4cd03ffe547 | 0xbd413b3e03fe3791
+        | 0xc0e8c9eb03fe9f2d | 0xc11e707b03ff0587 | 0xc25acbeb03ff8982 | 0xc25dd9a403fed50e
+        | 0xc2eba98203fe4759 | 0xc2ffb9b503ff51c0 | 0xc420150803fec91a | 0xc4a5403403fe273c
+        | 0xc59e3c5b03fe61d0 | 0xc5ae2d9703ff272c | 0xc6240e7c03ffa1c6 | 0xc630950f03fe83a9
+        | 0xc81087cf03ff5700 | 0xc9b19c2403fea3ad | 0xcafe3bcd03ff0b58 | 0xcb09bce903ff01ea
+        | 0xcbaf159603fee3e5 | 0xcc56b05103fe2d75 | 0xce26226003ff3976 | 0xd075229803ff6fe3
+        | 0xd20d824903ff035d | 0xd7592a8b03ffeb1d | 0xd8fc32e503fff707 | 0xd986732f03fe376e
+        | 0xd9de1a9603fedd58 | 0xdb00eddd03fef7ff | 0xdd3a2eaf03fe43a2 | 0xdec0d88003ffb554
+        | 0xdedaf5c603fe437e | 0xdef817cb03fe07e7 | 0xdf34886d03ffcf3e | 0xe017a7eb03ff4f1a
+        | 0xe024f98203fe93b7 | 0xe0d6457503ffb712 | 0xe2f4365403ff914c | 0xe399c85003ffc3a9
+        | 0xe3dcad8203fff75b | 0xe65e5fd803ff6141 | 0xe8a9ee5a03fe55c0 | 0xe95b3c0b03ffb966
+        | 0xea314a1203fe6147 | 0xea556f9c03fe19c2 | 0xebd9a58203ff7505 | 0xed22213f03ff0fe2
+        | 0xed4a346b03ff7bbd | 0xed60767703ff9fc9 | 0xee0a643103fec79c | 0xee87f85803ffabdd
+        | 0xf1fffa4103ffa73c | 0xf41bf48603fea1e9 | 0xf469365303fed1db | 0xf539ff2103ffcf11
+        | 0xf5e62d2103fed11f | 0xf77b659503fff7cc | 0xf88663d503fe57ab | 0xfa358aa003ffb512
+        | 0xfd61d9d503ffb106 | 0xfe6aaf7603fff7cd
+    ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// Only the fixed pedestrian decal draws and the visible copy of input 3.
+// Table 34 reads past record 400 on the visible quad.
+fn pedestrian_visible_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !matches!(seed, 1..=4 | VISIBLE_QUAD) { return None; }
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    if !matches!(tag,
+        0x03e5b45303ff5731 | 0x0989a93503ff5f39 | 0x0ed40b8e03ff2717 | 0x1008b4d103fefbf5
+        | 0x11380d6e03ff15a7 | 0x32d9022803fe0b7f | 0x3de3ac5503ffdd3f | 0x3f58ef8a03feddcf
+        | 0x4db3432d03ffbdd3 | 0x4ea28ffc03ffa90a | 0x58631bde03fe43e0 | 0x58bfaf3503ff15b9
+        | 0x5d08d41c03fe8b35 | 0x5fc2c76a03fe55d7 | 0x6a0fafde03ffdded | 0x722280f903ff4717
+        | 0x925ef45c03ff4d83 | 0x9854d50f03ff5d99 | 0x992eb4f303feebcf | 0xb507be4f03feb91f
+        | 0xc5d3983703fe5f41 | 0xc6187e0a03ffa5ef | 0xcbed2e3003fe0b91 | 0xcd69aa7203feedaf
+        | 0xddea87d703ffa3dc | 0xe207168403ff43ec | 0xe506b48003fe9f51 | 0xf26a60d803feb1be
+        | 0xf2d692bf03ff8d87 | 0xf73cad2303ffcb33 | 0xf9c285f103fef341
+    ) { return None; }
+    let count = match (entry, stride) {
+        (34, 420) | (85, 1472) => 512,
+        (0, 136) | (1, 416) | (14, 32) | (15, 8) | (22, 60) | (23, 100)
+        | (48, 2044) | (53, 2048) | (54, 32) | (60, 512) | (80, 256) | (89, 48) => ELEMENTS,
+        _ => return None,
+    };
+    Some((stride * count.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// For these four inputs the four pedestrian decals read through byte
+// 146,908 of the 420-byte table and 334,032 of the 1,472-byte table.
+fn pedestrian_decal_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !(1..=4).contains(&seed) { return None; }
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    if !matches!(tag, 0xe01db6a003ff9b53 | 0x2f142bb203ff1947 | 0x72e8399603fead2f | 0x1b8ba97903ffab46) { return None; }
+    let count = match (slot, entry, stride) {
+        (0, 37, 420) => 512,
+        (0, 1, 416) | (0, 2 | 89, 48) | (0, 22, 60) | (0, 24, 100)
+        | (0, 50, 2044) | (0, 55, 2048) | (0, 82, 256) | (0, 87, 1472)
+        | (1, 2 | 3, 128) => ELEMENTS,
+        _ => return None,
+    };
+    Some((stride * count) as usize)
+}
+
+// Fixed mirror decal draws can reach record 404 of the 420-byte table.
+// Leave entry 56 at full size because it reads far beyond these prefixes.
+fn mirror_decal_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !(1..=4).contains(&seed) { return None; }
+    let count = match (entry, stride) {
+        (37, 420) => 512,
+        (14, 32) | (24, 100) | (25, 76) | (35, 8) | (50, 2044) | (55, 2048)
+        | (67, 20) | (71, 84) | (80, 1580) | (82, 256) | (87, 1472) | (89, 48) => ELEMENTS,
+        _ => return None,
+    };
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    matches!(tag,
+        0x017bfeb303ff13ec | 0x01f5857403ff1168 | 0x03277c2c03fe27c2 | 0x033b15bf03fe5fb6
+        | 0x03a228da03ffa51a | 0x07ed017b03ffa309 | 0x0c272f3e03ffafe6 | 0x0dec31d603ff3599
+        | 0x0ee2960a03fff722 | 0x11de85e103fed5fe | 0x122d621f03fefb34 | 0x13e3ff0303fe552a
+        | 0x146acea703fe6789 | 0x146b383703ffa543 | 0x1567b4e803fe0530 | 0x1749abad03ffbb8c
+        | 0x17ac930b03ffd1c9 | 0x18973f1503fef9a8 | 0x18d413d003fe311e | 0x1b8ac59b03ff6923
+        | 0x1d4c5b4c03ff37f0 | 0x1dfcf17a03feff21 | 0x1f56894503ff35ff | 0x1f57ea2203fe136b
+        | 0x1fc8db8003fe7b0d | 0x23cc8cbe03ff492d | 0x23e9428103fe2ba8 | 0x25ac827503ff579f
+        | 0x262a1bf203ff2da4 | 0x268361d403febb1e | 0x2debac6103fe4703 | 0x2e63dbba03ffb746
+        | 0x2f41a70f03fe975d | 0x3158ac7903fe0bb6 | 0x326e583803fe1f90 | 0x32cd43b303ffdd74
+        | 0x34a7141f03fe6d09 | 0x3693bcf903fe0d71 | 0x373c3a6903ff8dcc | 0x3d515dfd03ff01dd
+        | 0x3e74b8a103fee9bf | 0x4035ab1603ffc74b | 0x410ee91903fe6917 | 0x412e52c003fedfe0
+        | 0x4219a90703ffb1b1 | 0x44a3d3c703fefdfb | 0x459b7f8d03fe35fb | 0x45b5f67603ffa538
+        | 0x45ccba3703fe9359 | 0x45f4224503ffe33c | 0x472e9d8a03fffb27 | 0x4890d6b003fe9f19
+        | 0x49c4473303fe015a | 0x4b07d8e703ffe537 | 0x4b9e55c603fed35e | 0x4dfe40ef03fe07a8
+        | 0x4f0c43d903fef9a8 | 0x53d0006e03fee10b | 0x541e8e4703fe1d1a | 0x564835c603ffadb5
+        | 0x5763a21003ff3964 | 0x5c967f9d03fee7f0 | 0x5cd697db03fe6dc1 | 0x5ceb60d503fe3726
+        | 0x5d872e9703fe01c7 | 0x5e76f75003ff811b | 0x5e9e5b8c03fea96e | 0x614fc79803fed39b
+        | 0x62711ce503ff7382 | 0x6306e6b403feb35c | 0x6651c6b303fea133 | 0x6b9dcdc603fed781
+        | 0x6f1d4b1903ffb392 | 0x6fbb872603ffcf6d | 0x71e138d103ffb3e4 | 0x725ef10503fe5fdc
+        | 0x73251cdb03ff1d9c | 0x78bb7b5503ff3bbc | 0x7d366d1603fe5db0 | 0x7e6f9ab603fe5533
+        | 0x7ec80cea03ff0766 | 0x7facfc8003fe4b77 | 0x82f84bd403fee929 | 0x86a3eecb03ffafe7
+        | 0x8871200e03ffc1c6 | 0x8af2c03003ffc9f5 | 0x8f4522a603ffad69 | 0x92787ce203ffe71a
+        | 0x931a7f5303fedfb2 | 0x9946eb6903fe7946 | 0x99d900e903ffe957 | 0x9a05007403fedb45
+        | 0x9b092aa603ff3df7 | 0x9e81537a03fef5e8 | 0x9e89ae3103ff67fb | 0xa0afe0d703fe7fcf
+        | 0xa0e5fea203ff3361 | 0xa243cbf103fe11af | 0xa2a104d703ff298a | 0xa2b84f2703fe67fd
+        | 0xa3cd218e03fe7d45 | 0xa45227ae03fe4bb5 | 0xa513cccf03fe6b04 | 0xa758c54303feb570
+        | 0xa7e7ccdf03fedd66 | 0xa9813fdc03fe4fe0 | 0xab566d9d03ffefc0 | 0xad1650d803fe9dc9
+        | 0xaf392bc903ff1949 | 0xafde6bbf03ff3bef | 0xb1d6e33903ff39a4 | 0xb2f1a9a603fedb58
+        | 0xb567fa8503fe1dff | 0xb65643fb03fec915 | 0xb6d42f7e03fe49f3 | 0xb87f2f9b03fffdad
+        | 0xba49763803fec7a9 | 0xbb322b4003fec907 | 0xbb3c610a03ffff8a | 0xbeb515c803ff0b57
+        | 0xc0c1e44303ff47ca | 0xc17bd1fc03fec95c | 0xc1bb891b03fe378d | 0xc305756403fee17b
+        | 0xc54a0cb403ff21de | 0xc5d03b0a03fe63ed | 0xcac1170103fe41a1 | 0xcb01256003fe490b
+        | 0xcc1a88ad03ffc75e | 0xcd748fb103ffd926 | 0xcdda01f103fe4318 | 0xcff5397603fe2d90
+        | 0xd0e2122d03fe0f0f | 0xd18f3f1a03fe3fb4 | 0xd510cc7103fe41f9 | 0xd64dcbb703ff89e2
+        | 0xd82c2c0e03fe4fda | 0xda65621a03fe4730 | 0xdb73419b03fe43e7 | 0xdcdd981303fe3154
+        | 0xdeb8d36003fe61c5 | 0xe1b2f99b03ffcb54 | 0xe58c804003fec7e3 | 0xe607d4f703fe9b69
+        | 0xe6cc4e1203ff1d21 | 0xe7ff8d7803ffadf9 | 0xe888d34703ff2b49 | 0xedfb82dc03fe31a7
+        | 0xee4ab01003ff8544 | 0xef2c647303fe459b | 0xf0db895203feeba3 | 0xf1f48f3a03ff3fb5
+        | 0xf32b8d7703fed57c | 0xf51dd35903ffaf13 | 0xf7c1fd6103fed5c7 | 0xff8fe69e03ff69ee
+        | 0xffe312e403fed525
+    ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// Fixed voxel visibility draws use the first 256 records except for
+// the 76-byte table at 15, which reaches byte 54,928. Keep the full
+// scalar reach for fuzzing, other programs and unmeasured draws.
+fn voxel_visibility_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !(1..=4).contains(&seed) { return None; }
+    let count = match (slot, entry, stride) {
+        (0, 15, 76) => 1024,
+        (0, 4, 32) | (0, 6, 100) | (0, 7, 76) | (0, 8, 16) | (0, 12, 8)
+        | (0, 17, 64) | (0, 18, 2044) | (0, 21, 2048) | (0, 22 | 24, 16)
+        | (0, 26, 20) | (0, 29, 84) | (0, 30, 1580) | (0, 31, 256)
+        | (0, 33, 100) | (0, 35, 48) | (1, 0, 372) | (1, 2, 4)
+        | (1, 4, 64) | (1, 5, 128) | (1, 7, 48) => ELEMENTS,
+        _ => return None,
+    };
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    matches!(tag,
+        0x001f625e03ffe9ed | 0x007a4af503ffbb2f | 0x0502e40103fe7d6f | 0x0b05a71d03ff6fca
+        | 0x115249ff03fea768 | 0x16daaa7703fe65fc | 0x16dc10ca03febf79 | 0x19d826a203ff4ddb
+        | 0x1bba9d3203fec199 | 0x1cd49cae03ff49f8 | 0x1ce1e8c803fe7d6b | 0x207fcdd203ff094d
+        | 0x2309188b03ff3b33 | 0x26f19e4503fed16d | 0x285d3ad603fe4d2c | 0x28d231bb03ffabc1
+        | 0x2f1543a803fe1999 | 0x3014be8c03ff9bd9 | 0x30d4e2ab03fead9b | 0x31369baa03fe21d2
+        | 0x31fff9e403ff8f6d | 0x37cc092903feade0 | 0x3940ee9403fe5332 | 0x3d6a952803fe7bfc
+        | 0x3e0b6dc303ff33d4 | 0x3e37243803feb7e2 | 0x430e548d03fe71d1 | 0x4491eebd03fe2198
+        | 0x44e14e1903fe8b58 | 0x44f1d07b03feab4c | 0x4713ce8203ff4bbd | 0x492a10b103ff5ff7
+        | 0x4d44ec4303fe5bc5 | 0x4e1f8e7703feb33f | 0x52e68a0703ffcff7 | 0x5333174003fefde6
+        | 0x536ab0a703fea33a | 0x5406519b03fe4798 | 0x62df939103fe5fc1 | 0x668a0b1403fec3eb
+        | 0x6a63030e03fe45d9 | 0x6a6f210d03ffb5da | 0x6db8c2ba03fe5d74 | 0x6fb40f1103ff65c9
+        | 0x71f4715403fe4317 | 0x75f5536c03ff9f8e | 0x773483e203fe83ba | 0x7783334203ffddb7
+        | 0x802a5ab903ff0b1c | 0x82a0b42703fe75b5 | 0x8f87afd503ffeb92 | 0x8f96320d03ff2b82
+        | 0x8ff4b9db03fe1f4e | 0x90c9945203fe0d0f | 0x9147e18303ff8b46 | 0x949b9c5d03ffb172
+        | 0x9847cd5903ff1989 | 0x9d0b326003ffed53 | 0xae39a26d03ff2d38 | 0xaee2218703febd14
+        | 0xaf9b94f903fefbbc | 0xb3072b8403fed531 | 0xb3263cf903ffed17 | 0xb842c10803fe95de
+        | 0xb8ce8ac103fe0154 | 0xbb01df6e03fe27b2 | 0xc53d583303ffb765 | 0xc7d5272303ff6b9e
+        | 0xc839b7ea03ff69c2 | 0xdf380cec03ffc92d | 0xe292beb603fe13b1 | 0xe618ea6f03ff037a
+        | 0xe70209a403fffde8 | 0xea97fb1103fe61b6 | 0xeaf14ccf03fe1f80 | 0xef60867303ff0fe1
+        | 0xf5e51a9103fff903 | 0xf8cd23dc03ff8ffd | 0xfb7b265b03ffc7a9 | 0xfc1f2a2203fe8d47
+        | 0xff8c641103ffe790
+    ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
+}
+
+// The two 8-byte tables belong to different root slots.
+fn glint_table(shape: &Shape, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    const VIEWS: [(u8, u32, u32); 5] = [(0, 10, 8), (0, 22, 2044), (0, 24, 2048), (0, 27, 512), (1, 3, 8)];
+    (VIEWS.contains(&(slot, entry, stride)) && large_tables(shape, &VIEWS) == Some([true; 5]))
+        .then(|| (stride * ELEMENTS).max(4096) as usize)
+}
+
+// Keep the full layout for fuzzing and all inputs outside the traced
+// mirror draws. The visible retry can also use the other shadow view.
+fn mirror_tables(shape: &Shape, seed: u64) -> bool {
+    const VIEWS: [(u8, u32, u32); 9] = [
+        (0, 0, 136), (0, 14, 32), (0, 48, 2044), (0, 53, 2048), (0, 60, 512), (0, 89, 48),
+        (0, 1, 416), (0, 15, 8), (0, 63, 16),
+    ];
+    let traced = matches!(seed, 1..=4 | 6 | VISIBLE_QUAD)
+        || matches!(seed ^ OTHER_SHADOW_VIEW, 1..=4 | VISIBLE_QUAD)
+        || (VISIBLE_MASK + 7..=VISIBLE_MASK + 9).contains(&seed);
+    if !traced { return false; }
+    // Six common tables, plus either entry 15 or entry 63. Only
+    // materials with entry 63 can also use the 416-byte records.
+    let Some([true, true, true, true, true, true, extra, small, large]) = large_tables(shape, &VIEWS) else { return false };
+    (large && !small) || (small && !large && !extra)
+}
+
+// Deferred materials with table 89 and one of the traced sets of
+// indexed views. Leave other layouts at their original byte reach.
+fn deferred_tables(shape: &Shape, seed: u64, entry: u32, stride: u32) -> Option<usize> {
+    const VIEWS: [(u8, u32, u32); 12] = [
+        (0, 55, 2048), (0, 89, 48), (0, 50, 2044), (0, 25, 76), (0, 71, 84),
+        (0, 44, 24), (0, 67, 20), (0, 39, 8), (0, 24, 100), (0, 82, 256),
+        (0, 14, 32), (0, 35, 8),
+    ];
+    if !(1..=4).contains(&seed) || !VIEWS.contains(&(0, entry, stride)) { return None; }
+    let [true, true, pair, t25, t71, t44, t67, t39, t24, t82, t14, t35] = large_tables(shape, &VIEWS)? else { return None };
+    let known = if pair {
+        t25 == t71 && t14 == t35 && (!t14 || t44) && !t24 && !t82
+            && [t25, t44, t67, t39].into_iter().filter(|v| *v).count() == 1
+    } else {
+        t24 && t82 && !(t25 || t71 || t44 || t67 || t39 || t14 || t35)
+    };
+    known.then(|| (stride * if matches!(entry, 50 | 55) { ELEMENTS } else { 512 }).max(4096) as usize)
+}
+
+// Pixel draws with the two indexed tables at 14 and 89. Limit only
+// the read-only arrays present in the measured layouts.
+fn pixel_tables(shape: &Shape, entry: u32, stride: u32) -> Option<usize> {
+    let records = match (entry, stride) {
+        (14, 32) | (35, 8) | (89, 48) => 512,
+        (50, 2044) | (55, 2048) | (80, 1580) => ELEMENTS,
+        _ => return None,
+    };
+    let mut indexed = (false, false);
+    for e in &shape.entries {
+        let Kind::Structured(bytes) = e.kind else { continue };
+        if e.uav { continue; }
+        let reach = shape.scalar_reach.iter().find(|r| r.0 == e.place).map_or(0, |r| r.1);
+        if bytes.saturating_mul(reach) < 500_000 { continue; }
+        let Place::Table { slot: 0, entry } = e.place else { return None };
+        match (entry, bytes) {
+            (14, 32) => indexed.0 = true,
+            (89, 48) => indexed.1 = true,
+            (35, 8) | (50, 2044) | (55, 2048) | (80, 1580) => {}
+            _ => return None,
+        }
+    }
+    (indexed.0 && indexed.1).then_some((records * stride) as usize)
+}
+
+// Three pixel layouts pair a 2044-byte record array with a 2048-byte
+// array. Keep the ordinary record count on the traced draws only.
+fn pixel_pair(shape: &Shape, entry: u32, stride: u32) -> bool {
+    let pair = match (entry, stride) {
+        (22, 2044) | (24, 2048) => (22, 24),
+        (48, 2044) | (53, 2048) => (48, 53),
+        (50, 2044) | (55, 2048) => (50, 55),
+        _ => return false,
+    };
+    let mut found = (false, false);
+    for e in &shape.entries {
+        let Kind::Structured(bytes) = e.kind else { continue };
+        if e.uav { continue; }
+        if let Place::Table { slot: 0, entry } = e.place {
+            if (entry, bytes) == (pair.0, 2044) {
+                found.0 = true;
+                continue;
+            }
+            if (entry, bytes) == (pair.1, 2048) {
+                found.1 = true;
+                continue;
+            }
+        }
+        let reach = shape.scalar_reach.iter().find(|r| r.0 == e.place).map_or(0, |r| r.1);
+        if bytes.saturating_mul(reach.max(ELEMENTS)) >= 500_000 {
+            return false;
+        }
+    }
+    found.0 && found.1
+}
+
+// Some mesh draws have indirect table indices with large inferred ranges.
+// Restrict these additional bounds to the programs and views traced together.
+fn mesh_view_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !matches!(seed, 1..=4 | MESH_TRIANGLE) { return None; }
+    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
+    let count = match (slot, entry, stride, tag) {
+        // The foliage record read reaches byte 2,084,688.
+        (0, 21, 48, 0x4501a3aa03fe25a3 | 0x5d7d3d3e03fff380 | 0xcae7de6b03fe411b) => 65536,
+        (0, 15, 64, 0xea6f1b3003fe1143)
+        | (0, 18, 64, 0x9ad5c8d003ff0752)
+        | (0, 22, 28, 0x5b1b0ae203fe2167)
+        | (0, 23, 100, 0x314ff95203ffe9d2)
+        | (0, 30, 96, 0x02b2982f03fe7d55)
+        | (0, 48, 24, 0xb02a82e403febb38)
+        | (0, 54, 28, 0x0561fc1903fe89b3)
+        | (0, 64, 44, 0x59ca57a003feed54)
+        | (0, 74, 24, 0x198c7f9903fe61ea | 0xe449dfc703fffbd5)
+        | (0, 80, 256, 0x314ff95203ffe9d2)
+        | (1, 1 | 5 | 7, 4, 0x100033b303fe837c)
+        | (1, 1, 128, 0xffd5303003fff7d7)
+        | (1, 3 | 7, 4, 0x29214df003ff93ba | 0xf02e902403ffa3e0)
+        | (1, 4 | 8, 4, 0x1e0fc9e703fe69b6)
+        | (1, 4, 32, 0x59ca57a003feed54)
+        | (1, 5 | 7, 16, 0xa9b4206903ff17c0)
+        | (1, 7, 4, 0x15a462f503fe7d41)
+        | (1, 7, 16, 0x19a1708903fef7d7 | 0x1a1dde2203ffdd6c | 0x1afebfde03ffa7b2 | 0x95f1d4ca03ff65c5)
+        | (1, 7, 24, 0x6a60716203fe4772 | 0xcf046c4003ffa5ee)
+        | (1, 8, 4, 0x5bd1b46e03feb509 | 0x6db9007b03ff350f | 0xde69977203fe2152) => 512,
+        _ => return None,
+    };
+    Some((stride * count).max(4096) as usize)
+}
+
+// Some mesh transforms index beyond the usual 256 records even on
+// fixed draws. Keep 512 records for reads through index 270, and
+// twice that for tables reaching index 479. Only large read-only
+// views with these table 0 layouts were traced on all four draws.
+fn mesh_prefix(stage: HwStage, seed: u64, entry: u32, stride: u32) -> Option<usize> {
+    if stage != HwStage::Ms || !matches!(seed, 1..=4 | MESH_TRIANGLE) {
+        return None;
+    }
+    let records = match (entry, stride) {
+        (81 | 83, 144) => 1024,
+        (1 | 3 | 47 | 66 | 68 | 72 | 73, 8)
+        | (32 | 34, 12)
+        | (65, 20)
+        | (36 | 73, 24)
+        | (44 | 89, 48)
+        | (17 | 20 | 31 | 32 | 59 | 62, 60)
+        | (27 | 29, 64)
+        | (12 | 24 | 25, 76)
+        | (5 | 19 | 46 | 48, 96)
+        | (24, 100)
+        | (41 | 55, 144)
+        | (82, 256)
+        | (0 | 1, 416)
+        | (8 | 38 | 52 | 77 | 80, 1580)
+        | (20 | 32 | 48 | 50, 2044)
+        | (23 | 36 | 53 | 55, 2048) => 512,
+        _ => return None,
+    };
+    Some(records * stride as usize)
+}
+
+// The first four VfxVBuffer skin draws fetch outside the vertex views.
+// These additional draws reach the stream outputs.
+fn skin_vertex_draws(tag: Option<u64>) -> &'static [u64] {
+    match tag {
+        Some(0x39ca45f503fea5c1) => &[6, 12],
+        Some(0xfdc3ac1903ff8324) => &[10, 12, 14, 16],
+        Some(0x796fc9ec03ffd194) => &[6, 10, 15],
+        _ => &[],
+    }
+}
+
+// Only the fixed reference draws have measured bounds. Preserve at least
+// one page and the full range of ordinary record indices in each SRV.
+fn draw_prefix(tag: Option<u64>, seed: u64, entry: u32, stride: u32) -> Option<usize> {
+    // All traced reads of these 16 MiB tables fit in the first 256
+    // records. Keep the original sizes on controls and other inputs.
+    if skin_vertex_draws(tag).contains(&seed) && matches!((tag, entry, stride),
+        (Some(0xfdc3ac1903ff8324), 1, 416)
+        | (Some(0x39ca45f503fea5c1 | 0x796fc9ec03ffd194), 48, 96)
+        | (Some(0x39ca45f503fea5c1 | 0x796fc9ec03ffd194), 80, 1580))
+    {
+        return Some((stride * ELEMENTS) as usize);
+    }
+    let control = (1..=4).contains(&seed);
+    if control && tag == Some(0xe8cab06103febdd9)
+        && matches!((entry, stride), (11, 72) | (21, 48) | (55, 2048) | (92, 4))
+    {
+        return Some((stride * ELEMENTS).max(4096) as usize);
+    }
+    if control && tag == Some(SCREEN_PROBE_MISS)
+        && matches!((entry, stride), (28, 2044) | (31, 2048) | (34, 512))
+    {
+        return Some((stride * ELEMENTS) as usize);
+    }
+    if control && tag.is_some_and(|t| vfx_record_table(t, entry, stride)) {
+        return Some((stride * ELEMENTS) as usize);
+    }
+    let draws = foliage_fire_draws(tag);
+    if tag == Some(0x7bf0424503fe8b51) && (control || seed == VISIBLE_QUAD) {
+        match entry {
+            // Only the visible prepass reads this table, through byte 3,092,380 of the 48-byte table.
+            21 if stride == 48 && seed == VISIBLE_QUAD => return Some(65536 * 48),
+            21 if stride == 48 => {}
+            11 | 32 | 42 | 48 | 53 | 89 => {}
+            _ => return None,
+        }
+    } else if draws.is_empty() || !(control || draws.contains(&seed))
+        || !matches!(entry, 25 | 34 | 50 | 55 | 71 | 78 | 89)
+    {
+        return None;
+    }
+    Some((stride * ELEMENTS.max(4096u32.div_ceil(stride))) as usize)
+}
+
+/// Add directed inputs to a batch, keeping single-seed replays exact.
+pub(crate) fn test_seeds<'a>(code: &[u8], shape: &Shape, seeds: &'a [u64]) -> std::borrow::Cow<'a, [u64]> {
+    let mut all = std::borrow::Cow::Borrowed(seeds);
+    if seeds.len() > 1 && code.get(16..24) == Some(&TEXTURED_FIRE.to_le_bytes()[..]) && lighting_views(shape).is_some() {
+        for seed in [6, 3, 13].map(|n| LIT_QUAD + n) {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && alpha_mip(code) {
+        for seed in ALPHA_TILES {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    // CS_RayMiss_Volumetrics. Cover attenuation close to one (58),
+    // a legacy multiply with infinity (180) and cancellation (186).
+    if seeds.len() > 1 && code.len() == 15040 && code.get(16..24) == Some(&VOLUMETRIC_MISS.to_le_bytes()[..]) {
+        for seed in [58, 180, 186] {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && !seeds.contains(&PROBE_MISS_QUEUE)
+        && code.get(16..24) == Some(&SCREEN_PROBE_MISS.to_le_bytes()[..])
+    {
+        all.to_mut().push(PROBE_MISS_QUEUE);
+    }
+    if seeds.len() > 1 && terrain_update(code) {
+        for seed in TERRAIN_UPDATES {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && displacement(code, shape) {
+        for seed in DISPLACE..DISPLACE + DISPLACE_INPUTS.len() as u64 {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && hdr_material(code, shape) {
+        for seed in HDR_DRAWS {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && fire_resolve(code, shape) {
+        for seed in FIRE_TILES {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && seeds.contains(&3) && !seeds.contains(&FIRE_QUAD) && fire_head(code, shape).is_some() {
+        all.to_mut().push(FIRE_QUAD);
+    }
+    if seeds.len() > 1 && voxel_draw(code, shape) {
+        for seed in VOXEL_DRAWS {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    // Keep the first four controls even when they discard or fault before export.
+    if seeds.len() > 1 {
+        let tag = code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        let draws: &[u64] = match tag {
+            Some(0xd9e8b64903ff4519 | 0x74044f2403fe03c3) => &[23, 27],
+            // Voxel visibility. Only draw 9 writes among the first twelve.
+            Some(0x8f87afd503ffeb92 | 0x75f5536c03ff9f8e) => &[9],
+            Some(0xab97a8f103feed02) => &[6, 8, 9, 64],
+            // PedVfxVBuffer alpha clip, partial and full coverage.
+            Some(0x28d7955003ff35a8 | 0x0ea13db203fed917) => &[6, 7],
+            _ if !skin_vertex_draws(tag).is_empty() => skin_vertex_draws(tag),
+            _ => foliage_fire_draws(tag),
+        };
+        for &seed in draws {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    // These two particle inputs reach the color targets even when
+    // all of the first 24 seeded draws discard.
+    if seeds.len() > 1 && code.get(16..24) == Some(&0x158c01a203fe9147u64.to_le_bytes()[..]) {
+        for seed in [51, 62] {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && octa_basis(code, shape).is_some() {
+        // Exercise all three columns on the same, cancellation-sensitive geometry.
+        for seed in OCTA_BASIS..OCTA_BASIS + 3 {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && weather_transmission(code, shape) {
+        for seed in WEATHER_DRAW + 1..=WEATHER_DRAW + 4 {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && decal_record(code, shape).is_some() {
+        for seed in DYNAMIC_DECAL + 1..=DYNAMIC_DECAL + 4 {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if seeds.len() > 1 && hair_gbuffer(code, shape) {
+        for &seed in seeds {
+            if (1..=4).contains(&seed) && !seeds.contains(&(HAIR_GBUFFER | seed)) {
+                all.to_mut().push(HAIR_GBUFFER | seed);
+            }
+        }
+    }
+    if seeds.len() > 1 && depth_input(code, shape).is_some() {
+        for &seed in seeds {
+            if (1..=4).contains(&seed) && !seeds.contains(&(DEPTH_INPUT | seed)) {
+                all.to_mut().push(DEPTH_INPUT | seed);
+            }
+        }
+    }
+    if seeds.len() > 1 && region_rows(code, shape).is_some() {
+        for &seed in seeds {
+            if (1..=4).contains(&seed) && !seeds.contains(&(REGION_MASK | seed)) {
+                all.to_mut().push(REGION_MASK | seed);
+            }
+        }
+    }
+    if seeds.len() > 1 && prefilter_faces(code, shape) {
+        for seed in PREFILTER_FACE + 1..=PREFILTER_FACE + 6 {
+            if !seeds.contains(&seed) { all.to_mut().push(seed); }
+        }
+    }
+    if let Some(case) = buffer_case(code, shape).filter(|_| seeds.len() > 1) {
+        // Seed 10 exposes the upper-bin reciprocal error at a non-unit range.
+        if matches!(case, BufferCase::Scope { waveform: true, .. }) && !seeds.contains(&10) {
+            all.to_mut().push(10);
+        }
+        for &seed in seeds {
+            if (1..=4).contains(&seed) && !seeds.contains(&(BUFFER_CASE | seed)) {
+                all.to_mut().push(BUFFER_CASE | seed);
+            }
+            if matches!(case, BufferCase::Matrix(GraphOp::Vector) | BufferCase::Luminance { weighted: true } | BufferCase::Terrain { .. } | BufferCase::ParticleTriangle { .. }) && (1..=4).contains(&seed) {
+                let tail = BUFFER_CASE | (seed + 4);
+                if !seeds.contains(&tail) { all.to_mut().push(tail); }
+            }
+        }
+    }
+    if seeds.len() > 1 && seeds.contains(&3) && !seeds.contains(&VISIBLE_QUAD) && visibility(code, shape).is_some() {
+        all.to_mut().push(VISIBLE_QUAD);
+    }
+    if seeds.len() > 1 && seeds.contains(&3) && !seeds.contains(&(TAGGED | 3)) && has_packed_texels(shape) {
+        all.to_mut().push(TAGGED | 3);
+    }
+    if seeds.len() > 1 && seeds.contains(&3) && !seeds.contains(&RESOLVE_HIT) && resolve_list(shape).is_some() {
+        all.to_mut().push(RESOLVE_HIT);
+    }
+    if seeds.len() > 1 && (ray_layout(code, shape).is_some() || gather_layout(shape) || diffuse_pass(code).is_some()) {
+        for &seed in seeds {
+            if (1..=4).contains(&seed) && !seeds.contains(&(LIGHTING_TILE | seed)) {
+                all.to_mut().push(LIGHTING_TILE | seed);
+            }
+        }
+    }
+    if seeds.len() > 1 && seeds.contains(&1) && ray_layout(code, shape) == Some(RayTile::Prepass) {
+        for &tile in extra_prepass_tiles(code) {
+            if !seeds.contains(&tile) { all.to_mut().push(tile); }
+        }
+    }
+    if seeds.len() > 1 && foliage_fire(code) && mesh_triangle(shape).is_some() {
+        for &seed in seeds {
+            let triangle = (MESH_TRIANGLE - 1) | seed;
+            if (1..=4).contains(&seed) && !seeds.contains(&triangle) {
+                all.to_mut().push(triangle);
+            }
+        }
+    }
+    all
+}
+
+const VERTEX_MARKER: u64 = (1 << 29) | 5;
+const MESH_TRIANGLE: u64 = (1 << 29) | 1;
+
+fn mesh_triangle(shape: &Shape) -> Option<(Place, u8)> {
+    shape.draw.as_ref()?.mesh.as_ref()?;
+    // The low 17 bits of the meshlet count locate the primitive
+    // indices. A material may have several other raw buffers.
+    let mut raw = shape.entries.iter().filter(|e| {
+        let header = Word::View { place: e.place, byte: 0 };
+        matches!(e.place, Place::Table { slot: 1, .. }) && e.kind == Kind::Raw && !e.uav
+            && [Class::Offset, Class::Coordinate].iter().any(|&class| shape.fields.contains(&(header, 0, 17, class)))
+    });
+    let mut roots = shape.root_views.iter().filter(|r| r.1 == ResourceType::Srv);
+    let pair = (raw.next()?.place, roots.next()?.0);
+    (raw.next().is_none() && roots.next().is_none()).then_some(pair)
+}
+
+fn pre_skin_hit(code: &[u8]) -> bool {
+    code.get(16..24) == Some(&0xfae1b1ae03fff3b6u64.to_le_bytes()[..])
+}
+
+// CS_HitDetectionPreSkin looks up a packed hit per request. The two
+// descriptor indices share channels with the mesh ID and barycentrics.
+fn place_pre_skin_hits(w: &mut World, bases: &[(Pick, u32)]) -> Option<()> {
+    let table = |slot, entry: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(entry)?)?)?.buffer)
+    };
+    let (bones, requests, image, output) = (table(0, 2)?, table(0, 4)?, table(0, 59)?, table(1, 0)?);
+    let descriptor = |channel| {
+        let base = bases.iter().find(|b| b.0 == Pick::Hit { channel })?.1;
+        let view = w.views.get((*w.heap.get(base as usize)?)?)?;
+        (base > 0 && base < 1 << 20 && !view.uav).then_some((base, view.buffer))
+    };
+    let (vertices, vertex_buffer) = descriptor(1)?;
+    let (indices, index_buffer) = descriptor(2)?;
+    let d = w.buffers[image].image?;
+    if d.format != 75 || d.width == 0 || d.height == 0 { return None; }
+    let seed = (w.seed % 22528) as u32;
+    for (i, texel) in Arc::make_mut(&mut w.buffers[image].bytes).chunks_exact_mut(16).enumerate() {
+        let u = (seed * 97 + i as u32 * 67) % 2048;
+        let v = (seed * 83 + i as u32 * 53) % 2048;
+        for (dst, word) in texel.chunks_exact_mut(4).zip([1, vertices, indices | (u << 20), v << 20]) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    // The UAV holds current and previous positions in equal halves.
+    // Give each request its own destination and read history only from
+    // slots that no lane writes in this dispatch.
+    let half = w.buffers[output].bytes.len() / 24;
+    let history = seed & 1 == 0;
+    let count = if history { half / 2 } else { half };
+    let records = Arc::make_mut(&mut w.buffers[requests].bytes);
+    records.truncate(count * 216);
+    for (i, record) in records.chunks_exact_mut(216).enumerate() {
+        let id = i as u32;
+        let previous = if history { count as u32 + id } else { u32::MAX };
+        for (dst, word) in record.chunks_exact_mut(4).zip([id % d.width, id / d.width % d.height, id, previous]) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        record[16..48].fill(0);
+        record[20..32].fill(255);
+    }
+
+    // Mesh zero, one translated bone and a float3 triangle with full
+    // weight on bone zero. Header fields encode format, stride and offset.
+    let matrix = Arc::make_mut(&mut w.buffers[bones].bytes).get_mut(..48)?;
+    matrix.fill(0);
+    for i in [0, 20, 40] { matrix[i..i + 4].copy_from_slice(&1f32.to_le_bytes()); }
+    matrix[12..16].copy_from_slice(&((seed % 11) as f32).to_le_bytes());
+    let data = Arc::make_mut(&mut w.buffers[vertex_buffer].bytes).get_mut(..176)?;
+    data.fill(0);
+    data[..4].copy_from_slice(&(3u32 | (12 << 3) | (128 << 7)).to_le_bytes());
+    data[24..28].copy_from_slice(&(6u32 | (4 << 3) | (164 << 7)).to_le_bytes());
+    for (dst, x) in data[128..164].chunks_exact_mut(4).zip([1f32, 2., 3., 4., 5., 6., 7., -8., 9.]) {
+        dst.copy_from_slice(&x.to_le_bytes());
+    }
+    for i in [164, 168, 172] { data[i] = 255; }
+    let data = Arc::make_mut(&mut w.buffers[index_buffer].bytes).get_mut(..12)?;
+    for (dst, index) in data.chunks_exact_mut(4).zip([0u32, 1, 2]) {
+        dst.copy_from_slice(&index.to_le_bytes());
+    }
+    Some(())
+}
+
+fn attachment_nodes(code: &[u8]) -> Option<bool> {
+    match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x5f802e7403fe9bfa => Some(true),
+        0x95761b2303ffe96b => Some(false),
+        _ => None,
+    }
+}
+
+// Both projected decal attachment programs stage the mesh's index and
+// vertex descriptors in adjacent 64-lane LDS arrays. Match the specific
+// read and destination, including the second read after the hit test.
+fn attachment_field(nodes: bool, pc: usize, component: usize) -> Option<u32> {
+    match (nodes, pc, component) {
+        (true, 1836, 0) | (false, 1860 | 5368, 0) => Some(56),
+        (true, 1844 | 5328, 1) | (false, 1868 | 5376, 1) => Some(60),
+        _ => None,
+    }
+}
+
+fn decal_attachment(w: &mut World, bases: &[(Pick, u32)]) {
+    // One active trail from the origin to +X with its projection along
+    // -Y. Use mesh zero and enclose the whole segment in its bounds.
+    w.groups[0] = 1;
+    for (slot, entry, byte, value) in [
+        (1, 5, 0, 3), (1, 5, 176, (1023 << 10) | (512 << 20)), (1, 5, 8, 0), (1, 5, 24, 0),
+        (1, 5, 116, 0), (1, 5, 120, 0), (1, 5, 124, 0),
+        (1, 5, 128, 1f32.to_bits()), (1, 5, 132, 0), (1, 5, 136, 0),
+        (0, 40, 172, 0), (0, 40, 176, 1),
+        (1, 0, 0, 0x80000000), (1, 0, 32, 0), (1, 0, 36, 0), (1, 0, 40, 0),
+        (1, 0, 44, 2f32.to_bits()), (1, 0, 48, 2f32.to_bits()), (1, 0, 52, 2f32.to_bits()),
+        (1, 0, 24, 2), (1, 0, 68, 12), (1, 0, 64, 0), (1, 0, 4, 0),
+    ] {
+        set(w, &[], Word::View { place: Place::Table { slot, entry }, byte }, value);
+    }
+    // Vary hit distance and submit both windings to exercise face rejection.
+    let y = -((w.seed % 7 + 1) as f32) / 8.0;
+    let vertices = [0., y, -1., 2., y, -1., 1., y, 1.].map(f32::to_bits);
+    for (byte, data) in [(56, &[0, 1, 2, 0, 2, 1][..]), (60, &vertices[..])] {
+        let pick = Pick::Field { slot: 1, entry: 0, byte, float: false };
+        let place = Place::Heap { pick, offset: 0 };
+        for (i, &value) in data.iter().enumerate() {
+            set(w, bases, Word::View { place, byte: i as u32 * 4 }, value);
+        }
+    }
+}
+
+// Both decal raycast programs pop records from a stack. The low
+// 30 bits name a record. The compare-exchange waits for tag 10
+// (available), replacing it with tag 11 (claimed).
+fn decal_stack(code: &[u8], w: &mut World) -> Option<()> {
+    let load = |at: usize, bits: u64| code.get(at..at + 8) == Some(&bits.to_le_bytes()[..]);
+    let nodes = load(0xa28, 0xfa0000a0_f4080614) && load(0xb50, 0x3fffffff_36061eff);
+    if !nodes && !(load(0x1520, 0xfa0000a0_f4080714) && load(0x1678, 0x3fffffff_360c1eff))
+    {
+        return None;
+    }
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let buffer = |entry: usize, stride| {
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        (view.uav && view.kind == Kind::Structured(stride)).then_some(view.buffer)
+    };
+    let (stack, records) = (buffer(5, 4)?, buffer(9, 200)?);
+    // At byte 56 of each mesh record is the heap index of the
+    // triangle data. Both the plain and packed paths use this view.
+    let mesh = w.views.get((*table.entries.get(0)?)?)?;
+    if mesh.kind != Kind::Structured(120) || mesh.uav {
+        return None;
+    }
+    let index = u32::from_le_bytes(w.buffers[mesh.buffer].bytes.get(56..60)?.try_into().ok()?);
+    let triangle = w.views.get((*w.heap.get(index as usize)?)?)?;
+    if triangle.kind != Kind::Typed(22) || triangle.uav {
+        return None;
+    }
+    let data = Arc::make_mut(&mut w.buffers[triangle.buffer].bytes);
+    for (i, word) in data.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&((i % 3) as u32).to_le_bytes());
+    }
+    // Isolate a single allocator on odd seeds in the nodes variant.
+    // Keep concurrent claims on even seeds and in the two-group test.
+    if nodes && w.seed & 1 != 0 {
+        w.groups[0] = 1;
+    }
+    let count = (w.buffers[stack].bytes.len() / 4).min(w.buffers[records].bytes.len() / 200);
+    let words = Arc::make_mut(&mut w.buffers[stack].bytes);
+    for (i, dst) in words.chunks_exact_mut(4).take(count).enumerate() {
+        let value = if i == 0 { count as u32 - 1 } else { 0x8000_0000 | i as u32 };
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    Some(())
+}
+
+// CS_ScreenProbes_ResolveGBuffer tests a packed coordinate and
+// then the high bit of the third hit word before it writes anything.
+fn probe_hits(code: &[u8], w: &mut World) -> Option<()> {
+    let load = |at: usize, bits: u64| code.get(at..at + 8) == Some(&bits.to_le_bytes()[..]);
+    if !load(0x5c, 0x00001fff_360806ff) || !load(0x64, 0x02351b03_d5480005)
+        || !load(0x7c, 0x39000400_0e0a0aff)
+    {
+        return None;
+    }
+    let buffer = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        (!view.uav && view.kind == Kind::Typed(22)).then_some(view.buffer)
+    };
+    let (coords, hits) = (buffer(0, 7)?, buffer(1, 3)?);
+    let coords = Arc::make_mut(&mut w.buffers[coords].bytes).get_mut(..16)?;
+    for i in 0..4usize {
+        let xy = ((i & 1) * 4096 + (i >> 1) * (4096 << 13)) as u32;
+        coords[i * 4..][..4].copy_from_slice(&xy.to_le_bytes());
+    }
+    for hit in Arc::make_mut(&mut w.buffers[hits].bytes).get_mut(..48)?.chunks_exact_mut(12) {
+        hit[4..8].fill(0);
+        hit[11] |= 0x80;
+    }
+    Some(())
+}
+
+// CS_RaytraceVBuffer_Voxels reads either packed tile origins or
+// a bin header (5-bit count, 27-bit offset) and packed pixel positions.
+fn voxel_tiles(code: &[u8], w: &mut World) -> Option<()> {
+    let load = |at: usize, bits: u64| code.get(at..at + 8) == Some(&bits.to_le_bytes()[..]);
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let buffer = |entry: usize| {
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        (!view.uav && view.kind == Kind::Typed(22)).then_some(view.buffer)
+    };
+    if load(0x2c, 0xfa000260_f40c0418) && load(0x5c, 0xfa000010_f420000e) {
+        Arc::make_mut(&mut w.buffers[buffer(1)?].bytes).get_mut(..4)?.fill(0);
+    } else if load(0x64, 0xfa000060_f4080018) && load(0x6c, 0x07ffffff_8705ff05) {
+        let (heads, pixels) = (buffer(2)?, buffer(3)?);
+        let count = 8u32;
+        let headers = Arc::make_mut(&mut w.buffers[heads].bytes);
+        for (i, h) in headers.get_mut(..8)?.chunks_exact_mut(4).enumerate() {
+            h.copy_from_slice(&((count << 27) | (i as u32 * count)).to_le_bytes());
+        }
+        let coords = Arc::make_mut(&mut w.buffers[pixels].bytes);
+        for (i, xy) in coords.get_mut(..64)?.chunks_exact_mut(4).enumerate() {
+            xy.copy_from_slice(&((i % 4) as u32 | (i as u32 / 4) << 16).to_le_bytes());
+        }
+    } else {
+        return None;
+    }
+    Some(())
+}
+
+// Match the descriptor and viewport loads together. Random floats for
+// width and height can reject every thread before any image writes.
+fn temporal_viewport(code: &[u8], w: &mut World) -> Option<()> {
+    let load = |at: usize, bits: u64| code.get(at..at + 8) == Some(&bits.to_le_bytes()[..]);
+    let (entry, kind, byte) = if load(0x2c, 0xfa000380_f4080f24) && load(0x48, 0xfa000010_f4280d1e) {
+        (28, Kind::Constants, 16)
+    } else if load(0x5c, 0xfa0003a0_f4080022) && load(0x3b0, 0xfa000010_f4280800) {
+        (29, Kind::Constants, 16)
+    } else if load(0x40, 0xfa000060_f4081106) && load(0x6c, 0xfa000044_f4281222) {
+        (3, Kind::Structured(288), 68)
+    } else if (load(0xa8, 0xfa000080_f408002d) && load(0xbc, 0xfa000044_f4281300))
+        || (load(0xd4, 0xfa000080_f408000d) && load(0xe8, 0xfa000044_f4281500))
+    {
+        (4, Kind::Structured(288), 68)
+    } else {
+        return None;
+    };
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let view = w.views.get((*table.entries.get(entry)?)?)?;
+    if view.kind != kind || view.uav {
+        return None;
+    }
+    // The probe grid has 8x4 threads. Its first 30 threads stage
+    // the neighborhood in LDS after the bounds check.
+    let (x, y) = match (kind, w.seed & 1) {
+        (Kind::Constants, 1) => (16.0f32, 8.0f32),
+        (_, 0) => (8.0, 8.0),
+        _ => (7.0, 5.0),
+    };
+    let bytes = Arc::make_mut(&mut w.buffers[view.buffer].bytes);
+    let rect = bytes.get_mut(byte..byte + 16)?;
+    for (dst, value) in rect.chunks_exact_mut(4).zip([x, y, x.recip(), y.recip()]) {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    if entry == 4 {
+        // The 9-bit shadow index selects an (x, y) origin in pixels.
+        // Keep the 8x8 mask tile in the output atlas.
+        let origins = w.views.get((*table.entries.get(3)?)?)?;
+        if origins.kind != Kind::Structured(8) || origins.uav {
+            return None;
+        }
+        Arc::make_mut(&mut w.buffers[origins.buffer].bytes).get_mut(..512 * 8)?.fill(0);
+        // Slice 0 packs the first and last 32-light word indices.
+        // Use word zero only, with a single active light in slice 1.
+        let view = w.views.get((*table.entries.get(6)?)?)?;
+        if view.uav {
+            return None;
+        }
+        let b = &mut w.buffers[view.buffer];
+        let layout = interp::ImageLayout::of(b.image.as_ref()?).ok()?;
+        if !layout.volume || layout.depth < 2 {
+            return None;
+        }
+        let bytes = Arc::make_mut(&mut b.bytes);
+        for col in 0..layout.width.min(2) {
+            let first = layout.texel_offset(0, [col, 0, 0])?;
+            let bits = layout.texel_offset(0, [col, 0, 1])?;
+            bytes[first..first + layout.element as usize].fill(0);
+            bytes[bits..bits + layout.element as usize].fill(0);
+            bytes[bits] = 1;
+        }
+    }
+    Some(())
+}
+
+// PS_LinearDepth_Fire walks a packed list. A random next index can
+// return to node zero forever. Recognize the two high-half extracts
+// and the low-half terminator test before seeding the table.
+fn fire_list(code: &[u8], w: &mut World) -> Option<()> {
+    // EntityFireResolveEmissive reads a per-instance head at header
+    // offset 12, like the foliage mesh path, with different bindings.
+    if code.get(16..24)? == 0x09839cfa03fe293cu64.to_le_bytes() {
+        return place_fire_list(w, true, [32, 42, 84]);
+    }
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if word(0x710) != Some(0xbe9e_03ff) || word(0x714) != Some(0xffff)
+        || word(0x81c) != Some(0x9389_ff1c) || word(0x820) != Some(0x0010_0010)
+        || word(0x96c) != Some(0x9388_ff1c) || word(0x970) != Some(0x0010_0010)
+    {
+        return None;
+    }
+    seed_fire_list(w, false)
+}
+
+// PropFoliageSkinDeferredFire variants with both the scalar and
+// per-lane walks through table 0 entries 34, 45 and 86.
+fn foliage_fire(code: &[u8]) -> bool {
+    code.get(16..24).is_some_and(|id| matches!(
+        u64::from_le_bytes(id.try_into().unwrap()),
+        0xc383b26d03ff1bf7 | 0x4a586f2903ff1f9e | 0x8255b97403ffd9b1 | 0x54ae938803fe9123
+    ))
+}
+
+fn seed_fire_list(w: &mut World, mesh: bool) -> Option<()> {
+    place_fire_list(w, mesh, [34, 45, 86])
+}
+
+fn place_fire_list(w: &mut World, mesh: bool, [index, header, raw]: [usize; 3]) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let buffer = |entry: usize, kind| {
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        (!view.uav && view.kind == kind).then_some(view.buffer)
+    };
+    let indices = buffer(index, Kind::Structured(12))?;
+    let headers = buffer(header, Kind::Structured(60))?;
+    let nodes = buffer(raw, Kind::Raw)?;
+    // The raw view also holds texture indices. Keep those intact.
+    // The mesh path indexes a head per instance (v40, 16 bits). Append
+    // the heads and the two list words beyond the existing bindings.
+    let bytes = w.buffers[nodes].bytes.len();
+    // Alternate the direct and indirect forms on the directed triangles.
+    // The latter fetches an extra head offset through a raw heap view.
+    let indirect = if mesh && matches!(w.seed.checked_sub(MESH_TRIANGLE), Some(1 | 3)) {
+        let pick = u32::from_le_bytes(w.buffers[nodes].bytes.get(..4)?.try_into().ok()?);
+        let view = &w.views[(*w.heap.get(pick as usize)?)?];
+        if view.uav || view.kind != Kind::Raw || w.buffers[view.buffer].bytes.len() < 4 { return None; }
+        Some((pick, view.buffer))
+    } else {
+        None
+    };
+    let start = if mesh {
+        let end = bytes.checked_add(4 << 16)?;
+        if end + 16 > BUFFER_SPACING as usize { return None; }
+        end
+    } else {
+        bytes.checked_sub(8)?
+    };
+    let size = if mesh { 60 } else { 8 };
+    if w.buffers[headers].bytes.len() < size { return None; }
+    // A 16-bit index selects a header through a 12-byte record.
+    for row in Arc::make_mut(&mut w.buffers[indices].bytes).chunks_exact_mut(12).take(1 << 16) {
+        row[..4].fill(0);
+    }
+    let header = Arc::make_mut(&mut w.buffers[headers].bytes);
+    header[..4].fill(0);
+    header[4..8].copy_from_slice(&(start as u32).to_le_bytes());
+    if mesh {
+        header[12..16].copy_from_slice(&(bytes as u32).to_le_bytes());
+        if let Some((_, buffer)) = indirect {
+            header[52] |= 1;
+            header[8..12].copy_from_slice(&((start + 8) as u32).to_le_bytes());
+            header[56..60].copy_from_slice(&1u32.to_le_bytes());
+            Arc::make_mut(&mut w.buffers[buffer].bytes)[..4].fill(0);
+        } else {
+            header[52] &= !1;
+        }
+    }
+    let nodes = Arc::make_mut(&mut w.buffers[nodes].bytes);
+    if mesh {
+        nodes.resize(start + 8, 0);
+    }
+    // Low half is the record, high half the next word. Record zero
+    // leads to the terminator in word one.
+    nodes[start..start + 4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    nodes[start + 4..].copy_from_slice(&0xffffu32.to_le_bytes());
+    if let Some((pick, _)) = indirect {
+        nodes.extend_from_slice(&pick.to_le_bytes());
+        nodes.extend_from_slice(&0u32.to_le_bytes()); // maximum offset index
+    }
+    Some(())
+}
+
+
+const OCTA_BASIS: u64 = VISIBLE_MASK | 0xa00;
+
+// The three v_movrels read XYZ at base + 4 * column. The preceding
+// dot products use the three float3s at base, base + 4 and base + 8.
+// An arbitrary index at byte 52 can even read beyond v255.
+fn octa_basis(code: &[u8], shape: &Shape) -> Option<usize> {
+    shape.draw.as_ref()?.vertex.as_ref()?;
+    match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x6607410103ff9b8e | 0x67846dbb03ff430e | 0x607c9b0903feefaa => Some(11),
+        0xa8f7677a03ffefc7 => Some(13),
+        _ => None,
+    }
+}
+
+fn select_octa_basis(w: &mut World, entry: usize, column: Option<u32>) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let view = w.views.get((*table.entries.get(entry)?)?)?;
+    if view.kind != Kind::Constants { return None; }
+    let field = Arc::make_mut(&mut w.buffers[view.buffer].bytes).get_mut(52..56)?;
+    let index = column.unwrap_or(u32::from_le_bytes(field[..].try_into().ok()?) % 3);
+    field.copy_from_slice(&index.to_le_bytes());
+    Some(())
+}
+
+const WEATHER_DRAW: u64 = VISIBLE_MASK | 0x800;
+
+fn weather_transmission(code: &[u8], shape: &Shape) -> bool {
+    code.get(16..24) == Some(&0xfa65d4a903ff2930u64.to_le_bytes()[..])
+        && shape.draw.as_ref().is_some_and(|d| d.vertex.is_some())
+        && [(3, Kind::Structured(68)), (4, Kind::Structured(4)), (6, Kind::Structured(272)), (11, Kind::Constants)]
+            .into_iter().all(|(entry, kind)| shape.entries.contains(&Entry { place: Place::Table { slot: 1, entry }, kind, uav: false }))
+}
+
+fn weather_particles(w: &mut World, flags: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let at = |entry: usize, kind| {
+        let v = w.views.get((*table.entries.get(entry)?)?)?;
+        (v.kind == kind).then_some(v.buffer)
+    };
+    let data = at(3, Kind::Structured(68))?;
+    let indices = at(4, Kind::Structured(4))?;
+    let types = at(6, Kind::Structured(272))?;
+    let params = at(11, Kind::Constants)?;
+    // Route the two instances to live particles with distinct type records.
+    for (i, index) in Arc::make_mut(&mut w.buffers[indices].bytes).chunks_exact_mut(4).enumerate() {
+        index.copy_from_slice(&((i & 1) as u32).to_le_bytes());
+    }
+    for i in 0..2 {
+        let particle = Arc::make_mut(&mut w.buffers[data].bytes).get_mut(i * 68..i * 68 + 68)?;
+        particle[40..44].copy_from_slice(&1f32.to_le_bytes());
+        particle[60..64].copy_from_slice(&(i as u32).to_le_bytes());
+        // Exercise both sides of the type and global flag tests.
+        let byte = Arc::make_mut(&mut w.buffers[types].bytes).get_mut(272 * i + 228)?;
+        *byte = (*byte & !2) | ((flags & 1) << 1) as u8;
+    }
+    let byte = Arc::make_mut(&mut w.buffers[params].bytes).get_mut(92)?;
+    *byte = (*byte & !4) | ((flags & 2) << 1) as u8;
+    Some(())
+}
+
+const DYNAMIC_DECAL: u64 = VISIBLE_MASK | 0x900;
+
+fn decal_record(code: &[u8], shape: &Shape) -> Option<usize> {
+    shape.draw.as_ref()?.pixel.as_ref()?;
+    match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x39999c2403fea995 => Some(2), // entity mask
+        0xf3cf37b203fee59a => Some(3), // forward
+        _ => None,
+    }
+}
+
+// The ordinary draws miss the projected box. Center a wide decal on the
+// draw and keep the generated heap indices, including the alpha texture.
+fn dynamic_decal(w: &mut World, shape: &Shape, entry: usize, seed: u32) -> Option<()> {
+    let at = |slot, i: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(i)?)?)?.buffer)
+    };
+    let (records, mask) = (at(1, entry)?, at(0, 52)?);
+    if entry == 3 {
+        let params = at(1, 0)?;
+        Arc::make_mut(&mut w.buffers[params].bytes).get_mut(108..112)?.fill(0);
+    }
+    let index = *w.constants.iter().find(|t| t.0 == 2)?.1.first()? as usize;
+    let record = Arc::make_mut(&mut w.buffers[records].bytes).get_mut(index * 384..(index + 1) * 384)?;
+    record[..268].fill(0);
+    record[336..].fill(0);
+    // Opacity, facing cutoff, identity basis and inverse extents.
+    for (i, x) in [(168, 1f32), (192, -1.), (336, 1.), (352, 1.), (368, 1.),
+                   (372, 1e-8), (376, 1e-8), (380, 1e-8)] {
+        record[i..i + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    // R32 would supply a constant one for alpha. Exercise the actual
+    // sampled channel as well as the flat vertex opacity.
+    let pick = u32::from_le_bytes(record[268..272].try_into().ok()?) as usize;
+    Arc::make_mut(&mut w.buffers[mask].bytes).fill(0);
+    let tex = w.views.get((*w.heap.get(pick)?)?)?.buffer;
+    let b = &mut w.buffers[tex];
+    let image = b.image.as_mut()?;
+    image.format = 77;
+    image.dst_sel = [4, 5, 6, 7];
+    image.width = 8;
+    image.height = 8;
+    image.last_level = 0;
+    image.max_mip = 0;
+    b.bytes = Arc::new((seed as f32 / 4.).to_le_bytes().repeat(64 * 4));
+    let draw = w.drawn?;
+    let attrs = &shape.draw.as_ref()?.pixel.as_ref()?.attributes;
+    let offset = attrs.iter().find(|a| a.0 == 1)?.1 as usize * 16 + 12;
+    for v in Arc::make_mut(&mut w.buffers[draw.vertices].bytes).chunks_exact_mut(draw.stride as usize) {
+        v.get_mut(offset..offset + 4)?.copy_from_slice(&(seed as f32 / 8.).to_le_bytes());
+    }
+    Some(())
+}
+
+const HAIR_GBUFFER: u64 = VISIBLE_MASK | 0x700;
+
+fn hair_gbuffer(code: &[u8], shape: &Shape) -> bool {
+    shape.draw.as_ref().is_some_and(|d| d.pixel.is_some())
+        && matches!(code.get(16..24).and_then(|v| v.try_into().ok()).map(u64::from_le_bytes),
+                    Some(0x950d6fd903fe536d | 0x955ba1d203ff479e))
+}
+
+fn hair_pixels(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let (strand, points) = (at(81)?, at(57)?);
+    // Strand zero. The high byte selects the surviving positions in a
+    // 2x2 quad. The fourth input leaves the full quad for the alpha test.
+    let mask = *[1, 2, 4, 15].get(seed.checked_sub(1)? as usize)?;
+    *w.constants.iter_mut().find(|(s, _)| *s == 2)?.1.get_mut(3)? = 0;
+    let record = Arc::make_mut(&mut w.buffers[strand].bytes).get_mut(..336)?;
+    record[0x8f] = mask;
+    record[0x100..0x104].fill(0);
+    // The textured variant samples half2 UVs from the third word of
+    // each 12-byte point. Keep both coordinates inside the texture.
+    for (i, point) in Arc::make_mut(&mut w.buffers[points].bytes).chunks_exact_mut(12).enumerate() {
+        let uv = 0x3400_3600u32 + (i % 16) as u32 * 0x0010_0010;
+        point[8..].copy_from_slice(&uv.to_le_bytes());
+    }
+    Some(())
+}
+
+const DEPTH_INPUT: u64 = VISIBLE_MASK | 0x500;
+
+fn depth_input(code: &[u8], shape: &Shape) -> Option<bool> {
+    shape.draw.as_ref()?.pixel.as_ref()?;
+    match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x32ffeb8c03ffd7f1 => Some(true),
+        0xa6fd01f903fe7d23 => Some(false),
+        _ => None,
+    }
+}
+
+fn depth_pixels(w: &mut World, resolve: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let src = &mut w.buffers[at(1, if resolve { 0 } else { 2 })?];
+    let image = src.image.as_mut()?;
+    image.format = if resolve { 62 } else { 22 };
+    image.dst_sel = if resolve { [4, 5, 0, 1] } else { [4, 0, 0, 1] };
+    image.width = SIDE;
+    image.height = SIDE;
+    image.last_level = 0;
+    image.max_mip = 0;
+    let bytes = Arc::make_mut(&mut src.bytes);
+    bytes.clear();
+    if resolve {
+        // The record index straddles the two dwords. Mix valid samples
+        // with empty, disabled and differently tagged samples.
+        let tag = 17 * seed;
+        *w.constants.iter_mut().find(|c| c.0 == 2)?.1.first_mut()? = tag;
+        let record = [1, 31, 32, 255][seed as usize - 1];
+        for pixel in 0..SIDE*SIDE {
+            let depth = (pixel + 1) * 0x30000;
+            let (index, enabled) = match pixel % 4 {
+                0 => (record, 1),
+                1 => (record, 0),
+                2 => (0, 1),
+                _ => { bytes.extend_from_slice(&[0; 8]); continue; }
+            };
+            let packed = (u64::from(depth) << 40) | ((index as u64) << 27) | enabled;
+            bytes.extend_from_slice(&packed.to_le_bytes());
+        }
+        let records = Arc::make_mut(&mut w.buffers[at(0, 21)?].bytes);
+        *records.get_mut(142)? = tag as u8 + 1;
+        *records.get_mut(336 * record + 142)? = tag as u8;
+    } else {
+        // Reconstruct position on a unit plane. Alternate box and
+        // sphere falloff and the sign of the exported weight.
+        for pixel in 0..SIDE*SIDE {
+            // At (4, 0), z = 9/16 maps to the strict upper Y bound.
+            let depth = match seed {
+                1 | 2 => 0.5f32,
+                4 => ((pixel * 37 + 51) % 127) as f32 / 128.0,
+                _ => (pixel % SIDE) as f32 / SIDE as f32,
+            };
+            bytes.extend_from_slice(&depth.to_le_bytes());
+        }
+        let camera = Arc::make_mut(&mut w.buffers[at(1, 0)?].bytes);
+        camera.get_mut(..80)?.fill(0);
+        for (i, value) in [(2, 0.5f32), (4, 1.0), (8, 1.0), (12, 1.0), (17, SIDE as f32), (18, SIDE as f32)] {
+            camera[i*4..i*4+4].copy_from_slice(&value.to_le_bytes());
+        }
+        let volume = Arc::make_mut(&mut w.buffers[at(1, 3)?].bytes);
+        let radius = if seed % 2 == 0 { 1.0 } else { 0.0 };
+        let sign = if seed <= 2 { 0.0 } else { 1.0 };
+        let angle = if seed == 3 { 0.5 } else { 0.0 };
+        let params = [0.0f32, 0.0, 1.0, 0.75, -1.0, -1.0, -1.0, radius, 1.0, 1.0, 1.0, sign,
+            0.5, 0.5, 0.5, 0.5, angle];
+        for (dst, x) in volume.chunks_exact_mut(4).zip(params) { dst.copy_from_slice(&x.to_le_bytes()); }
+    }
+    Some(())
+}
+
+const REGION_MASK: u64 = VISIBLE_MASK | 0x400;
+
+fn region_rows(code: &[u8], shape: &Shape) -> Option<([usize; 3], bool)> {
+    let ellipsoid = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0xf03e372003ffd74f => false,
+        0x3210ab4803feebc4 => true,
+        _ => return None,
+    };
+    let attrs = &shape.draw.as_ref()?.pixel.as_ref()?.attributes;
+    let row = |n| attrs.iter().find(|a| a.0 == n).map(|a| 4 * a.1 as usize);
+    Some(([row(0)?, row(1)?, row(2)?], ellipsoid))
+}
+
+// The blue and alpha bytes identify the entity. Mismatches discard
+// independently of the region's geometric coverage.
+fn region_mask(w: &mut World, items: &mut [Vec<u32>], rows: [usize; 3], ellipsoid: bool, seed: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let id = *[0x0001u32, 0x0100, 0x5aa5, 0xffff].get(seed.checked_sub(1)? as usize)?;
+    let b = &mut w.buffers[at(0, 58)?];
+    let image = b.image.as_mut()?;
+    image.format = 77;
+    image.dst_sel = [4, 5, 6, 7];
+    image.width = SIDE;
+    image.height = SIDE;
+    image.max_mip = 0;
+    image.last_level = 0;
+    let bytes = Arc::make_mut(&mut b.bytes);
+    bytes.clear();
+    for pixel in 0..SIDE*SIDE {
+        let wrong = seed > 1 && (pixel % SIDE + pixel / SIDE) % 2 != 0;
+        let packed = if wrong { id ^ 0x100 } else { id };
+        for value in [0.0, 0.0, (packed & 255) as f32 / 255.0, (packed >> 8) as f32 / 255.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    if ellipsoid {
+        let region = Arc::make_mut(&mut w.buffers[at(1, 0)?].bytes);
+        let start = 132 * seed as usize + 96;
+        let axes = if seed & 1 == 0 { [0.0, 1.0, -1.0, 0.0] } else { [1.0, 0.0, 0.0, 1.0] };
+        let center = if seed == 4 { 0.5 } else { 4.0f32 };
+        for (i, value) in [center, center].into_iter().chain(axes).chain([4.0, 2.0]).enumerate() {
+            region.get_mut(start+4*i..start+4*i+4)?.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    for (i, triangle) in items.chunks_exact_mut(3).enumerate() {
+        let x = if whole_quad(i as u32) { block_first(i as u32) } else { i as u32 };
+        let radial = if seed == 1 { 0.0 } else { (x % SIDE) as f32 * 0.25 - 1.0 };
+        for vertex in triangle {
+            vertex[rows[0]..rows[0]+4].copy_from_slice(&[0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits));
+            vertex[rows[1]..rows[1]+4].copy_from_slice(&[0.5f32, 0.25, radial, 0.0].map(f32::to_bits));
+            if ellipsoid { vertex[rows[2]] = seed; }
+            vertex[rows[2] + usize::from(ellipsoid)] = id;
+        }
+    }
+    Some(())
+}
+
+// These alpha prepasses use flat attr1.z as the initial list
+// index, and a different set of bindings than PS_LinearDepth_Fire.
+// Both FireResolve kernels walk the same per-instance list. Use layouts
+// with a blue channel for the fire mask and a nonempty lighting array.
+const FIRE_TILES: [u64; 2] = [VISIBLE_MASK | 0x60d, VISIBLE_MASK | 0x616];
+
+fn fire_resolve(code: &[u8], shape: &Shape) -> bool {
+    shape.draw.is_none() && code.get(16..24).is_some_and(|id| matches!(
+        u64::from_le_bytes(id.try_into().unwrap()), 0x2cdab3af03ff2591 | 0x3ae1984f03ffd12a
+    ))
+}
+
+fn fire_tile(w: &mut World) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let (record, exposure, grid) = (at(0, 21)?, at(0, 38)?, at(0, 48)?);
+    let (intensity, light, tile, limits) = (at(1, 0)?, at(1, 2)?, at(1, 5)?, at(1, 8)?);
+    let textures = [at(0, 186)?, at(0, 129)?];
+    w.groups = [1; 3];
+    Arc::make_mut(&mut w.buffers[tile].bytes).get_mut(..4)?.fill(0);
+    let args = Arc::make_mut(&mut w.buffers[limits].bytes);
+    for (word, n) in args.get_mut(..16)?.chunks_exact_mut(4).zip([8u32, 8, 1, 1]) {
+        word.copy_from_slice(&n.to_le_bytes());
+    }
+    // A single emitter spanning -1 to +1 with unit half-float factors.
+    let fire = Arc::make_mut(&mut w.buffers[record].bytes).get_mut(..48)?;
+    for (word, n) in fire.chunks_exact_mut(4).zip([
+        0u32, 0xbc000000, 0x3c000000, 0x3c003c00, 0x3c003c00, 0x3c003c00,
+        0, 0x00ff0000, 0, 0, 0, 0x3c000000,
+    ]) {
+        word.copy_from_slice(&n.to_le_bytes());
+    }
+    Arc::make_mut(&mut w.buffers[intensity].bytes).get_mut(..4)?.copy_from_slice(&1f32.to_le_bytes());
+    for word in Arc::make_mut(&mut w.buffers[exposure].bytes).get_mut(4..12)?.chunks_exact_mut(4) {
+        word.copy_from_slice(&1f32.to_le_bytes());
+    }
+    // One cascade near the outer blend region. Select ambient lighting
+    // and sample inside texels, away from point-sampler rounding edges.
+    Arc::make_mut(&mut w.buffers[light].bytes).get_mut(..56)?.fill(0);
+    let env = Arc::make_mut(&mut w.buffers[grid].bytes).get_mut(..0x7d8)?;
+    env[0x72c..0x730].copy_from_slice(&1u32.to_le_bytes());
+    env[0x4b0..0x4b4].copy_from_slice(&0.98f32.to_le_bytes());
+    env[0x4b4..0x4c0].fill(0);
+    env[0x50c..0x510].fill(0);
+    env[0x7cc..0x7d0].copy_from_slice(&0.381f32.to_le_bytes());
+    env[0x7d0..0x7d4].copy_from_slice(&0.431f32.to_le_bytes());
+    env[0x7d4..0x7d8].fill(0);
+    for texture in textures {
+        Arc::make_mut(&mut w.buffers[texture].bytes).fill(0x38);
+    }
+    Some(())
+}
+
+
+const ALPHA_TILES: [u64; 4] = [VISIBLE_MASK | 0xc02, VISIBLE_MASK | 0xc03, VISIBLE_MASK | 0xc06, VISIBLE_MASK | 0xc0b];
+
+// Diffusion downscale converts the source width and height to floats at
+// 0x24 and 0x28 and takes their reciprocals at 0x44 and 0x48. A zero
+// extent would give the sampler non-finite coordinates. Offsets can be zero.
+fn diffusion_dimensions(code: &[u8], slot: u8, values: &mut [u32]) {
+    if slot == 2 && code.len() == 1856 && code.starts_with(&0x03fe097cd580311fu64.to_le_bytes())
+        && code[16..24] == 0x1f9d42fb03fe2b3fu64.to_le_bytes()
+        && let [_, _, width, height] = values
+    {
+        *width = (*width).max(1);
+        *height = (*height).max(1);
+    }
+}
+
+const VOLUMETRIC_MISS: u64 = 0xec4de6fd03ff4926;
+const SCREEN_PROBE_MISS: u64 = 0xd9ca223703ff1d29;
+const PROBE_MISS_QUEUE: u64 = BUFFER_CASE | 0xe04;
+
+// CS_ScreenProbe_RayMiss subtracts one from the cascade count before
+// comparing it as unsigned at 0x1858. A random zero lets the loop at
+// 0x17c0 walk beyond the cascade array until the interpreter times out.
+fn probe_miss_cascades(grid: &mut [u8]) {
+    if let Some(count) = grid.get_mut(0x72c..0x730) && count == [0; 4] {
+        count.copy_from_slice(&1u32.to_le_bytes());
+    }
+}
+
+/// Packed hit records from shared probe seed 49141 and far V-buffer seed 1040.
+#[rustfmt::skip]
+pub const PROBE_RECORDS: [(usize, [u32; 3], [u32; 3]); 7] = [
+    // First differing dword, reference record, replacement record.
+    (4, [0xf8003c00, 0xffffbbff, 0x0ffff800], [0xf8003c00, 0xfffe03ff, 0x0ffff800]),
+    (28, [0xfd42411d, 0x00017800, 0xe0007893], [0xfd42411d, 0, 0xe0007893]),
+    (52, [0xfa9541da, 0x00053800, 0xe000089a], [0xfa9541da, 0x40000, 0xe000089a]),
+    (64, [0xf83d44b5, 0x800, 0xe0006715], [0xf83d44b5, 0, 0xe0006715]),
+    (76, [0xf800bc00, 0xfffefbff, 0x1ffff800], [0xf800bc00, 0xfffe03ff, 0x1ffff800]),
+    (88, [0xf800bc00, 0xfffe0bff, 0x1ffff800], [0xf800bc00, 0xfffe03ff, 0x1ffff800]),
+    // Far V-buffer, seed 1040. This pair differs in the first word.
+    (168, [0xf0003c00, 0xfffe03ff, 0x0ffff800], [0xf8003c00, 0xfffe03ff, 0x0ffff800]),
+];
+
+const TERRAIN_UPDATES: [u64; 3] = [BUFFER_CASE | 0xe01, BUFFER_CASE | 0xe02, BUFFER_CASE | 0xe03];
+
+fn terrain_update(code: &[u8]) -> bool {
+    code.len() == 320 && code[16..24] == 0x386178de03ff8f22u64.to_le_bytes()
+}
+
+fn alpha_mip(code: &[u8]) -> bool {
+    code.len() == 3072 && code.get(16..24) == Some(&0xd91895d203fffb5eu64.to_le_bytes()[..])
+}
+
+// PS_PostFXFootage_Displace_TexSetICtCpA. Seed 3 samples four ones
+// with random scale and bias, driving the inverse PQ transfer function
+// above its nominal domain. Keep that case and vary intensity and chroma
+// separately while retaining the same displacement texture and samplers.
+const DISPLACE: u64 = VISIBLE_MASK | 0xd00;
+const DISPLACE_INPUTS: [(u8, f32, f32); 16] = [
+    (0, 0., 0.), (12, 0., 0.), (45, 0., 0.), (79, 0., 0.), (87, 0., 0.),
+    (91, 0., 0.), (92, 0., 0.), (98, 0., 0.), (99, 0., 0.), (100, 0., 0.),
+    (50, 0.25, 0.125), (50, -0.25, 0.125), (50, 0.25, -0.125), (50, -0.25, -0.125),
+    (88, 0.1, 0.1), (88, -0.1, -0.1),
+];
+
+fn displacement(code: &[u8], shape: &Shape) -> bool {
+    code.len() == 1344 && code[16..24] == 0xc6cfe2d703fe9398u64.to_le_bytes()
+        && shape.draw.as_ref().is_some_and(|d| d.pixel.is_some())
+}
+
+fn displacement_draw(w: &mut World, (percent, ct, cp): (u8, f32, f32)) -> Option<()> {
+    let entries = &w.tables.iter().find(|t| t.slot == 1)?.entries;
+    let buffer = |i: usize| Some(w.views.get((*entries.get(i)?)?)?.buffer);
+    let intensity = f32::from(percent) * 0.01;
+    // The shader adds entries 1 and 3, then scales the sum by 0.5.
+    for (entry, value) in [(1, intensity), (3, intensity), (6, ct + 0.5), (2, cp + 0.5)] {
+        let b = &mut w.buffers[buffer(entry)?];
+        let d = b.image.as_mut()?;
+        d.width = 1;
+        d.height = 1;
+        d.depth = 0;
+        d.max_mip = 0;
+        d.last_level = 0;
+        d.format = 22; // R32_FLOAT
+        d.dst_sel = [4, 0, 0, 1];
+        b.bytes = value.to_le_bytes().to_vec().into();
+    }
+    let bytes = Arc::make_mut(&mut w.buffers[buffer(7)?].bytes);
+    // Sample the center of the four planes and remove the chroma bias.
+    for (base, values) in [(0x60, [0f32, 0., 0.5, 0.5]), (0xc0, [1., 1., -0.5, -0.5])] {
+        for (i, value) in values.into_iter().enumerate() {
+            let at = base + i * 4;
+            bytes.get_mut(at..at + 4)?.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes.get_mut(0xd0..0xd4)?.copy_from_slice(&0.5f32.to_le_bytes());
+    Some(())
+}
+
+const HDR_DRAWS: [u64; 2] = [VISIBLE_MASK | 0xb01, VISIBLE_MASK | 0xb02];
+
+fn hdr_material(code: &[u8], shape: &Shape) -> bool {
+    shape.draw.as_ref().is_some_and(|d| d.pixel.is_some()) && matches!(
+        (code.len(), code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()))),
+        (19136, Some(0x8e00c20603ff3b72)) | (19840, Some(0xf20ee03d03ff4d4a))
+    )
+}
+
+// Both variants discard unless a linear RGB channel exceeds one.
+// Use material zero and keep the seeded texture samples and visibility mask.
+fn hdr_draw(w: &mut World, color: [u8; 4]) -> Option<()> {
+    let binding = |slot, index: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(index)?)?)?.buffer)
+    };
+    let base = binding(1, 8)?;
+    let material = binding(0, 10)?;
+    Arc::make_mut(&mut w.buffers[base].bytes).get_mut(..4)?.fill(0);
+    let bytes = Arc::make_mut(&mut w.buffers[material].bytes);
+    for offset in [0xe40, 0xe44] {
+        bytes.get_mut(offset..offset + 4)?.copy_from_slice(&color);
+    }
+    for offset in [0xfc4, 0xfc8] {
+        bytes.get_mut(offset..offset + 4)?.copy_from_slice(&4f32.to_le_bytes());
+    }
+    let d = w.drawn?;
+    for vertex in Arc::make_mut(&mut w.buffers[d.vertices].bytes).chunks_exact_mut(d.stride as usize) {
+        vertex.get_mut(48..52)?.fill(0); // flat attr1.x selects the 16-byte record
+    }
+    Some(())
+}
+
+const TEXTURED_FIRE: u64 = 0x19391ce903ffa780;
+
+const FIRE_QUAD: u64 = VISIBLE_MASK | 0x303;
+
+fn fire_head(code: &[u8], shape: &Shape) -> Option<usize> {
+    let at = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0x1fbf1ec003ffe738 | 0x152e8cac03ff1bd8 | 0xc6240e7c03ffa1c6 | 0x406c0aa503ff1dfa => 11968,
+        0x5472bc0603fea7c2 | 0x92e1b8cc03fe1b00 => 12780,
+        _ => return None,
+    };
+    if !matches!(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?), 0xc8c20602 | 0xc8be0602) { return None; }
+    let attrs = &shape.draw.as_ref()?.pixel.as_ref()?.attributes;
+    attrs.iter().find(|&&(attr, _)| attr == 1).map(|&(_, row)| 16 * row as usize + 8)
+}
+
+// These BVH builds address the float3 output with base + global vertex
+// index and the packed output with the same index times its word stride.
+// The generated records share output buffers. Per-record random bases
+// let unrelated vertices overwrite each other. Velocity needs a second
+// word at index + 1. Preserve the descriptor index and upper flags.
+fn bvh_output_stride(tag: u64) -> Option<u8> {
+    Some(match tag {
+        // Position only. Leave byte 63 intact.
+        0x375b4ab503ff0db5 | 0x86c63d4303fea9fa | 0xd2282d0303ffad06 => 0,
+        // One attribute word per vertex.
+        0x06228ec003ffd9df | 0x11152b5703fe45bd | 0x735cb10b03ff0bd4 | 0x8450d84a03fe5d7a
+        | 0x35ea2abd03fe2313 | 0x249a503303fe7b84 | 0x4e448ce603ff0bf7 | 0x45375a5103ffaff5
+        | 0x017cd47103fecf96 | 0x2d0a39cd03fe3ba6 | 0x45907d1e03ffc783 | 0x935d1e0c03fe95cd
+        | 0xa246e32703fec1f9 | 0xef458b9c03fe67e3 | 0x3acb4b4203ff310c | 0x7c42779703ffd9d9
+        | 0xd5f3e4ba03fed129 | 0x674cb71803fe09f9 => 1,
+        // Velocity occupies the following word.
+        0x0e35973003ffff39 | 0x904908f203fea3c5 | 0x8bfdb13903fe011c | 0xf36cf42a03fe899e
+        | 0x6281f24e03fee927 | 0x03dd0c5d03febd04 | 0xf5b46b0903ff41cc | 0xab8800d303fe31ff
+        | 0xa7c6889a03ff0dfe | 0x1c97506d03fe7390 | 0x004455f303fe55e2 | 0xda57f23903fea590
+        | 0xf91a995f03fec994 | 0x352d6ac203ffcb20 | 0x0976470f03ffbd76 | 0xed27422303fe539e
+        | 0x52b89c5103feb1b9 => 2,
+        _ => return None,
+    })
+}
+
+fn bvh_output_records(stride: u8, rows: &mut [u8]) {
+    for row in rows.chunks_exact_mut(176) {
+        if stride != 0 {
+            row[63] = stride;
+        }
+        row[76..79].fill(0);
+    }
+}
+
 /// The world of `seed` for `native` of shape `shape`.
 pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
-    let mut rng = Rng::new(seed);
+    make_world(native, shape, seed, false)
+}
+
+// A caller that can mutate the generated counts (in particular fuzzing)
+// cannot use the original counts to bound scalar loads.
+fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bool) -> World {
+    let draw_seed = seed;
+    if (DYNAMIC_DECAL + 1..=DYNAMIC_DECAL + 4).contains(&seed)
+        && let Some(entry) = decal_record(&native.code, shape)
+    {
+        let mut w = world(native, shape, seed - DYNAMIC_DECAL);
+        dynamic_decal(&mut w, shape, entry, (seed - DYNAMIC_DECAL) as u32).expect("dynamic decal bindings");
+        w.seed = seed;
+        return w;
+    }
+    if (OCTA_BASIS..OCTA_BASIS + 3).contains(&seed)
+        && let Some(entry) = octa_basis(&native.code, shape)
+    {
+        let mut w = world(native, shape, 3);
+        select_octa_basis(&mut w, entry, Some((seed - OCTA_BASIS) as u32)).expect("octa basis constants");
+        w.seed = seed;
+        return w;
+    }
+    if (WEATHER_DRAW + 1..=WEATHER_DRAW + 4).contains(&seed) && weather_transmission(&native.code, shape) {
+        let mut w = world(native, shape, seed - WEATHER_DRAW);
+        weather_particles(&mut w, (seed - WEATHER_DRAW - 1) as u32).expect("weather particle tables");
+        let d = w.drawn.expect("weather vertex draw");
+        // The embedded position and UV tables at 0x2a2c and 0x2a74
+        // contain just two triangles. Mark even zero exports as writes.
+        Arc::make_mut(&mut w.buffers[d.vertices].bytes).truncate(6 * d.stride as usize);
+        Arc::make_mut(&mut w.buffers[d.stream].bytes).fill(0x42);
+        w.seed = seed;
+        return w;
+    }
+    if seed == VERTEX_MARKER && shape.draw.as_ref().is_some_and(|d| d.vertex.is_some()) {
+        let mut w = world(native, shape, 1);
+        let stream = w.drawn.expect("vertex draw").stream;
+        Arc::make_mut(&mut w.buffers[stream].bytes).fill(0x42);
+        w.seed = seed;
+        return w;
+    }
+    if seed == PROBE_MISS_QUEUE && native.code.get(16..24) == Some(&SCREEN_PROBE_MISS.to_le_bytes()[..]) {
+        let mut w = make_world(native, shape, 4, fixed_counts);
+        w.seed = seed;
+        w.groups = [1; 3];
+        for (_, values) in &mut w.constants { values.fill(0); }
+        // A single bin of seven rays, with ray X in the high half.
+        let table = w.tables.iter().find(|t| t.slot == 1).expect("probe table");
+        let mut put = |entry: usize, byte: usize, value: u32| {
+            let k = w.views[table.entries[entry].expect("probe view")].buffer;
+            Arc::make_mut(&mut w.buffers[k].bytes)[byte..byte + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(8, 0, 0);
+        put(6, 0, PROBE_RECORDS.len() as u32);
+        put(10, 0, 0);
+        for (i, (_, record, _)) in PROBE_RECORDS.into_iter().enumerate() {
+            put(11, 4 * i, (i as u32) << 16);
+            for (j, word) in record.into_iter().enumerate() { put(4, 12 * i + 4 * j, word); }
+        }
+        return w;
+    }
+    if TERRAIN_UPDATES.contains(&seed) && terrain_update(&native.code) {
+        let pair = seed & 0xff;
+        let mut w = world(native, shape, pair);
+        // CS_UpdateIndirection accepts selectors 0 through 5. The ordinary
+        // offset generator gives multiples of 16. Exercise all six without
+        // letting the two groups write the same texel.
+        let table = w.tables.iter().find(|t| t.slot == 1).expect("terrain table");
+        let b = w.views[table.entries[0].expect("terrain records")].buffer;
+        let bytes = Arc::make_mut(&mut w.buffers[b].bytes);
+        for (x, record) in bytes.chunks_exact_mut(8).take(2).enumerate() {
+            let selector = (pair as u32 - 1) * 2 + x as u32;
+            record[..4].copy_from_slice(&(selector | (x as u32) << 8).to_le_bytes());
+            record[4..].copy_from_slice(&(selector as f32 + 0.25).to_le_bytes());
+        }
+        w.seed = seed;
+        return w;
+    }
+    if ALPHA_TILES.contains(&seed) && alpha_mip(&native.code) {
+        let mut w = world(native, shape, seed & 0xff);
+        // Dispatch two complete groups as controls for the clipped tiles.
+        let table = w.tables.iter().find(|t| t.slot == 1).expect("alpha mip table");
+        let b = w.views[table.entries[9].expect("alpha mip constants")].buffer;
+        let bytes = Arc::make_mut(&mut w.buffers[b].bytes);
+        bytes[..4].copy_from_slice(&32u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&16u32.to_le_bytes());
+        w.seed = seed;
+        return w;
+    }
+    if (DISPLACE..DISPLACE + DISPLACE_INPUTS.len() as u64).contains(&seed) && displacement(&native.code, shape) {
+        let mut w = world(native, shape, 3);
+        displacement_draw(&mut w, DISPLACE_INPUTS[(seed - DISPLACE) as usize]).expect("displacement bindings");
+        w.seed = seed;
+        return w;
+    }
+    if HDR_DRAWS.contains(&seed) && hdr_material(&native.code, shape) {
+        let mut w = world(native, shape, 2);
+        let color = if seed == HDR_DRAWS[0] { [255, 170, 40, 1] } else { [48, 220, 255, 1] };
+        hdr_draw(&mut w, color).expect("HDR material bindings");
+        w.seed = seed;
+        return w;
+    }
+    if FIRE_TILES.contains(&seed) && fire_resolve(&native.code, shape) {
+        let mut w = world(native, shape, seed & 0xff);
+        let _ = fire_tile(&mut w);
+        w.seed = seed;
+        return w;
+    }
+    if seed == FIRE_QUAD && let Some(head) = fire_head(&native.code, shape) {
+        let mut w = world(native, shape, VISIBLE_QUAD);
+        if let Some(draw) = w.drawn && place_fire_list(&mut w, false, [32, 42, 84]).is_some() {
+            for v in Arc::make_mut(&mut w.buffers[draw.vertices].bytes).chunks_exact_mut(draw.stride as usize) {
+                v[head..head + 4].fill(0);
+            }
+        }
+        w.seed = seed;
+        return w;
+    }
+    if let Some(axis) = VOXEL_DRAWS.iter().position(|&s| s == seed) && voxel_draw(&native.code, shape) {
+        let mut w = world(native, shape, 9);
+        let _ = voxel_grid(&mut w, shape, 2 * axis as u32);
+        w.seed = seed;
+        return w;
+    }
+    if seed > LIT_QUAD && LIT_INPUTS.contains(&(seed - LIT_QUAD))
+        && let Some(views) = lighting_views(shape)
+    {
+        let mut lit = shape.clone();
+        for e in &mut lit.entries {
+            if let Place::Heap { pick, offset: 0 } = e.place && !e.uav
+                && let Kind::Image(u) = &mut e.kind && let Some(dim) = u.other
+                && views.contains(&(pick, dim))
+            {
+                u.dim = dim;
+                u.other = None;
+            }
+        }
+        let bounded = fixed_counts && mirror_tables(&lit, seed - LIT_QUAD);
+        let mut w = make_world(native, &lit, seed - LIT_QUAD, bounded);
+        if let Some(entry) = quad_mask(&native.code, shape) {
+            show_quad(&mut w, entry);
+            // The alpha-tested variants multiply sampled alpha by this factor.
+            set(&mut w, &[], Word::View { place: Place::Table { slot: 1, entry }, byte: 0 }, 1f32.to_bits());
+        }
+        w.seed = seed;
+        return w;
+    }
+    let face = (PREFILTER_FACE + 1..=PREFILTER_FACE + 6).contains(&seed) && prefilter_faces(&native.code, shape);
+    let case = (BUFFER_CASE + 1..=BUFFER_CASE + 8).contains(&seed)
+        .then(|| buffer_case(&native.code, shape)).flatten()
+        .filter(|case| seed <= BUFFER_CASE + 4 || matches!(case, BufferCase::Matrix(GraphOp::Vector) | BufferCase::Luminance { weighted: true } | BufferCase::Terrain { .. } | BufferCase::ParticleTriangle { .. }));
+    let visible = (VISIBLE_MASK + 1..=VISIBLE_MASK + 9).contains(&seed).then(|| visibility(&native.code, shape)).flatten();
+    let other_shadow = seed & OTHER_SHADOW_VIEW != 0 && shape.entries.iter().any(|e| matches!(e.kind, Kind::Image(u) if dual_shadow(u)));
+    let original = seed;
+    // A dimension retry must keep the directed tile, including the
+    // same random inputs. Otherwise it can silently replay an empty list.
+    let gather = (GATHER_VIEWS..2 * GATHER_VIEWS).contains(&seed) && gather_views(shape);
+    let cubes = (GATHER_VIEWS + 1..=GATHER_VIEWS + 4).contains(&seed) && glint_cubes(shape);
+    let seed = if gather || cubes { seed - GATHER_VIEWS } else { seed };
+    let tile_seed = if other_shadow { seed & !OTHER_SHADOW_VIEW } else { seed };
+    let lighting_tile = ((LIGHTING_TILE + 1..=LIGHTING_TILE + 4).contains(&tile_seed)
+        || extra_prepass_tiles(&native.code).contains(&tile_seed))
+        && (ray_layout(&native.code, shape).is_some() || gather_layout(shape) || diffuse_pass(&native.code).is_some());
+    let seed = if face { seed & !PREFILTER_FACE } else if case.is_some() { seed & !BUFFER_CASE } else if visible.is_some() { seed & !VISIBLE_MASK } else if lighting_tile { tile_seed & !LIGHTING_TILE } else { tile_seed };
+    // Keep all random resources identical across both index encodings.
+    let case_seed = seed;
+    let seed = if matches!(case, Some(BufferCase::ParticleTriangle { .. })) && seed > 4 { seed - 4 } else { seed };
+    let list = (RESOLVE_BASE + 1..=RESOLVE_BASE + 20).contains(&seed).then(|| resolve_list(shape)).flatten();
+    let tagged = (list.is_some() || seed & TAGGED != 0) && has_packed_texels(shape);
+    // Pair the float and packed outputs on identical lighting inputs.
+    let mut rng = Rng::new(if let Some(BufferCase::LightAtlas { trail }) = case {
+        if seed <= 2 { 18 } else if trail { 3 } else { 7 }
+    } else if let Some(BufferCase::CascadeTile { inputs }) = case {
+        u64::from(inputs[seed as usize - 1])
+    } else if let Some(BufferCase::ShadowGenerate { .. }) = case {
+        // Include tiles that allocate an atlas cell as well as uniform masks.
+        SHADOW_TILES[seed as usize - 1].0
+    } else if tagged { seed & !TAGGED } else { seed });
     let mut w = World {
-        seed,
+        seed: original,
         groups: [2, 1, 1],
         buffers: Vec::new(),
         views: Vec::new(),
@@ -2338,13 +8755,43 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
             w.constants.push((rp.slot, values));
         }
     }
-    let new_view = |w: &mut World, rng: &mut Rng, e: &Entry, label: String| {
+    let instance_inputs = fixed_counts && native.stage == HwStage::Cs
+        && fixed_instance_inputs(&native.code, shape, draw_seed);
+    let bounded = bounded_case(&native.code, shape);
+    // The directed voxel lighting path pairs the array shadow with
+    // cube environments in the same 512-byte record as lit materials.
+    let lighting_views = if cubes {
+        Some(lit_views(0, 27, 48))
+    } else if gather {
+        Some(lit_views(0, 10, 48))
+    } else {
+        (lighting_tile && ray_layout(&native.code, shape) == Some(RayTile::Voxel)).then(|| lit_views(0, 30, 48))
+    };
+    let (shadow_bytes, light_bytes) = gather_limits(&native.code, shape);
+    let mirror = fixed_counts && native.stage == HwStage::Ps && mirror_tables(shape, draw_seed);
+    let mut skipped = Vec::new();
+    let mut new_view = |w: &mut World, rng: &mut Rng, e: &Entry, label: String| {
         let other = shape.untyped.iter().find(|u| u.0 == e.place && seed % 2 == 0);
         let e = &Entry { kind: other.map_or(e.kind, |u| u.1), ..*e };
         let what = if e.uav { "u" } else { "t" };
         if let Kind::Image(u) = e.kind {
             let address = BUFFER_ADDRESS + w.buffers.len() as u64 * BUFFER_SPACING;
-            let (d, mut bytes) = image(rng, u, e.uav, address);
+            let packed = list.and_then(|l| l.tag) == Some(e.place) || tagged && shape.fields.iter().any(|f| f.0 == Word::Texel { place: e.place });
+            let hit = e.place == (Place::Table { slot: 0, entry: 59 }) && pre_skin_hit(&native.code);
+            let (mut d, mut bytes) = image(rng, u, e.uav, address, packed || hit);
+            if other_shadow && dual_shadow(u) {
+                switch_shadow(&mut d, &mut bytes);
+            }
+            if gather && d.ty == 9 && e.place == (Place::Heap { pick: lit_views(0, 10, 48)[0].0, offset: 0 }) {
+                switch_shadow(&mut d, &mut bytes);
+            }
+            if let Some(views) = &lighting_views && let Place::Heap { pick, offset: 0 } = e.place
+                && views.contains(&(pick, 3)) && u.other == Some(3) && d.ty == 9
+            {
+                // Use a separate stream to preserve all later inputs.
+                let cube = ImageUse { dim: 3, other: None, channels: 3, ..u };
+                (d, bytes) = image(&mut Rng::resource(seed, address), cube, false, address, false);
+            }
             if seed & LEVELS != 0 && u.filtered {
                 level_constant(&d, &mut bytes);
             }
@@ -2356,6 +8803,17 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         }
         let bytes = match e.kind {
             Kind::Raw => 16 << 10,
+            // These directed inputs bound patch and probe indices to a single tile.
+            Kind::Structured(stride) if matches!(case, Some(BufferCase::Probe(ProbePass::Verify) | BufferCase::Surface)) => (stride * ELEMENTS) as usize,
+            Kind::Structured(16) if matches!(bounded, Some(BufferCase::ShallowWater { .. }))
+                && e.place == (Place::Table { slot: 0, entry: 0 }) => 4 * 16,
+            // The job, entity, header, volume and material all use record zero.
+            Kind::Structured(stride) if bounded == Some(BufferCase::FireVolumes)
+                && matches!(e.place, Place::Table { slot: 0, entry: 2 | 5 | 8 | 10 | 13 | 18 | 25 | 26 }) => (stride * ELEMENTS) as usize,
+            // Fire reduction uses only indices zero and one. The
+            // scalar variant otherwise reserves 16 MiB per table.
+            Kind::Structured(stride) if matches!(bounded, Some(BufferCase::FireReduce { .. }))
+                && matches!(e.place, Place::Table { slot: 0, entry: 11 | 16 | 19 }) => (stride * ELEMENTS) as usize,
             Kind::Structured(stride) => {
                 // As many records as its scalar loads reach bytes, as fit.
                 let reach = shape.scalar_reach.iter().find(|r| r.0 == e.place).map_or(0, |r| r.1);
@@ -2364,7 +8822,185 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
             Kind::Typed(format) => (format_bytes(format) * ELEMENTS) as usize,
             Kind::Constants | Kind::Image(_) | Kind::Sampler { .. } => 8 << 10,
         };
-        let b = new_buffer(w, rng, bytes.min(BUFFER_SPACING as usize), format!("{label} ({what} {:?})", e.kind));
+        let bytes = bytes.min(BUFFER_SPACING as usize);
+        // Preserve the original random stream for the retained prefix,
+        // later resources and all per-record fields drawn below.
+        // Both shadow atlas kernels extract nine-bit indices for the
+        // light and its shadow. The view constants use fixed offsets
+        // through byte 1523 in the first 2048-byte record.
+        let atlas = native.stage == HwStage::Cs && matches!(
+            native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+            Some(0x5802e0a403fe07e6 | 0xd71964ca03ffef07)
+        );
+        let tiled_shadow = native.stage == HwStage::Cs && matches!(
+            native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+            Some(0xc95205ca03fee53e | 0xfda1260d03ff97fc | 0x520c51b103ff5718 | 0xb783bc5303fe1bfc |
+                0x3162285d03fe9148 | 0xd1f7fb6d03ff8bba | 0xaef9f4cd03ffcba7 | 0x544e81bc03ffb1e0 |
+                0x205a63b803fe0bef | 0x6ab499f203ff1f8a | 0xb227548803ff0bab | 0x63f6e0d603fe6bf3 |
+                0x3fd29da703fe2557 | 0x607f247403ffcb67)
+        );
+        let temporal = tiled_shadow || native.stage == HwStage::Cs && matches!(
+            native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+            Some(0x17b6eb1303ff7190 | 0x9fd0d1b803ffdb34 | 0x1ac8d3e803ff318c |
+                0x16ad7ca203ff395d | 0xa99554c703feb90b | 0x13290f8503feff18 |
+                0x7682ac9603ff8f5a | 0xf008a65803ff85db | 0x2a994e7203ff8fb2 | 0x3b308ee003ffcbc7)
+        );
+        let keep = match (e.place, e.kind) {
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if mirror && !e.uav && bytes >= 500_000 => {
+                    let count = if matches!(entry, 48 | 53) { ELEMENTS } else { 512 };
+                    bytes.min((stride * count) as usize)
+                },
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = cascade_shadow_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = alpha_draw_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = livery_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = particle_draw_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = pedestrian_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = pedestrian_visible_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = pedestrian_decal_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = mirror_decal_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && let Some(limit) = voxel_visibility_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            // Pedestrian materials can read beyond record 320 of the 420-byte array.
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && (1..=4).contains(&draw_seed)
+                    && matches!(native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+                        Some(0xbc2e1cd103fff7dc | 0x23ccab0203feb1ce | 0x87b83dab03ff1945 | 0xb52d96c303fe772d
+                            | 0xa7b26caf03ff31cc | 0x742f21d403fe4fc7 | 0x0b5353aa03ff45bc | 0xdf59144403fe9d8a
+                            | 0x3b335aef03ff1905 | 0xf6e6110f03fefb2c))
+                    && matches!((slot, entry, stride),
+                        (0, 1, 416) | (0, 2, 48) | (0, 22, 60) | (0, 24, 100) | (0, 37, 420) | (0, 50, 2044)
+                        | (0, 55, 2048) | (0, 82, 256) | (0, 87, 1472) | (0, 89, 48) | (1, 2..=4, 128)) =>
+                bytes.min((512 * stride) as usize),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if instance_inputs && !e.uav && matches!((slot, entry, stride),
+                        (0, 23, 16) | (0, 25, 76) | (0, 29, 64) | (0, 60, 912) | (0, 89, 48) | (1, 0, 4)) =>
+                bytes.min((stride * ELEMENTS).max(4096) as usize),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Cs
+                    && let Some(limit) = compute_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            // The distant shadow scene selects the first tile in the list.
+            (Place::Table { slot: 1, entry: 2 }, Kind::Structured(8))
+                if tiled_shadow && !e.uav => bytes.min(8 * ELEMENTS as usize),
+            // Temporal shadows use an eleven-bit material index. Keep
+            // the ordinary record count for the 68-byte table and the
+            // entire first record of each fixed-offset view.
+            (Place::Table { slot: 0, entry: 21 }, Kind::Structured(32))
+                if temporal && !e.uav => bytes.min(32 * 2048),
+            (Place::Table { slot: 0, entry: 1 }, Kind::Structured(68))
+                if temporal && !e.uav => bytes.min(68 * ELEMENTS as usize),
+            (Place::Table { slot: 0, entry: 9 }, Kind::Structured(2044))
+                if temporal && !e.uav => bytes.min(2044),
+            (Place::Table { slot: 0, entry: 10 }, Kind::Structured(2048))
+                if temporal && !e.uav => bytes.min(2048),
+            (Place::Table { slot: 0, entry: 0 }, Kind::Structured(136))
+                if atlas && !e.uav => bytes.min(136 * 512),
+            (Place::Table { slot: 0, entry: 27 }, Kind::Structured(512))
+                if atlas && !e.uav => bytes.min(512 * 512),
+            (Place::Table { slot: 0, entry: 24 }, Kind::Structured(2048))
+                if atlas && !e.uav => bytes.min(2048),
+            // The four fixed draws reached at most byte 16,992 across
+            // both decoration layouts. Keep all 256 ordinary records.
+            (Place::Table { slot: 1, entry }, Kind::Structured(304))
+                if fixed_counts && !e.uav && (1..=4).contains(&draw_seed)
+                    && native.stage == HwStage::Ps && decoration_records(shape, entry) =>
+                bytes.min(304 * ELEMENTS as usize),
+            // Shadow index from bits 9..18 of the light flags.
+            (Place::Table { slot: 0, entry: 0 }, Kind::Structured(136))
+                if !e.uav => bytes.min(shadow_bytes),
+            (Place::Table { slot: 0, entry: 10 }, Kind::Structured(512))
+                if !e.uav => bytes.min(light_bytes),
+            (Place::Table { slot: 1, entry: 0 }, Kind::Structured(8))
+                if terrain_update(&native.code) => bytes.min(8 * ELEMENTS as usize),
+            (Place::Table { slot: 1, entry: 1 }, Kind::Structured(100))
+                if native.code.len() == 1280 && native.code[16..24] == 0xe02e73a603ff3d63u64.to_le_bytes() =>
+                // Wind boundary record at group X * 100, at most two groups.
+                bytes.min(100 * ELEMENTS as usize),
+            (Place::Table { slot: 0, entry: 0 }, Kind::Structured(16))
+                if fixed_counts && native.code.len() == 768 && native.code[16..24] == 0x511214e403ffa9f3u64.to_le_bytes()
+                    && shape.words.contains(&(Word::View { place: Place::Table { slot: 0, entry: 4 }, byte: 0 }, Class::Count)) =>
+                // Disturbance boxes indexed by group X or the loop counter.
+                // Scalar loads need as many records as the byte reach.
+                bytes.min(16 * 16 * class_most(Class::Count).unwrap() as usize),
+            (Place::Table { slot: 1, entry: 0 }, Kind::Structured(4))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps
+                    && displacement_table(&native.code, draw_seed) => bytes.min(4096),
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps
+                    && ((1..=4).contains(&draw_seed) || draw_seed == VISIBLE_QUAD)
+                    && bytes > (stride * ELEMENTS) as usize && pixel_pair(shape, entry, stride) =>
+                (stride * ELEMENTS) as usize,
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && ((1..=4).contains(&draw_seed) || draw_seed == VISIBLE_QUAD)
+                    && let Some(limit) = pixel_tables(shape, entry, stride)
+                        .or_else(|| deferred_tables(shape, draw_seed, entry, stride)) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && (cubes || (1..=4).contains(&draw_seed))
+                    && let Some(limit) = glint_table(shape, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && bytes >= 500_000 && native.stage == HwStage::Ms
+                    && let Some(limit) = mesh_view_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                bytes.min(limit),
+            (Place::Table { slot: 1, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && bytes >= 500_000 && native.stage == HwStage::Ms
+                    && matches!(draw_seed, 1..=4 | MESH_TRIANGLE)
+                    && matches!((entry, stride), (0, 80) | (3..=8, 128) | (3..=5, 112)
+                        | (5 | 6, 24) | (2 | 9..=11, 4)) =>
+                bytes.min((512 * stride as usize).max(4096)),
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && bytes >= 500_000 && stride > 0 => {
+                    let tag = native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+                    mesh_prefix(native.stage, draw_seed, entry, stride)
+                        .or_else(|| draw_prefix(tag, draw_seed, entry, stride))
+                        .map_or(bytes, |limit| bytes.min(limit))
+                }
+            _ => bytes,
+        };
+        if keep < bytes && let Kind::Structured(stride) = e.kind {
+            skipped.push((e.place, (bytes - keep) / stride as usize));
+        }
+        let b = new_buffer(w, rng, keep, format!("{label} ({what} {:?})", e.kind));
+        rng.skip_dwords(bytes.div_ceil(4) - keep.div_ceil(4));
+        // Preserve the random stream for all other resources.
+        if e.kind == Kind::Constants && let Some(&(_, end)) = shape.scalar_reach.iter().find(|r| r.0 == e.place) {
+            let mut extra = Rng::new(seed ^ w.buffers[b].address);
+            let data = Arc::make_mut(&mut w.buffers[b].bytes);
+            while data.len() < end.min(65536).next_multiple_of(16) as usize {
+                data.extend(extra.dword(ELEMENTS).to_le_bytes());
+            }
+        }
         w.views.push(View { buffer: b, kind: e.kind, uav: e.uav });
         w.views.len() - 1
     };
@@ -2402,22 +9038,35 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
     // The views and samplers picked from the heaps: each pick's at an index of
     // its own in both (and the descriptors past it), a sampler's past the
     // samplers the code fixes, the index in the dword it names.
-    let mut picks: Vec<Pick> = shape.entries.iter().filter_map(|e| e.place.pick()).collect();
-    picks.sort_unstable();
+    let mut picks: Vec<Pick> = shape.entries.iter().filter_map(|e| e.place.pick()).chain(shape.inner.iter().map(|i| i.1)).collect();
+    picks.sort_unstable_by_key(|&p| (Some(p) != shape.heap_zero, p));
     picks.dedup();
-    // (an index read from a view past its end is 0: no view there)
-    if picks.iter().chain(shape.same.iter().map(|s| &s.0)).any(|p| matches!(p, Pick::Field { .. } | Pick::Every { .. })) {
+    // A read past a view gives 0. Vertex shaders can also test a fetched
+    // index against 0 before sampling, so give these picks nonzero indices.
+    if shape.heap_zero.is_none() && picks.iter().chain(shape.same.iter().map(|s| &s.0)).any(|p| matches!(p, Pick::Hit { .. } | Pick::Attribute { .. } | Pick::Field { .. } | Pick::Every { .. })) {
         w.heap.push(None);
     }
     let fixed = shape.entries.iter().filter_map(|e| match e.place {
         Place::Sampler(None, index) => Some(index + 1),
         _ => None,
     });
+    // The SLOD batch record in t86 doubles as a descriptor-index
+    // stream. Its dword at byte 36 is a byte offset into the indirect
+    // arguments UAV, so a dense heap index of 2 misaligns the CAS.
+    let slod = native.code.get(16..24).is_some_and(|id| matches!(
+        u64::from_le_bytes(id.try_into().unwrap()),
+        0x5548b81203ffbfe8 | 0xd6c7974c03fedf27 | 0x91a92b3e03fe33ce | 0x5057344603fff70d
+    ));
     let mut samplers_end = fixed.max().unwrap_or(0);
     let mut bases = Vec::new();
     for pick in picks {
         let samples = shape.entries.iter().any(|e| matches!(e.place, Place::Sampler(Some(p), _) if p == pick));
         let base = if samples { samplers_end.max(w.heap.len() as u32) } else { w.heap.len() as u32 };
+        let base = if slod && matches!(pick, Pick::Every { slot: 0, entry: 86, stride: 4, byte: 0, float: false }) {
+            base.next_multiple_of(4)
+        } else {
+            base
+        };
         bases.push((pick, base));
         for e in &shape.entries {
             match e.place {
@@ -2430,6 +9079,19 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
                 }
                 Place::Sampler(Some(p), offset) if p == pick => samplers_end = samplers_end.max(base + offset + 1),
                 _ => {}
+            }
+        }
+        // (and table [`INNER`]'s views where their picks put them, the first of a place's)
+        for &(id, _, offset) in shape.inner.iter().filter(|i| i.1 == pick) {
+            let at = (base + offset) as usize;
+            if w.heap.len() <= at {
+                w.heap.resize(at + 1, None);
+            }
+            if let Some(t) = w.tables.iter_mut().find(|t| t.slot == INNER).and_then(|t| t.entries.get_mut(id as usize)) {
+                match w.heap[at] {
+                    Some(v) => *t = Some(v),
+                    None => w.heap[at] = *t,
+                }
             }
         }
     }
@@ -2464,9 +9126,12 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         Class::Float if rng.below(2) == 0 => rng.float(0.0, 1.0),
         Class::Float => rng.float(-2.0, 2.0),
     };
+    let mut counts = Vec::new();
     for &(word, class) in &shape.words {
         // (each field's bits a value of its own class, but in an index or a cap)
-        let fields: Vec<_> = shape.fields.iter().filter(|f| f.0 == word && !matches!(class, Class::Index | Class::Cap)).collect();
+        let fields: Vec<_> = shape.fields.iter().filter(|f| {
+            f.0 == word && !matches!(class, Class::Index | Class::Cap) && (tagged || !matches!(word, Word::Texel { .. }))
+        }).collect();
         let mut value = || {
             fields.iter().fold(draw(&mut rng, class), |v, f| {
                 let mask = (u32::MAX >> (32 - f.2)) << f.1;
@@ -2474,13 +9139,25 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
             })
         };
         match word {
-            Word::Field { place, byte } => fill(&mut w, place, byte, value),
+            Word::Field { place, byte } => {
+                fill(&mut w, place, byte, &mut value);
+                if let Some(&(_, records)) = skipped.iter().find(|r| r.0 == place) {
+                    for _ in 0..records { value(); }
+                }
+            }
             // (but where it addresses memory: elsewhere the image's own, 0 among them, as a
             // tile's kind or a material's)
             Word::Texel { .. } if !matches!(class, Class::Coordinate | Class::Offset | Class::Cap) => {}
             Word::Texel { place } => texels(&mut w, &bases, place, value),
+            // A strided load can cover the count of its own array
+            // (cb0cddf4, byte 80). Preserve the count regardless of
+            // instruction order, without changing the random stream.
+            Word::View { place: Place::Table { .. }, .. } if class == Class::Count => counts.push((word, value())),
             _ => set(&mut w, &bases, word, value()),
         }
+    }
+    for (word, count) in counts {
+        set(&mut w, &bases, word, count);
     }
     let same = shape.same.iter().filter_map(|&(q, pick)| Some((q, bases.iter().find(|b| b.0 == pick)?.1)));
     let all: Vec<(Pick, u32)> = bases.iter().copied().chain(same).collect();
@@ -2489,7 +9166,7 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
             set(&mut w, &bases, Word::Every { slot, entry, stride, byte }, if float { (base as f32).to_bits() } else { base });
         }
     }
-    for (pick, base) in all {
+    for &(pick, base) in &all {
         let word = match pick {
             Pick::Constant { slot, dword } => Word::Constant { slot, dword },
             Pick::Table { slot, entry, byte } => Word::View { place: Place::Table { slot, entry }, byte },
@@ -2498,11 +9175,193 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
                 fill(&mut w, Place::Table { slot, entry }, byte, || index);
                 continue;
             }
-            Pick::Every { .. } => continue,
+            Pick::Every { .. } | Pick::Attribute { .. } | Pick::Hit { .. } => continue,
         };
         set(&mut w, &bases, word, base);
     }
+    if face {
+        let _ = set_prefilter_face(&mut w, seed as u32 - 1);
+    }
+    if shape.draw.as_ref().is_some_and(|d| d.pixel.is_some()) {
+        let _ = fire_list(&native.code, &mut w);
+    } else if shape.draw.is_none() {
+        if fire_resolve(&native.code, shape) {
+            let _ = place_fire_list(&mut w, true, [32, 42, 84]);
+        }
+        // Pre-skinned paraboloid shadows multiply a ten-bit bin by
+        // the low 26 bits of s5 to address a counter in u4. Model packed
+        // dword counters, starting at zero for the first append.
+        if native.code.get(16..24).is_some_and(|id| matches!(
+            u64::from_le_bytes(id.try_into().unwrap()),
+            0xda8d951403fe8d00 | 0x4690b67303fe5b1f
+        )) && let Some(t) = w.tables.iter().find(|t| t.slot == 0)
+            && let Some(&Some(k)) = t.entries.get(4)
+            && w.views[k].uav && w.views[k].kind == Kind::Raw
+            && let Some((_, constants)) = w.constants.iter_mut().find(|(slot, _)| *slot == 1)
+            && let Some(stride) = constants.first_mut()
+        {
+            *stride = (*stride & !0x03ff_ffff) | 4;
+            Arc::make_mut(&mut w.buffers[w.views[k].buffer].bytes).fill(0);
+            if let Some(&Some(params)) = t.entries.get(1)
+                && let Some(&Some(list)) = w.heap.get(1)
+                && let Some(&Some(mesh)) = w.heap.get(3)
+                && [(params, 12), (list, 176), (mesh, 84)].into_iter()
+                    .all(|(k, n)| w.buffers[w.views[k].buffer].bytes.len() >= n)
+            {
+                let mut put = |k: usize, at: usize, words: &[u32]| {
+                    let data = Arc::make_mut(&mut w.buffers[w.views[k].buffer].bytes);
+                    for (i, word) in words.iter().enumerate() {
+                        data[at + i * 4..at + i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                };
+                // The parameter record points to batch headers, transforms
+                // and a work list. Each group processes a separate meshlet.
+                put(params, 0, &[128, 256, 96]);
+                put(list, 96, &[0, 0x10001]);
+                put(mesh, 0, &[4, 0]);
+                for i in 0..2 {
+                    // A 24-byte batch record selects the meshlet view,
+                    // the vertex base, the output range and its counter.
+                    put(list, 128 + i * 24, &[3, 0, 0, 0, ((i as u32) << 20) | (i as u32 * 4), 0]);
+                    put(mesh, 12 + i * 16, &[2, 0]);
+                }
+                put(mesh, 76, &[0x0001_0000, 2]);
+            }
+        }
+        if slod && let Some(table) = w.tables.iter().find(|t| t.slot == 0)
+            && let Some(&Some(view)) = table.entries.get(185)
+        {
+            // The dense batch record has four instances and two
+            // four-entry ranges. Its group count is initialized by
+            // compare-exchange and decremented once per group.
+            w.groups = [1, 1, 1];
+            let offset = 4 + (4 + 4) * 20;
+            Arc::make_mut(&mut w.buffers[w.views[view].buffer].bytes)[offset..offset + 4].fill(0);
+        }
+        if native.code.get(16..24) == Some(&SCREEN_PROBE_MISS.to_le_bytes()[..])
+            && let Some(t) = w.tables.iter().find(|t| t.slot == 0)
+            && let Some(&Some(k)) = t.entries.get(28)
+            && w.views[k].kind == Kind::Structured(2044)
+        {
+            let grid = &mut w.buffers[w.views[k].buffer].bytes;
+            probe_miss_cascades(Arc::make_mut(grid).as_mut_slice());
+        }
+        let _ = static_particles(&native.code, &mut w);
+        if ambient_lightning(&native.code, shape) {
+            w.groups = [1, 1, 1];
+        }
+        if ray_tile_sort(&native.code, shape) {
+            let _ = ray_tile_lists(&mut w);
+        }
+        if let Some(case) = case {
+            let _ = place_buffer_case(&mut w, case, case_seed as u32);
+        } else if let Some(case) = bounded {
+            // Keep random inputs within the program's dispatch and list bounds.
+            let _ = place_buffer_case(&mut w, case, 0);
+        }
+        if lighting_tile {
+            if let Some(entry) = diffuse_pass(&native.code) {
+                let _ = diffuse_tile(entry, &mut w);
+            } else if let Some(pass) = ray_layout(&native.code, shape) {
+                let _ = ray_tile(pass, &mut w);
+            } else {
+                let _ = gather_tile(&native.code, &mut w);
+            }
+        }
+        // CS projected decal trails use the second dword of each mesh
+        // record to select a 128-byte section of the 384-byte material.
+        if native.code.get(16..24) == Some(&0x1470b11003fff59bu64.to_le_bytes()[..])
+            && let Some(t) = w.tables.iter().find(|t| t.slot == 1)
+            && let Some(&Some(k)) = t.entries.first()
+            && w.views[k].kind == Kind::Structured(120)
+            && let Some(&Some(stack)) = t.entries.get(7)
+            && w.views[stack].kind == Kind::Structured(4) && w.views[stack].uav
+        {
+            // u7 is a free list. Retiring a trail reserves the next
+            // slot, then waits for its claimed tag (11) before storing
+            // the available tag (10) and trail index.
+            let words = Arc::make_mut(&mut w.buffers[w.views[stack].buffer].bytes);
+            for (i, slot) in words.chunks_exact_mut(4).enumerate() {
+                let value = if i == 0 { 0u32 } else { 0xc000_0000 };
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            for mesh in Arc::make_mut(&mut w.buffers[w.views[k].buffer].bytes).chunks_exact_mut(120) {
+                let index = u32::from_le_bytes(mesh[4..8].try_into().unwrap());
+                mesh[4..8].copy_from_slice(&(index % 3).to_le_bytes());
+            }
+        }
+        // CSComputeTreeAnimVelocity searches 176-byte records for a range
+        // covering each lane. Give two groups one contiguous range with
+        // distinct output slots and alternate packed and float3 positions.
+        if native.code.get(16..24) == Some(&0x1c97506d03fe7390u64.to_le_bytes()[..]) {
+            set(&mut w, &[], Word::Constant { slot: 2, dword: 0 }, 0);
+            set(&mut w, &[], Word::Constant { slot: 2, dword: 1 }, 1);
+            for (byte, value) in [(0, 0), (4, if seed & 1 == 0 { 12 } else { 8 }), (64, 0), (68, 64), (76, 0)] {
+                set(&mut w, &[], Word::View { place: Place::Table { slot: 0, entry: 14 }, byte }, value);
+            }
+        }
+        if pre_skin_hit(&native.code) {
+            let _ = place_pre_skin_hits(&mut w, &bases);
+        }
+        if attachment_nodes(&native.code).is_some() {
+            decal_attachment(&mut w, &bases);
+        }
+        let _ = decal_stack(&native.code, &mut w);
+        let _ = probe_hits(&native.code, &mut w);
+        let _ = voxel_tiles(&native.code, &mut w);
+        let _ = temporal_viewport(&native.code, &mut w);
+    }
+    if let Some(list) = list {
+        resolve_hit(&mut w, list);
+        // Layered character materials use bytes 100 and 104 as byte
+        // offsets into the layer buffer. Put the count beyond the first
+        // 128-byte layer so it cannot overwrite its texture indices.
+        // On this path byte 108 selects a raw view for scalar loads,
+        // though another path samples a texture through the same field.
+        let layers = Pick::Every { slot: 0, entry: 81, stride: 128, byte: 124, float: false };
+        let material = |byte| Pick::Field { slot: 0, entry: 36, byte, float: false };
+        if shape.entries.contains(&Entry { place: Place::Table { slot: 0, entry: 81 }, kind: Kind::Raw, uav: false })
+            && bases.iter().any(|p| p.0 == layers)
+            && bases.iter().any(|p| p.0 == material(108))
+            && let Some(&(_, raw)) = bases.iter().find(|p| p.0 == material(12))
+            && let Some(Some(view)) = w.heap.get(raw as usize)
+            && matches!(w.views[*view].kind, Kind::Raw)
+        {
+            let count = 0x300;
+            for (entry, byte, value) in [(36, 108, raw), (36, 100, count), (36, 104, 0), (81, count, 1)] {
+                set(&mut w, &[], Word::View { place: Place::Table { slot: 0, entry }, byte }, value);
+            }
+        }
+        // In character materials the same field can point to a 1D
+        // lookup or a sampled 2D image. The queued hit takes the
+        // latter path. Pick its own descriptor for material zero.
+        let texture = Pick::Every { slot: 0, entry: 36, stride: 116, byte: 60, float: false };
+        if let Some(&(_, index)) = bases.iter().find(|p| p.0 == texture)
+            && let Some(Some(view)) = w.heap.get(index as usize)
+            && matches!(w.views[*view].kind, Kind::Image(ImageUse { dim: 1, filtered: true, .. }))
+        {
+            set(&mut w, &[], Word::View { place: Place::Table { slot: 0, entry: 36 }, byte: 60 }, index);
+        }
+    }
     if let Some(m) = shape.draw.as_ref().and_then(|d| d.mesh.as_ref()) {
+        let fire = foliage_fire(&native.code) && seed_fire_list(&mut w, true).is_some();
+        if (seed == MESH_TRIANGLE || fire && (MESH_TRIANGLE..=MESH_TRIANGLE + 3).contains(&seed))
+            && let Some((place, slot)) = mesh_triangle(shape)
+        {
+            // One meshlet. A 12-byte header, one 16-byte record
+            // (vertex and primitive counts minus one, offsets zero),
+            // three 7-bit local indices, then three 16-bit vertex IDs.
+            let words = [1, 1, 0, 2, 0, 0, 0, (1 << 7) | (2 << 14), 1 << 16, 2];
+            for (i, value) in words.into_iter().enumerate() {
+                set(&mut w, &[], Word::View { place, byte: 4 * i as u32 }, value);
+            }
+            // Sixteen streams with 16-byte strides and space for four
+            // vertices each, past the header of the root buffer.
+            for i in 0..16 {
+                let value = ((512 + 64 * i) << 7) | (16 << 3);
+                set(&mut w, &[], Word::Root { slot, byte: i * 4 }, value);
+            }
+        }
         // The capture, of zeros (the host's culled primitive): the stream and the vertices both.
         let bytes = vec![0u8; 4 * m.slot() * (w.groups[0] * m.threads) as usize];
         let address = BUFFER_ADDRESS + w.buffers.len() as u64 * BUFFER_SPACING;
@@ -2514,8 +9373,87 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         // The items, how often they are drawn and the vertices that come
         // out (a strip of the most vertices is the most triangles).
         let (items, instances, out) = match (&d.vertex, &d.pixel) {
-            (Some(v), _) => (attributes(&mut rng, v), INSTANCES, VERTICES * INSTANCES),
-            (_, Some(p)) => (pixels(&mut rng, d, p), 1, SIDE * SIDE),
+            (Some(v), _) => {
+                let mut items = attributes(&mut rng, v, &all);
+                if let Some(entry) = octa_basis(&native.code, shape) {
+                    let _ = select_octa_basis(&mut w, entry, None);
+                }
+                // VS_Sheet indexes embedded float3 positions at 0x2ac and
+                // float2 UVs at 0x2f4 by vertex ID. Each table describes
+                // two triangles. A seventh vertex would read past the UVs.
+                if native.code.get(16..24) == Some(&0xb456b81103fe1f5du64.to_le_bytes()[..]) {
+                    items.truncate(6);
+                }
+                let out = items.len() as u32 * INSTANCES;
+                (items, INSTANCES, out)
+            }
+            (_, Some(p)) => {
+                let mut items = pixels(&mut rng, d, p);
+                // Both the uniform and per-lane fire walks start at flat
+                // attr9.x (0x19b0). Head zero visits a record then stops.
+                if native.code.get(16..24) == Some(&TEXTURED_FIRE.to_le_bytes()[..])
+                    && let Some(&(_, row)) = p.attributes.iter().find(|&&(attr, _)| attr == 9)
+                    && place_fire_list(&mut w, false, [32, 42, 84]).is_some()
+                {
+                    for item in &mut items { item[4 * row as usize] = 0; }
+                }
+                if (HAIR_GBUFFER + 1..=HAIR_GBUFFER + 4).contains(&seed) && hair_gbuffer(&native.code, shape) {
+                    let _ = hair_pixels(&mut w, (seed - HAIR_GBUFFER) as u32);
+                }
+                if (DEPTH_INPUT + 1..=DEPTH_INPUT + 4).contains(&seed)
+                    && let Some(resolve) = depth_input(&native.code, shape)
+                {
+                    let _ = depth_pixels(&mut w, resolve, (seed - DEPTH_INPUT) as u32);
+                }
+                if (REGION_MASK + 1..=REGION_MASK + 4).contains(&seed)
+                    && let Some((rows, ellipsoid)) = region_rows(&native.code, shape)
+                {
+                    let _ = region_mask(&mut w, &mut items, rows, ellipsoid, (seed - REGION_MASK) as u32);
+                }
+                // PS_fallenSnowCoverage divides both UVs by the high half of
+                // s11. A zero tile size gives infinities and then NaNs on
+                // some drivers. Preserve the packed low half and valid sizes.
+                if native.code.get(16..24) == Some(&0x122138f203ff0568u64.to_le_bytes()[..])
+                    && let Some(v) = w.tables.iter().find(|t| t.slot == 1).and_then(|t| *t.entries.get(1)?)
+                    && let Some(size) = Arc::make_mut(&mut w.buffers[w.views[v].buffer].bytes).get_mut(30..32)
+                    && size == [0, 0]
+                {
+                    size.copy_from_slice(&(SIDE as u16).to_le_bytes());
+                }
+                // Trail map pixel shaders wrap the 8x8 draw modulo
+                // trunc(1 / constants.x) before a non-atomic texel update.
+                // A shorter period lets pixels overwrite each other's work.
+                // Keep the randomized offsets and vary the wrap boundary.
+                let trail_entry = native.code.get(16..24).and_then(|bytes| match u64::from_le_bytes(bytes.try_into().ok()?) {
+                    0xebdda46103fedbc0 | 0x8f0449da03ffb791 | 0x5a10eb2503ff5755 => Some(2), // clear and set mask
+                    0x4dc9eaef03ffc933 => Some(4), // grass path
+                    0xc0047ab203fe47a9 | 0x40266b4b03fe6fc1 => Some(5), // mud circle, grass bitmap
+                    0x39154c1603ff6d32 => Some(6), // deep surface circle
+                    0xd977883d03ffcd62 => Some(7), // path
+                    0x104a225e03ff4bd2 => Some(8), // explosion circle
+                    _ => None,
+                });
+                if let Some(entry) = trail_entry {
+                    let period = SIDE << (seed % 3);
+                    let place = Place::Table { slot: 0, entry };
+                    set(&mut w, &[], Word::View { place, byte: 0 }, (1.0 / period as f32).to_bits());
+                }
+                if native.code.get(16..24) == Some(&0x7595d5c003fe316du64.to_le_bytes()[..])
+                    && let Some(&(_, row)) = p.attributes.iter().find(|a| a.0 == 0)
+                {
+                    depth_mask_pixels(&mut w, &mut items, row as usize);
+                }
+                // PS_ProjDecalTrail indexes a field at 180 + attr4.z * 92
+                // in each 420-byte record. Only three slots fit.
+                if native.code.get(16..24) == Some(&0x8062022903ffdbfdu64.to_le_bytes()[..])
+                    && let Some(&(_, row)) = p.attributes.iter().find(|a| a.0 == 4)
+                {
+                    for item in &mut items {
+                        item[4 * row as usize + 2] %= 3;
+                    }
+                }
+                (items, 1, SIDE * SIDE)
+            }
             _ => (triangles(&mut rng, d), 1, TRIANGLES * 3 * d.max_vertices.saturating_sub(2).max(1)),
         };
         let stride = 4 * items[0].len() as u32;
@@ -2523,11 +9461,51 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
         w.buffers.push(Buffer { address: at(&w), bytes: Arc::new(bytes), label: "vertices".to_owned(), image: None });
         // A pixel program's targets as cleared, so that a pixel it keeps is written whatever
         // it exports (zeros too) and one it drops is not; other stream output from zeros.
-        let cleared: Vec<u32> = d.stream.iter().map(|s| d.pixel.as_ref().map_or(0, |p| p.cleared(s.0))).collect();
+        let cleared: Vec<u32> = d.stream.iter().map(|s| s.zip(d.pixel.as_ref()).map_or(0, |(s, p)| p.cleared(s.0))).collect();
         let bytes = (0..out).flat_map(|_| cleared.iter().flat_map(|c| c.to_le_bytes())).collect();
         w.buffers.push(Buffer { address: at(&w), bytes: Arc::new(bytes), label: "stream output".to_owned(), image: None });
         let n = w.buffers.len();
         w.drawn = Some(Drawn { vertices: n - 2, stride, stream: n - 1, instances });
+    }
+    if let Some(tag) = native.code.get(16..24)
+        && let Some(stride) = bvh_output_stride(u64::from_le_bytes(tag.try_into().unwrap()))
+        && let Some(table) = w.tables.iter().find(|t| t.slot == 0)
+        && let Some(Some(id)) = table.entries.get(14)
+        && let Some(view) = w.views.get(*id)
+        && matches!(view.kind, Kind::Structured(176)) && !view.uav
+    {
+        bvh_output_records(stride, Arc::make_mut(&mut w.buffers[view.buffer].bytes).as_mut_slice());
+    }
+    if gather {
+        // A classified tile is indexed by group Y. Two groups along X
+        // can otherwise write the very same pixels.
+        w.groups = [1; 3];
+        let table = w.tables.iter().find(|t| t.slot == 0).expect("gather lights");
+        let records = |entry: usize| w.views[table.entries[entry].unwrap()].buffer;
+        let lights = records(10);
+        let shadows = records(0);
+        // Nine-bit light and shadow indices. Point lights use the two
+        // cube views, and their shadow records select the array sampler.
+        for row in Arc::make_mut(&mut w.buffers[lights].bytes).chunks_exact_mut(512).take(512) {
+            for (dst, f) in row[..12].chunks_exact_mut(4).zip([2f32, 3., 4.]) {
+                dst.copy_from_slice(&f.to_le_bytes());
+            }
+            row[20..26].copy_from_slice(&[0, 0, 0, 0, 0, 60]);
+            row[32..38].copy_from_slice(&[0, 60, 0, 0, 0, 0]);
+            row[27] &= 0x3f;
+            // The second cube LOD is 40 times the half at +44.
+            // Use 1/32 so both mip levels can contribute.
+            row[44..46].copy_from_slice(&0x2800u16.to_le_bytes());
+        }
+        for row in Arc::make_mut(&mut w.buffers[shadows].bytes).chunks_exact_mut(136).take(512) {
+            row[0] &= !3;
+        }
+    }
+    if let Some(input) = visible {
+        show_visible(&mut w, input);
+    }
+    for (slot, values) in &mut w.constants {
+        diffusion_dimensions(&native.code, *slot, values);
     }
     w
 }
@@ -2535,12 +9513,17 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
 /// The items of the [`VERTICES`] vertices of a vertex program's world: each
 /// float attribute dword a float from -2 to 2 or from 0 to 1, each integer
 /// one an index; one dword of nothing where the program has no attribute.
-fn attributes(rng: &mut Rng, v: &VertexDraw) -> Vec<Vec<u32>> {
+fn attributes(rng: &mut Rng, v: &VertexDraw, picks: &[(Pick, u32)]) -> Vec<Vec<u32>> {
     let item = |rng: &mut Rng| -> Vec<u32> {
-        let dword = |&(_, float): &(Option<u8>, bool)| match (float, rng.below(2)) {
-            (true, 0) => rng.float(-2.0, 2.0),
-            (true, _) => rng.float(0.0, 1.0),
-            (false, _) => rng.below(ELEMENTS),
+        let dword = |&(reg, float): &(Option<u8>, bool)| {
+            if let Some(vgpr) = reg && let Some(&(_, base)) = picks.iter().find(|x| x.0 == Pick::Attribute { vgpr }) {
+                return base;
+            }
+            match (float, rng.below(2)) {
+                (true, 0) => rng.float(-2.0, 2.0),
+                (true, _) => rng.float(0.0, 1.0),
+                (false, _) => rng.below(ELEMENTS),
+            }
         };
         if v.attributes.is_empty() { vec![0] } else { v.attributes.iter().map(dword).collect() }
     };
@@ -2557,11 +9540,14 @@ fn attributes(rng: &mut Rng, v: &VertexDraw) -> Vec<Vec<u32>> {
 /// index, the same in a pixel's three; their positions a triangle around
 /// the pixel's centre that reaches no other centre, clockwise (the host's
 /// front), or where the program reads whether its pixel faces the front,
-/// either way, at a depth from 0 to 1 with w 1.
+/// either way, at a depth from 0 to 1 with w 1. In a block of [`whole_quad`]
+/// its top left pixel's triangle covers the four centres and no other, and
+/// the other three pixels hold its item at a point (a triangle that covers
+/// nothing).
 fn pixels(rng: &mut Rng, d: &Draw, p: &PixelDraw) -> Vec<Vec<u32>> {
     let halves: Vec<u32> = p.halves.iter().flat_map(|h| h.1.iter().flatten().copied()).collect();
     let facing = p.loaded.iter().any(|l| l.1 == shaders::io::Input::FrontFace);
-    let mut items = Vec::new();
+    let mut items: Vec<Vec<u32>> = Vec::new();
     for at in 0..SIDE * SIDE {
         let item: Vec<u32> = (0..)
             .zip(&p.item)
@@ -2578,9 +9564,17 @@ fn pixels(rng: &mut Rng, d: &Draw, p: &PixelDraw) -> Vec<Vec<u32>> {
         let r = rng.next_u64();
         let z = (r >> 40) as f32 / (1u64 << 24) as f32;
         let (x, y) = ((at % SIDE) as f32 + 0.5, (at / SIDE) as f32 + 0.5);
+        let first = block_first(at);
+        if whole_quad(at) && at != first {
+            let at = 3 * first as usize;
+            let point = items[at].clone();
+            items.extend([point.clone(), point.clone(), point]);
+            continue;
+        }
         // (the way it faces by a bit the depth does not take)
         let back = facing && r & 1 == 1;
-        for (dx, dy) in [(-0.4, -0.4), if back { (0.0, 0.4) } else { (0.4, -0.4) }, if back { (0.4, -0.4) } else { (0.0, 0.4) }] {
+        let (a, b, c) = if whole_quad(at) { ((-0.95, -0.05), (1.95, -0.05), (0.5, 1.7)) } else { ((-0.4, -0.4), (0.4, -0.4), (0.0, 0.4)) };
+        for (dx, dy) in [a, if back { c } else { b }, if back { b } else { c }] {
             let mut item = item.clone();
             let ndc = [(x + dx) * 2.0 / SIDE as f32 - 1.0, 1.0 - (y + dy) * 2.0 / SIDE as f32, z, 1.0];
             item[4 * d.position_row as usize..][..4].copy_from_slice(&ndc.map(f32::to_bits));
@@ -2670,18 +9664,19 @@ const IMAGE_FORMATS: [(u16, u32, u8, u8, Channel); 20] = [
 /// normalized one) with the channels a gather takes;
 /// PCF's of 32-bit float or 16-bit unorm channels, as the host compares in;
 /// an unordered view's of one or four 32-bit channels, which every host
-/// loads typed from and whose texels compare as dwords (one, of 32 bits, for atomics). Its size, slices
+/// loads typed from and whose texels compare as dwords (those atomics change, or two
+/// for atomics of 64 bits, which a host takes on those alone). Its size, slices
 /// and (but an unordered view's, of one level) levels are the seed's.
-fn image(rng: &mut Rng, u: ImageUse, uav: bool, address: u64) -> (interp::ImageDescriptor, Vec<u8>) {
+fn image(rng: &mut Rng, u: ImageUse, uav: bool, address: u64, packed: bool) -> (interp::ImageDescriptor, Vec<u8>) {
     let u = ImageUse { dim: match u.other { Some(other) if rng.below(2) == 1 => other, _ => u.dim }, ..u };
     let fits = |&&(code, _, channels, bytes, channel): &&(u16, u32, u8, u8, Channel)| {
         (channel == Channel::Uint) == u.integers
-            && (!(u.floats && u.integers) || bytes == 4)
-            // An image atomics change is of one 32-bit channel; a load of more reads the rest by its DST_SEL (0, w 1).
-            && (channels >= u.channels || u.atomic)
-            && (!uav || bytes == 4 && channels != 2)
+            && (!(packed || u.floats && u.integers) || bytes == 4)
+            // An image atomics change is of their 32-bit channels; a load of more reads the rest by its DST_SEL (0, w 1).
+            && (channels >= u.channels || u.atomic != 0)
+            && (!uav || bytes == 4 && (channels != 2 || u.atomic == 2))
             && (!u.compare || matches!(code, 7 | 22))
-            && (!u.atomic || channels == 1 && bytes == 4)
+            && (u.atomic == 0 || channels == u.atomic && bytes == 4)
     };
     let formats: Vec<_> = IMAGE_FORMATS.iter().filter(fits).collect();
     let &(format, _, channels, bytes, channel) = formats[rng.below(formats.len() as u32) as usize];
@@ -2737,18 +9732,29 @@ fn image(rng: &mut Rng, u: ImageUse, uav: bool, address: u64) -> (interp::ImageD
 /// past a face's edge then reads the same whether it crosses into the next face, as the
 /// console's and the host's seamless filtering do, or clamps to the face, as the reference does.
 fn cube_edges(d: &interp::ImageDescriptor, bytes: &mut [u8]) {
-    let layout = interp::ImageLayout::of(d).expect("a world's image format");
-    let (mut at, e) = (0, layout.element as usize);
-    for m in 0..=u32::from(d.max_mip) {
-        let (n, texel) = ((d.width >> m).max(1), bytes[at..at + e].to_vec());
-        for (x, y, face) in (0..n * n * 6).map(|i| (i % n, i / n % n, i / n / n)) {
-            if x.min(y) == 0 || x.max(y) == n - 1 {
-                let t = at + layout.texel_offset(m, [x, y, face]).expect("a texel of the cube");
-                bytes[t..t + e].copy_from_slice(&texel);
-            }
+    let e = interp::ImageLayout::of(d).expect("a world's image format").element as usize;
+    for at in (0..bytes.len()).step_by(e) {
+        if let (level, true) = cube_edge(d, at) {
+            bytes.copy_within(level..level + e, at);
         }
-        at += layout.level_bytes(m);
     }
+}
+
+/// Of byte `at` of cube `d`'s levels: where its level begins, and whether its texel is on a
+/// face's edge ([`cube_edges`]).
+pub(crate) fn cube_edge(d: &interp::ImageDescriptor, at: usize) -> (usize, bool) {
+    let layout = interp::ImageLayout::of(d).expect("a world's image format");
+    let mut level = 0;
+    for m in 0..=u32::from(d.max_mip) {
+        let (n, size) = ((d.width >> m).max(1) as usize, layout.level_bytes(m));
+        if at < level + size {
+            let t = (at - level) / layout.element as usize;
+            let (x, y) = (t % n, t / n % n);
+            return (level, x.min(y) == 0 || x.max(y) == n - 1);
+        }
+        level += size;
+    }
+    (level, false)
 }
 
 /// Each level of image `d` (`bytes`) its first texel throughout ([`LEVELS`]).
@@ -2807,12 +9813,39 @@ fn fill(w: &mut World, place: Place, byte: u32, mut value: impl FnMut() -> u32) 
     }
 }
 
+/// Reserve a fresh, nonzero heap slot for an alias of the fixed console
+/// structure. The host must install its acceleration structure at that slot
+/// before marking it in the shift table. Run after fuzzing and pin_caps.
+pub fn select_heap_scene(shape: &Shape, w: &mut World, table: u8, dword: u32) -> Result<u32, String> {
+    let view = w.tables.iter().find(|t| t.slot == table)
+        .and_then(|t| *t.entries.get(dword as usize / 8)?)
+        .and_then(|v| w.views.get(v).copied())
+        .ok_or("missing structure view")?;
+    let slot = w.heap.len().max(1);
+    if shape.fixed_scene.is_empty() || view.uav || w.buffers[view.buffer].image.is_some()
+        || slot >= shaders::emit::SLOT_STRIDES_COUNT as usize
+    {
+        return Err("cannot bind the selected heap structure".into());
+    }
+    w.heap.resize(slot, None);
+    w.heap.push(Some(w.views.len()));
+    w.views.push(view);
+    for &word in &shape.fixed_scene {
+        set(w, &[], word, slot as u32);
+    }
+    Ok(slot as u32)
+}
+
 /// A walk's cap as the title sets it ([`Class::Cap`]).
 pub const CAP: u32 = 0xFFFF;
 
-/// Sets each walk cap of `shape` in `w` as the title sets it, but one in a view the program
-/// picks from the heap.
+/// Restore the fixed scene selectors and the title's walk caps after fuzzing.
+/// Caps in views picked from the heap are left alone.
 pub fn pin_caps(shape: &Shape, w: &mut World) {
+    // Fuzzing may have changed the light's structure selector.
+    for &word in &shape.fixed_scene {
+        set(w, &[], word, 0);
+    }
     for &(word, _) in shape.words.iter().filter(|w| w.1 == Class::Cap) {
         set(w, &[], word, CAP);
     }
@@ -3045,21 +10078,45 @@ pub struct Console {
     /// with those a unit up and down: within a few units of the reference's
     /// there ([`Verdict::Regrouped`]).
     pub regrouped: Vec<(usize, usize)>,
+    /// (buffer, dword, bits) produced by a loop reciprocal, mesh or pixel normalization replay.
+    pub reciprocal_words: Vec<(usize, usize, u32)>,
+    /// All words changed by taking fine derivatives for divergent
+    /// 2D LOD queries. Compare the entire set bit for bit.
+    pub fine_lod_words: Vec<(usize, usize, u32)>,
+    /// Complete set of changed words from a triangle edge replay.
+    pub edge_words: Vec<(usize, usize, u32)>,
+    /// Exact color words from the replay including implicit 2D sample conversion.
+    pub sample_rtz_words: Vec<(usize, usize, u32)>,
+    /// Complete live vertex channel from one fixed instruction replay.
+    pub mixed_fma: Vec<(usize, usize, u32)>,
     /// The dwords (not `raced`) the order the groups and their waves run in
     /// decides through what atomics hand out (an append's slot), found by
     /// running them in another order ([`run_console`]): compared as each
     /// buffer's multiset ([`Verdict::AppendOrder`]).
     pub appended: Vec<(usize, usize)>,
+    /// Complete alternate dispatches for two-group decal and particle allocators.
+    /// When present, each device must match one whole result exactly.
+    pub allocations: Option<Vec<Vec<Mismatch>>>,
+    /// Integer reductions and single-writer swaps. Compare every bit even if nearby floats
+    /// would compare equal.
+    pub sums: Vec<(usize, usize)>,
+    /// Packed colors or tile records carried by float views. Compare every bit.
+    pub packed_output: Option<usize>,
+    /// Complete packed output from the isolated RTZ replay, when available.
+    pub packed_rtz: Option<Arc<Vec<u8>>>,
     /// What of the program the first run took ([`took`]).
     pub took: Took,
     /// Each lane's ray-tracing node tests ([`run_console`]): the node's
     /// address and the ray ([`interp::Memory::ray`]).
     pub rays: Vec<(u64, interp::bvh::Ray)>,
+    /// The dwords the host's stream output does not capture ([`Prepared::verdict`]): not
+    /// compared, counted ([`Verdict::Unstreamed`]).
+    pub unstreamed: Vec<(usize, usize)>,
 }
 
 impl From<Vec<Vec<u8>>> for Console {
     fn from(buffers: Vec<Vec<u8>>) -> Self {
-        Console { buffers: buffers.into_iter().map(Arc::new).collect(), raced: Vec::new(), approximate: None, nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), appended: Vec::new(), took: Took::default(), rays: Vec::new() }
+        Console { buffers: buffers.into_iter().map(Arc::new).collect(), raced: Vec::new(), approximate: None, nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), reciprocal_words: Vec::new(), fine_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), mixed_fma: Vec::new(), sums: Vec::new(), packed_output: None, packed_rtz: None, appended: Vec::new(), allocations: None, took: Took::default(), rays: Vec::new(), unstreamed: Vec::new() }
     }
 }
 
@@ -3106,22 +10163,96 @@ pub fn run_console(native: &NativeProgram, w: &World) -> Result<Console, String>
     console_nudged(native, w, false)
 }
 
+/// Record one alternative traversal for scene comparisons. Preserve
+/// the ordinary reference, including its hit order and race exclusions.
+pub fn replay_triangle_edges(native: &NativeProgram, w: &World, c: &mut Console) -> Result<(), String> {
+    let (alt, ..) = run_groups(native, w, w.groups, How { precise_edges: true, ..How::default() })?;
+    c.edge_words = disagreements(&c.buffers, std::slice::from_ref(&alt)).into_iter()
+        .map(|(k, i)| (k, i, u32::from_le_bytes(alt[k][4 * i..4 * i + 4].try_into().expect("word"))))
+        .collect();
+    Ok(())
+}
+
+// All typed float4 stores in these programs carry integers. BVH writes
+// packed normals, tangents and motion. Upscale_PerProbeData stores a
+// 6:5:5 word, two integer coordinates and RGB9E5 at entries 11, 12, 13.
+fn integer_attributes(tag: u64) -> bool {
+    tag == 0xde1ef9ea03fe8bc2 || matches!(bvh_output_stride(tag), Some(1 | 2))
+}
+
+fn integer_attribute_words(w: &World) -> impl Iterator<Item = (usize, usize)> + '_ {
+    w.views.iter().filter(|v| v.uav && matches!(v.kind, Kind::Typed(77)))
+        .flat_map(|v| (0..w.buffers[v.buffer].bytes.len() / 4).map(move |i| (v.buffer, i)))
+}
+
+// The primary skinning stream packs a position across two words. The low
+// byte of word zero belongs to Y even when X makes it look like a NaN.
+// The four-byte layout packs all three axes into a single integer.
+fn packed_positions(w: &World, entry: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    let buffer = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let constants = &w.buffers[buffer(1, entry)?].bytes;
+    let flags = u32::from_le_bytes(constants.get(52..56)?.try_into().ok()?);
+    let count = u32::from_le_bytes(constants.get(56..60)?.try_into().ok()?);
+    if flags & 0x2000_0000 != 0 {
+        return None;
+    }
+    let k = buffer(0, if flags & 0x0300_0000 == 0 { 24 } else { 25 })?;
+    let start = (flags as usize & 0x00ff_ffff) * 4 + 8;
+    let stride = if flags & 0x1000_0000 == 0 { 2 } else { 1 };
+    let end = start + stride * count.min(w.groups[0].saturating_mul(32)) as usize;
+    Some((start..end.min(w.buffers[k].bytes.len() / 4)).map(move |i| (k, i)))
+}
+
 /// [`run_console`], with `wide` its [`Console::approximate`] also by
 /// [`nudged_dwords`]' nudges of the sites' own.
 fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Console, String> {
     let run = |groups, how| run_groups(native, w, groups, how).map(|r| (r.0, r.1));
-    let (buffers, contended, took, rays, stored) = run_groups(native, w, w.groups, How::default())?;
+    let (buffers, contended, took, rays, stored, counters) = run_groups(native, w, w.groups, How::default())?;
     let mut raced = contended_dwords(w, &contended);
     let dword = |bytes: &[u8], i: usize| bytes.get(i * 4..i * 4 + 4).map(|d| u32::from_le_bytes(d.try_into().expect("4")));
     if matches!(&native.io, StageIo::Cs(io) if io.lds_bytes() > 0) {
         let filled = LDS_FILLS.map(|lds| run(w.groups, How { lds, ..How::default() }).map(|r| r.0)).into_iter().collect::<Result<Vec<_>, _>>()?;
+        // Uniform fills leave a triangle whose indices miss the
+        // initialized vertices degenerate. Vary the coordinates too.
+        if terrain_case(&native.code).is_some() {
+            let varied = LDS_FILLS.map(|lds| run(w.groups, How { lds, varied_lds: true, ..How::default() }).map(|r| r.0))
+                .into_iter().collect::<Result<Vec<_>, _>>()?;
+            raced.extend(lds_decided(w, &buffers, &varied));
+        }
         raced.extend(lds_decided(w, &buffers, &filled));
     }
-    raced.extend(halves(native, &buffers, &took, |how| run(w.groups, how).map(|r| r.0))?);
+    // A clipped 16x16 alpha tile leaves v12..v20 undefined in the
+    // lanes outside the bounds at 0xe8. The quad permutations at 0x550
+    // fetch inactive lanes. Even a complete quad can read stale lane 32
+    // at 0x8d0..0x8f8. Probe the initial registers, preserving all writes.
+    if alpha_mip(&native.code) {
+        for mip_scratch in [1.0f32.to_bits(), (-0.5f32).to_bits()] {
+            let varied = run(w.groups, How { mip_scratch, ..How::default() })?.0;
+            raced.extend(disagreements(&buffers, &[varied]));
+        }
+    }
+    // The boundary scan fills every lane before v_permlanex16 at
+    // byte 780 reads lane 15 of the preceding row with FI set. The
+    // inactive source holds a defined prefix. Substituting each lane's
+    // own register would exclude valid packed coordinates from comparison.
+    let boundary = native.code.get(16..24) == Some(&DOF_BOUNDARY.to_le_bytes()[..]);
+    if !boundary {
+        raced.extend(halves(native, &buffers, &took, |how| run(w.groups, how).map(|r| r.0))?);
+    }
     let has = |of: &dyn Fn(&str) -> bool| shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(of)));
-    let hands = has(&hands_out);
+    // An LDS exchange cannot hand out slots across groups. With just one
+    // wave per group there is no second wave to reorder within the group.
+    // Treating its stores as appends would hide the isolated-group race
+    // check below when two shadow groups select the same tile (7ec122fc).
+    let lanes = if native.wave64 { 64 } else { 32 };
+    let multiple_waves = matches!(&native.io, StageIo::Cs(io)
+        if io.threads.iter().map(|&n| n as usize).product::<usize>() > lanes);
+    let hands = has(&|name| hands_out(name) && (multiple_waves || !name.starts_with("ds_")));
     let order = if hands { interp::Order::Rotated } else { interp::Order::Reversed };
-    let (reordered, recontended, _, _, by) = run_groups(native, w, w.groups, How { order, ..How::default() })?;
+    let (reordered, recontended, _, _, by, _) = run_groups(native, w, w.groups, How { order, ..How::default() })?;
     raced.extend(contended_dwords(w, &recontended));
     raced.sort_unstable();
     raced.dedup();
@@ -3136,24 +10267,133 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
         moved.dedup();
     }
     moved.retain(|d| raced.binary_search(d).is_err());
-    let values = |b: &[u8], k: usize| {
-        let mut v: Vec<_> = moved.iter().filter(|d| d.0 == k).map(|&(_, i)| dword(b, i)).collect();
-        v.sort_unstable();
-        v
-    };
-    let (appended, shown): (Vec<_>, Vec<_>) = moved.iter().copied().partition(|&(k, _)| hands && values(&buffers[k], k) == values(&reordered[k], k));
-    raced.extend(shown);
+    // The whole buffer's moved slots either preserve their multiset or
+    // they don't. Compare once per buffer, not once per moved dword.
+    let mut appended = Vec::new();
+    for slots in moved.chunk_by(|a, b| a.0 == b.0) {
+        let k = slots[0].0;
+        let values = |bytes: &[u8]| {
+            let mut v: Vec<_> = slots.iter().map(|&(_, i)| dword(bytes, i)).collect();
+            v.sort_unstable();
+            v
+        };
+        if hands && values(&buffers[k]) == values(&reordered[k]) {
+            appended.extend_from_slice(slots);
+        } else {
+            raced.extend_from_slice(slots);
+        }
+    }
     // A dword two groups alone store differently (a group that stores back what it read
     // too: 068c90ba's, where another stores between), or that the run leaves other than
     // the last of them to store it does (as it was, if none does).
     let groups = u64::from(w.groups.iter().product::<u32>());
-    if groups >= 2 {
-        let alone: Vec<_> = (0..groups).map(|g| run_groups(native, w, w.groups, How { only: Some(g), ..How::default() }).map(|r| (r.0, r.4))).collect::<Result<_, _>>()?;
+    let mut sums = Vec::new();
+    // Waveform bins and the pixel count use integer adds. The four
+    // maxima at the start of the summary instead use unsigned max.
+    let waveform = native.code.get(16..24) == Some(&WAVEFORM.to_le_bytes()[..]);
+    let mut summary = None;
+    let mut bins = [usize::MAX; 4];
+    let mut independent_columns = false;
+    if waveform {
+        let t = w.tables.iter().find(|t| t.slot == 1).ok_or("missing waveform table")?;
+        let at = |i: usize| t.entries.get(i).copied().flatten().map(|v| w.views[v].buffer).ok_or("missing waveform view");
+        summary = Some(at(1)?);
+        bins = [at(2)?, at(3)?, at(4)?, at(5)?];
+        // A single row of groups owns disjoint nonzero contributions.
+        // Each group reads 1024 bins, so a neighboring group may see a
+        // bin before its increment. Only merge peaks if no bin wraps.
+        independent_columns = w.groups[1..] == [1, 1]
+            && matches!(dword(&w.buffers[at(6)?].bytes, 25), Some(1..=1024));
+        for k in summary.into_iter().chain(bins) {
+            for i in 0..w.buffers[k].bytes.len() / 4 {
+                sums.push((k, i));
+                if Some(k) != summary && dword(&buffers[k], i) < dword(&w.buffers[k].bytes, i) {
+                    independent_columns = false;
+                }
+            }
+        }
+    }
+    // Only combine isolated results when every global atomic is the
+    // same 32-bit operation. A swap needs an exclusive writer.
+    // Mixed and wide atomics need their own ordering and carry checks.
+    let atomic = (!counters.is_empty()).then(|| {
+        let code = shaders::gfx10::decode(&native.patched_code()).ok()?;
+        let mut reduction = None;
+        for inst in code {
+            let Some((_, op)) = inst.name()?.split_once("_atomic_") else { continue };
+            if !matches!(op, "add" | "or" | "umin" | "umax" | "swap")
+                || reduction.is_some_and(|other| other != op)
+                || matches!(inst.fields(native.wave64), Fields::Image { dmask, .. } if dmask != 1)
+            {
+                return None;
+            }
+            reduction = Some(op);
+        }
+        reduction
+    }).flatten();
+    if groups == 1 && atomic.is_some() {
+        // No inter-group ordering to check. A reciprocal can change
+        // which depth texel contributes to a histogram, but the resulting
+        // integer bin totals still need an exact comparison.
+        for (&at, &count) in &counters {
+            if atomic == Some("swap") && count != 1 { continue; }
+            if stored.contains_key(&at) { continue; }
+            if let Some((k, b)) = w.buffers.iter().enumerate().find(|(_, b)| {
+                at >= b.address && at - b.address + 4 <= b.bytes.len() as u64
+            }) {
+                sums.push((k, ((at - b.address) / 4) as usize));
+            }
+        }
+        sums.sort_unstable();
+    } else if groups >= 2 {
+        // Atomic writes are tracked separately from ordinary stores. For a
+        // counter updated only by 32-bit integer adds, the groups contribute
+        // deltas to the initial value, even if they obtain different slots.
+        // OR, unsigned minimum and maximum are idempotent, so each
+        // independent result can include the original bits.
+        let alone: Vec<_> = (0..groups).map(|g| run_groups(native, w, w.groups, How { only: Some(g), ..How::default() }).map(|r| (r.0, r.4, r.5))).collect::<Result<_, _>>()?;
         let stores = |b: &Buffer| alone.iter().any(|a| a.1.range(b.address..b.address + b.bytes.len() as u64).next().is_some());
         for (k, b) in w.buffers.iter().enumerate().filter(|&(k, b)| buffers[k] != b.bytes || stores(b)) {
             for i in 0..b.bytes.len() / 4 {
                 let was = dword(&b.bytes, i);
                 let at = b.address + 4 * i as u64;
+                let op = if !waveform { atomic }
+                    else if bins.contains(&k) || (Some(k) == summary && i == 4) { Some("add") }
+                    else if Some(k) == summary && i < 4 && independent_columns { Some("umax") }
+                    else { None };
+                if let Some(op) = op && counters.contains_key(&at)
+                    && !stored.contains_key(&at) && alone.iter().all(|a| !a.1.contains_key(&at))
+                {
+                    let initial = was.expect("complete dword");
+                    // A swap can change the same word in two groups even
+                    // if one writes the initial value. Count actual writes.
+                    if op == "swap" {
+                        let mut writers = alone.iter().filter(|a| a.2.contains_key(&at));
+                        if counters[&at] == 1 && let Some(writer) = writers.next()
+                            && writer.2[&at] == 1 && writers.next().is_none()
+                            && dword(&writer.0[k], i) == dword(&buffers[k], i)
+                        {
+                            sums.push((k, i));
+                            continue;
+                        }
+                        raced.push((k, i));
+                        continue;
+                    }
+                    let sum = alone.iter().fold(initial, |sum, a| {
+                        let value = dword(&a.0[k], i).expect("complete dword");
+                        match op {
+                            "add" => sum.wrapping_add(value.wrapping_sub(initial)),
+                            "or" => sum | value,
+                            "umin" => sum.min(value),
+                            "umax" => sum.max(value),
+                            _ => unreachable!(),
+                        }
+                    });
+                    if dword(&buffers[k], i) == Some(sum) {
+                        if !waveform { sums.push((k, i)); }
+                        continue;
+                    }
+                }
                 let stored: Vec<_> = alone.iter().filter(|a| a.1.contains_key(&at)).map(|a| dword(&a.0[k], i)).collect();
                 let apart = stored.last().cloned().unwrap_or(was);
                 if (stored.windows(2).any(|p| p[0] != p[1]) || dword(&buffers[k], i) != apart) && appended.binary_search(&(k, i)).is_err() {
@@ -3164,7 +10404,102 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
     }
     raced.sort_unstable();
     raced.dedup();
-    Ok(Console { appended, rays, ..sided(native, buffers, raced, took, wide, |how| run(w.groups, how).map(|r| r.0))? })
+    if native.code.get(16..24) == Some(&0xe66aa6e203fe3160u64.to_le_bytes()[..]) {
+        sums.extend(water_seed_words(w).ok_or("missing WaterSim particle pool")?);
+    }
+    if let Some(tag) = native.code.get(16..24)
+        && integer_attributes(u64::from_le_bytes(tag.try_into().unwrap()))
+    {
+        sums.extend(integer_attribute_words(w));
+    }
+    let position_constants = native.code.get(16..24).and_then(|tag| match u64::from_le_bytes(tag.try_into().ok()?) {
+        // Position-only LOD variants load their constants from table 1 + 0x40.
+        0x7c61799803ff4941 | 0x27566b1f03ff5f3d => Some(2),
+        0xe8f0197a03ff2924 | 0xb5c72c7303fe4540 | 0xb727130903fea557
+        | 0xfd22d29003fed700 | 0xfa99163603ff6b16 | 0x2543206803fe6f18
+        | 0x492d937d03fe8996 | 0x4597190403fe25ca | 0x72bd114803ffc3f4
+        | 0xe027e48703fee320 | 0xcc65578803fff7a6 | 0x0797418303ff5df1
+        | 0x92086aa803fee7d7 => Some(8),
+        _ => None,
+    });
+    if let Some(positions) = position_constants.and_then(|entry| packed_positions(w, entry)) {
+        sums.extend(positions);
+    }
+    // PreSkinSimNodes stores three pairs of quantized coordinates and
+    // one pair of halves. Float tolerance on a packed word can hide a
+    // changed coordinate. Require one complete result for the buffer.
+    let skin_nodes = native.code.get(16..24) == Some(&0x119bc87403ff3bf8u64.to_le_bytes()[..]);
+    let packed_view = native.code.get(16..24).and_then(|id| {
+        let (slot, entry) = match u64::from_le_bytes(id.try_into().ok()?) {
+            _ if skin_nodes => (0, 36),
+            tag if LIGHT_ATLASES.contains(&tag) => (1, 13),
+            // CS_Primary_CompressLQ writes packed block endpoints and
+            // indices. Compare the bits or one complete RTZ replay.
+            0x09e5e59703ffe9fa => (1, 0),
+            // CS_ScreenProbe_RayMiss replicates an RGB9E5 word at 0x8290.
+            SCREEN_PROBE_MISS => (1, 14),
+            // RayPrePass writes two 12-bit octahedral coordinates and
+            // eight flag bits to each channel of the image at 0x220.
+            tag if RAY_PREPASSES.contains(&tag) => (1, 17),
+            // ActivateRays packs two 13-bit coordinates and flags. Allow
+            // RTZ only when it reproduces the entire request buffer.
+            0x40882dbd03ff91f9 => (1, 12),
+            RASTER_LISTS | RT_LISTS => (0, 60),
+            DOF_BOUNDARY => (1, 3),
+            FIRE_VOLUMES => (0, 34),
+            _ => return None,
+        };
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some((slot, w.views.get((*table.entries.get(entry)?)?)?.buffer))
+    });
+    let packed_output = packed_view.map(|(_, k)| k);
+    // narrowed_run deduplicates its results. Capture the pure RTZ run
+    // before that step so a nudged or unfused replay cannot stand in for it.
+    let mut packed_rtz = None;
+    let console = sided(native, buffers, raced, took, wide, |how| {
+        let out = run(w.groups, how)?.0;
+        if how.narrowed && !how.stepped && !how.unfused && how.nudge == 0
+            && !boundary && let Some((slot, k)) = packed_view && (slot == 1 || skin_nodes)
+        {
+            packed_rtz = Some(Arc::clone(&out[k]));
+        }
+        Ok(out)
+    })?;
+    // The liquid trail can return its record before the other group
+    // pops one. Serial dispatches then reuse the same record. Overlapping
+    // groups can claim two, even when the final stack height is identical.
+    let at = |i, bits: u64| native.code.get(i..i + 8) == Some(&bits.to_le_bytes()[..]);
+    let mut allocations = None;
+    // The static model and box emitters reserve up to 64 records per
+    // group with one atomic add. A full buffer can truncate whichever
+    // reservation comes second. Require one entire dispatch in either
+    // group order, including the counter and every retained attribute.
+    if w.groups == [2, 1, 1] && (at(16, 0xa7ccf86b03ff17f0) || at(16, 0x9d281bcd03fe594c)) {
+        let delta = compare_by(&console.buffers, &reordered, &[], |_, _, _| false);
+        if !delta.is_empty() {
+            allocations = Some(vec![delta]);
+        }
+    }
+    if w.groups == [2, 1, 1] && at(0x1520, 0xfa0000a0_f4080714) && at(0x1678, 0x3fffffff_360c1eff)
+        && at(0x16e8, 0x80070a0f_e0c86000) && at(0x18b8, 0x0b060f00_e0300000)
+        && at(0x1bb8, 0x80070000_e0300000)
+    {
+        let mut alternatives = Vec::new();
+        // Reverse the serial run, then try both orders independently
+        // at the stack pop, ID increment, secondary allocation and
+        // stack return. Each result is a single actual execution.
+        for order in 0..=16 {
+            let result = run(w.groups, How { decal_order: Some(order), ..How::default() })?.0;
+            // Keep only the changed words. The two records can be
+            // a few hundred bytes in a multi-megabyte buffer.
+            let delta = compare_by(&console.buffers, &result, &[], |_, _, _| false);
+            if !delta.is_empty() && !alternatives.contains(&delta) {
+                alternatives.push(delta);
+            }
+        }
+        allocations = Some(alternatives);
+    }
+    Ok(Console { packed_output, packed_rtz, sums, appended, allocations, rays, ..console })
 }
 
 /// The console's run `buffers` with its side runs, `run` one as its `How` says: those
@@ -3178,19 +10513,53 @@ fn sided(
     wide: bool,
     mut run: impl FnMut(How) -> Result<Vec<Arc<Vec<u8>>>, String>,
 ) -> Result<Console, String> {
-    let has = |of: fn(&str) -> &str| shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(|n| of(n) != n)));
-    let (approximate, nudged) = nudged_dwords(native, &buffers, wide, &mut run)?;
-    let mut other = |of: fn(&str) -> &str, how| -> Result<_, String> { Ok(if has(of) { Some(run(how)?).filter(|u| *u != buffers) } else { None }) };
-    let unfused = other(interp::unfused, How { unfused: true, ..How::default() })?;
+    // All the side runs inspect the same patched instructions. Keep
+    // just their flags and site count while the replay buffers are live.
+    let (fuses, legacy, narrows, sites, sines, loop_rcp) = {
+        let insts = shaders::gfx10::decode(&native.patched_code()).unwrap_or_default();
+        let names = || insts.iter().filter_map(|i| i.name());
+        let fuses = names().any(|n| interp::unfused(n) != n);
+        let legacy = names().any(|n| interp::plain(n) != n);
+        let narrows = insts.iter().any(|i| interp::narrows_at(i, native.wave64));
+        let sites = names().filter(|n| interp::nudged_site(n)).count() as u32;
+        let sines = names().any(|n| matches!(n, "v_sin_f32" | "v_cos_f32"));
+        let loop_rcp = wide && took.steps.iter().any(|(from, to)| from > to)
+            && names().any(|n| n == "v_rcp_f32");
+        (fuses, legacy, narrows, sites, sines, loop_rcp)
+    };
+    // Wide nudges use the unfused result as their baseline. Reuse that
+    // same replay for the unfused comparison, even when it matches exactly.
+    let unfused = fuses.then(|| run(How { unfused: true, ..How::default() })).transpose()?;
+    let (approximate, nudged) = nudged_dwords(sites, sines, unfused.as_deref(), &buffers, wide, &mut run)?;
+    // PS_BakeDecorations_0110: moving every reciprocal at 0xa68 in the
+    // same direction conceals a one-ulp change on iteration 28. Only mark
+    // outputs that move by one float step in the extra replays. Require
+    // exactly the observed bits, without extending the float tolerance.
+    let mut reciprocal_words = Vec::new();
+    if loop_rcp {
+        for reciprocal_ties in [-1, 1] {
+            let Ok(alt) = run(How { reciprocal_ties, ..How::default() }) else { continue };
+            let moved = disagreements(&buffers, std::slice::from_ref(&alt));
+            reciprocal_words.extend(moved.into_iter().filter_map(|(k, i)| {
+                let word = |b: &[Arc<Vec<u8>>], k: usize, i: usize| b[k].get(i * 4..i * 4 + 4).map_or(0, |x| u32::from_le_bytes(x.try_into().expect("4")));
+                let a = word(&buffers, k, i);
+                let b = word(&alt, k, i);
+                (a.abs_diff(b) == 1 && [a, b].into_iter().all(|x| f32::from_bits(x).is_normal())).then_some((k, i, b))
+            }));
+        }
+        reciprocal_words.sort_unstable();
+        reciprocal_words.dedup();
+    }
+    let unfused = unfused.filter(|u| *u != buffers);
     interp::met();
-    let plain = other(interp::plain, How { plain: true, ..How::default() })?;
+    let plain = legacy.then(|| run(How { plain: true, ..How::default() })).transpose()?.filter(|u| *u != buffers);
     let met = interp::met();
-    let narrowed = narrowed_run(native, &buffers, &mut run)?;
+    let narrowed = if narrows { narrowed_run(fuses, sites != 0, &buffers, &mut run)? } else { Vec::new() };
     let regrouped = regrouped(native, &buffers, wide, &mut run)?;
     let picked = if took.picks { Some(run(How { picked: true, ..How::default() })?).filter(|p| *p != buffers) } else { None };
     let side = |run| shared(&buffers, run);
     let (nudged, unfused, plain, narrowed, picked) = (nudged.into_iter().map(side).collect(), unfused.map(side), plain.map(side), narrowed.into_iter().map(side).collect(), picked.map(side));
-    Ok(Console { buffers, raced, approximate: Some(approximate), nudged, unfused, plain, met, narrowed, picked, regrouped, appended: Vec::new(), took, rays: Vec::new() })
+    Ok(Console { buffers, raced, approximate: Some(approximate), nudged, unfused, plain, met, narrowed, picked, regrouped, reciprocal_words, fine_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), mixed_fma: Vec::new(), sums: Vec::new(), packed_output: None, packed_rtz: None, appended: Vec::new(), allocations: None, took, rays: Vec::new(), unstreamed: Vec::new() })
 }
 
 /// A side run's buffers, those it leaves as the first run's `buffers` sharing their bytes.
@@ -3198,7 +10567,7 @@ fn shared(buffers: &[Arc<Vec<u8>>], run: Vec<Arc<Vec<u8>>>) -> Vec<Arc<Vec<u8>>>
     run.into_iter().zip(buffers).map(|(r, b)| if r == *b { Arc::clone(b) } else { r }).collect()
 }
 
-/// [`Console::narrowed`]: `native`'s buffers, as `run` gives them, with its
+/// [`Console::narrowed`]: the program's buffers, as `run` gives them, with its
 /// narrowings toward zero, then also with those of f16 values a step further,
 /// or with the approximate results a unit up and down ([`interp::Memory::nudge`]:
 /// smh_pose CS_UpdatePosePosition's half of a lerp whose factor a reciprocal makes, a
@@ -3208,16 +10577,14 @@ fn shared(buffers: &[Arc<Vec<u8>>], run: Vec<Arc<Vec<u8>>>) -> Vec<Arc<Vec<u8>>>
 /// toward zero), each where it is not `buffers` or one before; none if it narrows
 /// nothing ([`interp::narrows`]).
 fn narrowed_run<B: PartialEq>(
-    native: &NativeProgram,
+    fuses: bool,
+    sites: bool,
     buffers: &[B],
     mut run: impl FnMut(How) -> Result<Vec<B>, String>,
 ) -> Result<Vec<Vec<B>>, String> {
-    let insts = shaders::gfx10::decode(&native.patched_code());
-    let any = |f: &dyn Fn(&str) -> bool| insts.as_ref().is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(f)));
-    let (fuses, sites) = (any(&|n| interp::unfused(n) != n), any(&interp::nudged_site));
     let nudges = [(true, 0), (false, 1), (false, -1)].into_iter().take(1 + 2 * usize::from(sites));
     let mut runs: Vec<Vec<B>> = Vec::new();
-    for unfused in [false, true].into_iter().take(1 + usize::from(fuses)).filter(|_| interp::narrows(native)) {
+    for unfused in [false, true].into_iter().take(1 + usize::from(fuses)) {
         for (stepped, nudge) in std::iter::once((false, 0)).chain(nudges.clone()) {
             let n = run(How { narrowed: true, stepped, nudge, unfused, ..How::default() })?;
             if n != buffers && runs.iter().all(|r| *r != n) {
@@ -3259,7 +10626,7 @@ fn hands_out(name: &str) -> bool {
     name.contains("_atomic_") || name.starts_with("ds_") && (name.contains("_rtn") || matches!(name, "ds_append" | "ds_consume"))
 }
 
-/// The dwords of `buffers`, what `native` left, that differ when `run`
+/// The dwords of `buffers`, what the program left, that differ when `run`
 /// runs it again with what the instructions [`interp::Memory::nudge`]
 /// moves give a unit up, and down ([`Console::approximate`]). With `wide`
 /// also in directions of each site's own, by each bit of its rank, and
@@ -3270,26 +10637,26 @@ fn hands_out(name: &str) -> bool {
 /// the sites with it set alone, and those with it clear
 /// ([`interp::Memory::nudge_only`]); and, for a
 /// program with fused multiply-adds, those runs again with them unfused (a
-/// host that does not fuse rounds the products the nudges move first).
+/// host that does not fuse rounds the products the nudges move first). Every site alike
+/// also with sines and cosines a unit off ([`interp::Memory::nudge_fine`]).
 /// And the nudged runs' buffers ([`Console::nudged`]).
-fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(native: &NativeProgram, buffers: &[B], wide: bool, mut run: impl FnMut(How) -> Result<Vec<B>, String>) -> Result<(Vec<(usize, usize)>, Vec<Vec<B>>), String> {
-    let sites = shaders::gfx10::decode(&native.patched_code()).map_or(0, |i| i.iter().filter(|i| i.name().is_some_and(interp::nudged_site)).count() as u32);
+fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(sites: u32, sines: bool, baseline: Option<&[B]>, buffers: &[B], wide: bool, mut run: impl FnMut(How) -> Result<Vec<B>, String>) -> Result<(Vec<(usize, usize)>, Vec<Vec<B>>), String> {
     if sites == 0 {
         return Ok(Default::default());
     }
     let bits = u32::BITS - (sites - 1).leading_zeros();
     let flips: Vec<_> = std::iter::once(None).chain(wide.then(|| std::iter::once(0).chain((0..bits).map(|b| 1 << b)).map(Some)).into_iter().flatten()).collect();
-    let fuses = wide && shaders::gfx10::decode(&native.patched_code()).is_ok_and(|i| i.iter().any(|i| i.name().is_some_and(|n| interp::unfused(n) != n)));
+    let fuses = wide && baseline.is_some();
     let (mut found, mut nudged) = (Vec::new(), Vec::new());
     for unfused in [false, true].into_iter().take(1 + usize::from(fuses)) {
-        let first = if unfused { Some(run(How { unfused, ..How::default() })?) } else { None };
+        let first = if unfused { baseline.unwrap() } else { buffers };
         let mut runs = Vec::new();
         for (flip, moved) in flips.iter().map(|&f| (f, None)).chain(flips.iter().skip(2).flat_map(|&f| [(f, Some(true)), (f, Some(false))])) {
-            for nudge in [1, -1] {
-                runs.push(run(How { nudge, flip, moved, unfused, ..How::default() })?);
+            for (nudge, fine) in [1, -1].into_iter().flat_map(|n| [(n, false), (n, true)]).filter(|&(_, fine)| !fine || sines && flip.is_none()) {
+                runs.push(run(How { nudge, flip, moved, fine, unfused, ..How::default() })?);
             }
         }
-        found.extend(disagreements(first.as_deref().unwrap_or(buffers), &runs));
+        found.extend(disagreements(first, &runs));
         nudged.extend(runs);
     }
     found.sort_unstable();
@@ -3310,8 +10677,14 @@ const LDS_FILLS: [u8; 3] = [0x41, 0xbf, 0x3f];
 /// those bytes decide may land anywhere in it with the hardware's (`caf53ff2`
 /// AddWaterSurfaceDelta's count of slots, from LDS a lane reads past what its group wrote).
 fn lds_decided(w: &World, buffers: &[Arc<Vec<u8>>], filled: &[Vec<Arc<Vec<u8>>>]) -> Vec<(usize, usize)> {
-    let kept = |b: &[u8], was: &[u8]| b.chunks(4).zip(was.chunks(4)).map(|(x, y)| x == y).collect::<Vec<_>>();
-    let moved = w.buffers.iter().enumerate().filter(|&(k, b)| filled.iter().any(|f| kept(&f[k], &b.bytes) != kept(&buffers[k], &b.bytes)));
+    // Unmodified inputs share their allocation across runs. For other
+    // buffers compare the store masks lazily, stopping at the first change.
+    let moved = w.buffers.iter().enumerate().filter(|&(k, b)| {
+        fn kept<'a>(bytes: &'a [u8], initial: &'a [u8]) -> impl Iterator<Item = bool> + 'a {
+            bytes.chunks(4).zip(initial.chunks(4)).map(|(x, y)| x == y)
+        }
+        filled.iter().any(|f| !Arc::ptr_eq(&f[k], &buffers[k]) && kept(&f[k], &b.bytes).ne(kept(&buffers[k], &b.bytes)))
+    });
     let moved = moved.flat_map(|(k, b)| (0..b.bytes.len() / 4).map(move |i| (k, i)));
     disagreements(buffers, filled).into_iter().chain(moved).collect()
 }
@@ -3322,11 +10695,20 @@ fn lds_decided(w: &World, buffers: &[Arc<Vec<u8>>], filled: &[Vec<Arc<Vec<u8>>>]
 /// regroupable products nudged, groups and waves in another order.
 #[derive(Debug, Clone, Copy, Default)]
 struct How {
+    precise_edges: bool,
+    decal_order: Option<u8>,
     lds: u8,
+    varied_lds: bool,
+    mip_scratch: u32,
     nudge: i32,
     flip: Option<u32>,
     moved: Option<bool>,
+    fine: bool,
+    reciprocal_ties: i32,
+    rsq_midpoint: bool,
+    rsq_sites: &'static [usize],
     unfused: bool,
+    split_sites: &'static [usize],
     plain: bool,
     narrowed: bool,
     stepped: bool,
@@ -3336,6 +10718,24 @@ struct How {
     only: Option<u64>,
     zeroed: bool,
     alone: bool,
+    fine_lod: bool,
+    sample_rtz: bool,
+}
+
+impl How {
+    fn initialize_lds(&self, bytes: &mut [u8]) {
+        if !self.varied_lds {
+            bytes.fill(self.lds);
+            return;
+        }
+        // Finite vertex components in [-1, 1], repeatable per fill.
+        let mut x = u32::from(self.lds);
+        for d in bytes.chunks_mut(4) {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let value = x as i32 as f32 / 2147483648.;
+            d.copy_from_slice(&value.to_le_bytes()[..d.len()]);
+        }
+    }
 }
 
 thread_local! {
@@ -3401,6 +10801,12 @@ struct Noted {
     /// CS_UpdatePosePosition's records, which its first wave's stores cross in a world).
     loading: Option<u64>,
     tainted: FxSet<u64>,
+    /// Count every atomic write, including retries, but retain each participating
+    /// lane only once. A compare-exchange loop can run to the step budget.
+    counters: FxMap<u64, usize>,
+    handed: FxSet<u64>,
+    /// Whether a tainted lane issued an atomic (see [`Noted::slots`]).
+    moved: bool,
     /// The base address of an access ([`interp::Memory::based`]), and where the descriptors of
     /// the world's views and samplers start.
     base: Option<u64>,
@@ -3447,6 +10853,10 @@ pub struct Took {
     /// Whether an implicit derivative or a DPP took the older values of a lane turned off
     /// ([`interp::Memory::alone`]).
     pub alone: bool,
+    /// A 2D level query encountered stale coordinates.
+    pub stale_lod: bool,
+    /// An implicit or bias-adjusted 2D sample returned half values.
+    pub sampled_half: bool,
     /// Whether a NaN result had two NaN sources ([`interp::picks`]).
     pub picks: bool,
 }
@@ -3483,7 +10893,26 @@ impl Noted {
         let views = |at: u64, views: &[Option<usize>]| (at..).step_by(32).zip(views).filter_map(|(a, v)| v.map(|_| a)).collect::<Vec<_>>();
         let tables = w.tables.iter().flat_map(|t| views(t.address, &t.entries));
         let made = views(HEAP_ADDRESS, &w.heap).into_iter().chain(tables).chain(w.samplers.iter().map(|s| SAMPLER_HEAP_ADDRESS + 16 * u64::from(s.0))).collect();
-        Noted { mem, images, lane: None, last: Default::default(), phase: (0, 0), contended: Default::default(), loading: None, tainted: FxSet::default(), base: None, made, how: How::default(), typed: false, ways: Default::default(), rays: Vec::new(), took: Took::default(), reads: FxMap::default(), block: (0, 0), seen: None, wrote: false }
+        Noted { mem, images, lane: None, last: Default::default(), phase: (0, 0), contended: Default::default(), loading: None, tainted: FxSet::default(), counters: FxMap::default(), handed: FxSet::default(), moved: false, base: None, made, how: How::default(), typed: false, ways: Default::default(), rays: Vec::new(), took: Took::default(), reads: FxMap::default(), block: (0, 0), seen: None, wrote: false }
+    }
+
+    /// Where a lane a race decides moves a counter, the race decides which (on another path,
+    /// another) and how far: ce9bffef CS_UpdateDecals's particles of one index in many waves,
+    /// alive (a slot in one list) or dead (in another) in more or fewer of them. Its counters
+    /// are raced, and the slots they hand out, on either side: of each buffer of `w` their
+    /// lanes stored to, the dwords from the first they stored that no other lane stored last.
+    fn slots(&mut self, w: &World) {
+        if !self.moved {
+            return;
+        }
+        self.contended.extend(self.counters.keys());
+        let ours = |a: &u64| self.last.get(a).is_none_or(|(lanes, ..)| lanes.iter().all(|l| *l == u64::MAX || self.handed.contains(l)));
+        for b in &w.buffers {
+            let end = b.address + b.bytes.len() as u64;
+            let Some(&first) = self.last.keys().filter(|&&a| (b.address..end).contains(&a) && ours(&a)).min() else { continue };
+            let raced: Vec<_> = (first..end).step_by(4).filter(ours).collect();
+            self.contended.extend(raced);
+        }
     }
 
     /// What the run took, the dwords it read with it.
@@ -3514,10 +10943,11 @@ impl Noted {
     /// Whether the program read each view of `w` as the world made it: a
     /// typed view by typed accesses alone, another by none. The host's view
     /// is of one kind, where the console's descriptor is read either way;
-    /// one of elements of one dword (R32, or a stride of 4) is read either
-    /// way alike, on the host too.
+    /// a typed one of R32 elements is read untyped alike, on the host too,
+    /// but a raw one not typed (AMD's typed load of the host's raw view
+    /// takes its first element at every index: 321cc098 CS_Primary_Schedule).
     fn misread(&self, w: &World) -> Result<(), String> {
-        for v in w.views.iter().filter(|v| !matches!(v.kind, Kind::Typed(22) | Kind::Structured(4))) {
+        for v in w.views.iter().filter(|v| !matches!(v.kind, Kind::Typed(20 | 22))) {
             let typed = matches!(v.kind, Kind::Typed(_));
             if self.ways.get(&(v.buffer as u64)).is_some_and(|&ways| ways >> u8::from(!typed) & 1 != 0) {
                 let (is, read) = if typed { ("typed", "untyped") } else { ("untyped", "typed") };
@@ -3529,6 +10959,10 @@ impl Noted {
 }
 
 impl interp::Memory for Noted {
+    fn precise_edges(&self) -> bool {
+        self.how.precise_edges
+    }
+
     fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), interp::Fault> {
         self.within(addr, out.len(), false)?;
         if self.seen != Some((addr / BUFFER_SPACING, self.typed)) {
@@ -3571,6 +11005,14 @@ impl interp::Memory for Noted {
         self.way(addr);
         self.wrote |= addr >= BUFFER_ADDRESS;
         self.mem.write(addr, data)?;
+        // An atomic's write.
+        if let (None, Some(lane)) = (self.lane, self.loading) {
+            self.moved |= self.tainted.contains(&lane);
+            self.handed.insert(lane);
+            for a in (addr & !3..addr + data.len() as u64).step_by(4) {
+                *self.counters.entry(a).or_default() += 1;
+            }
+        }
         if let Some(lane) = self.lane {
             // A dword's bytes at a time.
             let (mut at, mut rest) = (addr, data);
@@ -3630,6 +11072,14 @@ impl interp::Memory for Noted {
         self.how.lds
     }
 
+    fn initialize_lds(&self, bytes: &mut [u8]) {
+        self.how.initialize_lds(bytes);
+    }
+
+    fn can_skip_cycles(&self) -> bool {
+        true
+    }
+
     fn budget(&self) -> u64 {
         STEPS.with(std::cell::Cell::get)
     }
@@ -3644,6 +11094,26 @@ impl interp::Memory for Noted {
 
     fn nudge_only(&self) -> Option<bool> {
         self.how.moved
+    }
+
+    fn nudge_fine(&self) -> bool {
+        self.how.fine
+    }
+
+    fn rsq_sites(&self) -> &'static [usize] {
+        self.how.rsq_sites
+    }
+
+    fn rsq_midpoint(&self) -> bool {
+        self.how.rsq_midpoint
+    }
+
+    fn reciprocal_ties(&self) -> i32 {
+        self.how.reciprocal_ties
+    }
+
+    fn split_sites(&self) -> &'static [usize] {
+        self.how.split_sites
     }
 
     fn unfused(&self) -> bool {
@@ -3682,6 +11152,22 @@ impl interp::Memory for Noted {
         self.how.zeroed
     }
 
+    fn sample_rtz(&mut self) -> bool {
+        self.took.sampled_half = true;
+        self.how.sample_rtz
+    }
+
+    fn fine_lod(&mut self) -> bool {
+        self.took.stale_lod = true;
+        self.how.fine_lod
+    }
+
+    fn initialize_vgprs(&self, regs: &mut [u32]) {
+        if self.how.mip_scratch != 0 {
+            regs[12 * 64..21 * 64].fill(self.how.mip_scratch);
+        }
+    }
+
     fn alone(&mut self) -> bool {
         self.took.alone = true;
         self.how.alone
@@ -3718,18 +11204,32 @@ fn contended_dwords(w: &World, contended: &std::collections::BTreeSet<u64>) -> V
     w.buffers.iter().enumerate().flat_map(at).collect()
 }
 
+/// One compute dispatch for controlled feedback experiments. With `narrowed`
+/// the interpreter changes only the narrowing model (no nudges, stepping or
+/// unfusing). This checks conflicting writes, not the full set of exclusions
+/// in [`run_console`]. Check the starting world there before replaying.
+pub fn rounding_step(native: &NativeProgram, w: &World, narrowed: bool) -> Result<Vec<Arc<Vec<u8>>>, String> {
+    let (buffers, contended, ..) = run_groups(native, w, w.groups, How { narrowed, ..How::default() })?;
+    if !contended_dwords(w, &contended).is_empty() {
+        return Err("conflicting writes in rounding replay".into());
+    }
+    Ok(buffers)
+}
+
 /// What [`run_groups`] leaves.
-type Ran = (Vec<Arc<Vec<u8>>>, std::collections::BTreeSet<u64>, Took, Vec<(u64, interp::bvh::Ray)>, std::collections::BTreeMap<u64, [u64; 4]>);
+type Ran = (Vec<Arc<Vec<u8>>>, std::collections::BTreeSet<u64>, Took, Vec<(u64, interp::bvh::Ray)>, std::collections::BTreeMap<u64, [u64; 4]>, FxMap<u64, usize>);
 
 /// Runs `native` on the reference interpreter in world `w`, `groups` of
 /// them in the interpreter's order: each buffer's bytes afterwards, the
 /// addresses of the dwords lanes stored different values to, the node
-/// tests' rays, and the addresses of the dwords lanes stored to with each byte's last lane.
+/// tests' rays, and the addresses of the dwords lanes stored to with each byte's last lane,
+/// followed by atomic write counts per address.
 fn run_groups(native: &NativeProgram, w: &World, groups: [u32; 3], how: How) -> Result<Ran, String> {
     let mut mem = run_noted(native, w, groups, how)?;
+    mem.slots(w);
     let buffers = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
     let took = mem.taken();
-    Ok((buffers, mem.contended, took, mem.rays, mem.last.into_iter().map(|(a, (lanes, ..))| (a, lanes)).collect()))
+    Ok((buffers, mem.contended, took, mem.rays, mem.last.into_iter().map(|(a, (lanes, ..))| (a, lanes)).collect(), mem.counters))
 }
 
 /// [`run_groups`]' run: the memory as it leaves it.
@@ -3737,9 +11237,29 @@ fn run_noted(native: &NativeProgram, w: &World, groups: [u32; 3], how: How) -> R
     let (mem, user_sgprs) = console(native, w)?;
     let mut mem = Noted { how, ..Noted::new(mem, w) };
     let d = interp::Dispatch { program: native, user_sgprs, groups };
-    interp::run_compute(&d, &mut mem).map_err(interp_error)?;
+    match mem.how.decal_order {
+        None => interp::run_compute(&d, &mut mem),
+        Some(16) => interp::run_pair(&d, &mut mem, true, &[]),
+        Some(mask) => {
+            let pauses = [(0x16e8, mask & 2 != 0), (0x18b8, mask & 4 != 0), (0x1bb8, mask & 8 != 0)];
+            interp::run_pair(&d, &mut mem, mask & 1 != 0, &pauses)
+        }
+    }.map_err(interp_error)?;
     mem.misread(w)?;
     Ok(mem)
+}
+
+/// Output of the first dispatch in [`run_console`]. Two matching probes
+/// rule out a difference between controls. Confirm any difference with
+/// full reference runs before using it to classify or exclude an output.
+pub fn probe_buffers(native: &NativeProgram, w: &World) -> Result<Vec<Arc<Vec<u8>>>, String> {
+    run_groups(native, w, w.groups, How::default()).map(|r| r.0)
+}
+
+/// Node tests of one ordinary compute dispatch, for choosing candidate
+/// worlds. A selected world still needs the full reference before comparison.
+pub fn probe_rays(native: &NativeProgram, w: &World) -> Result<Vec<(u64, interp::bvh::Ray)>, String> {
+    run_noted(native, w, w.groups, How::default()).map(|m| m.rays)
 }
 
 /// What of `native`, of shape `shape`, its run in world `w` takes on the reference: a
@@ -3782,7 +11302,7 @@ pub fn run_geometry(native: &NativeProgram, d: &Draw, w: &World) -> Result<Conso
     let lanes = crate::geometry::reference(native, &items, &prims, &user, &mut mem).map_err(interp_error)?;
     let mut out = Vec::new();
     for vertex in lanes.iter().flatten().flatten() {
-        for &(target, ch, part) in &d.stream {
+        for &(target, ch, part) in d.stream.iter().flatten() {
             let x = vertex.iter().find(|e| e.0 == target).and_then(|e| e.1[usize::from(ch)]);
             out.extend(part.of(x.ok_or("a stream output channel the copy shader does not export")?).to_le_bytes());
         }
@@ -3833,7 +11353,8 @@ fn vertex_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Res
     // Each buffer afterwards, and where each stream channel was exported.
     let run = |rest: u32, how: How| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took, Vec<(usize, usize)>), String> {
         let mut mem = Noted { how, ..Noted::new(memory.clone(), w) };
-        let (mut out, mut offsets) = (Vec::new(), Vec::new());
+        let (mut out, mut offsets, mut unsaid) = (Vec::new(), Vec::new(), Vec::new());
+        let mut run_wave = interp::draw_waves(native, &mut mem).map_err(interp_error)?;
         for instance in 0..drawn.instances {
             for (n, wave) in ids.chunks(lanes).enumerate() {
                 let first_lane = 64 * (u64::from(instance) * ids.len().div_ceil(lanes) as u64 + n as u64);
@@ -3849,9 +11370,16 @@ fn vertex_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Res
                 });
                 vgprs.extend(loaded);
                 let start = interp::Start { sgprs, vgprs, exec: u64::MAX >> (64 - wave.len()), rest, routine, first_lane, ..Default::default() };
-                let ran = interp::run_wave(native, &start, &mut [], &mut mem).map_err(interp_error)?;
+                let ran = run_wave(&start).map_err(interp_error)?;
                 for lane in 0..wave.len() {
-                    for &(target, ch, part) in &d.stream {
+                    for &s in &d.stream {
+                        let Some((target, ch, part)) = s else {
+                            // A column of an element streamed whole the program does not export.
+                            unsaid.push((drawn.stream, out.len() / 4));
+                            out.extend([0; 4]);
+                            offsets.push(0);
+                            continue;
+                        };
                         let channel = |e: &interp::Exported| {
                             let lane = e.lanes.iter().find(|l| l.0 == lane).filter(|_| e.target == target)?;
                             Some((e.offset, lane.1[usize::from(ch)]?))
@@ -3869,11 +11397,14 @@ fn vertex_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Res
                 }
             }
         }
+        drop(run_wave);
         mem.misread(w)?;
         let mut buffers: Vec<_> = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
         let stream = Arc::make_mut(&mut buffers[drawn.stream]);
         stream.get_mut(..out.len()).ok_or("more stream output than its buffer takes")?.copy_from_slice(&out);
-        Ok((buffers, offsets, mem.taken(), contended_dwords(w, &mem.contended)))
+        let mut raced = contended_dwords(w, &mem.contended);
+        raced.extend(unsaid);
+        Ok((buffers, offsets, mem.taken(), raced))
     };
     let (buffers, offsets, took, mut raced) = run(0, How::default())?;
     if let Some(&(buffer, dword)) = disagreements(&buffers, &[run(REST, How::default())?.0]).first() {
@@ -4011,7 +11542,120 @@ fn mesh_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resul
     raced.extend(halves(native, &buffers, &took, |how| run(0, how).map(|r| r.0))?);
     raced.sort_unstable();
     raced.dedup();
-    sided(native, buffers, raced, took, wide, |how| run(0, how).map(|r| r.0))
+    let mut c = sided(native, buffers, raced, took, wide, |how| run(0, how).map(|r| r.0))?;
+    // Fixed split multiply-adds for the named transform exports. Replay
+    // every live vertex together, including words the primary rules
+    // already explain. Never choose a rounding mode per word.
+    let tag = native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let (sites, channels): (&[usize], &[(usize, u8, u8)]) = match tag {
+        Some(0xbd8708e303fe4758) => (&[0x2a4, 0x2ac], &[(28, 36, 0)]),
+        Some(0x0e2fff9c03ff8be1) => (&[0x260, 0x268],
+            &[(40, 39, 0), (41, 39, 1), (42, 39, 2), (43, 39, 3)]),
+        Some(0x2c96dfef03febdc2 | 0xbeb77bf303fe6790 | 0x7c77dc2003fe1be5
+            | 0xc1e36ca203fe2fcf | 0xd0ef2c0903fe51e3 | 0xd0cbbb1603ff878c) => (&[0x284, 0x28c],
+            &[(28, 36, 0), (29, 36, 1), (30, 36, 2), (31, 36, 3)]),
+        // Trail deformation. Split both multiply-adds feeding export 33
+        // and require the same replay to match all four components.
+        Some(0x68a894ec03ff19e0 | 0xf2ef811503ffb599 | 0xb3a1bed203ffc78b | 0xa432026503fe5d8b
+            | 0x6236178703ffb538 | 0xc574329403fe8b49 | 0xf6ea8baa03fea9b5 | 0xdafee93a03fe5f49) => (&[0x234, 0x23c],
+            &[(8, 33, 0), (9, 33, 1), (10, 33, 2), (11, 33, 3)]),
+        // Skinned trail deformation. Split both multiply-adds feeding export 33
+        // and require the same replay to match all four components.
+        Some(0xca10349103ff1b87 | 0xe2d6304903fe4f97 | 0x8aaae1fb03ff138e | 0xc5db447d03ffe559
+            | 0x1329638503ff795a) => (&[0x238, 0x240],
+            &[(8, 33, 0), (9, 33, 1), (10, 33, 2), (11, 33, 3)]),
+        // Skinned trail with a different coordinate decode. Split X and Y,
+        // leaving Z fused. Require the full vector for every live vertex.
+        Some(0xa4f5dbb703fe1d17) => (&[0x1fc, 0x20c],
+            &[(8, 33, 0), (9, 33, 1), (10, 33, 2), (11, 33, 3)]),
+        // Skinned fire prepass. Split the three spatial components for
+        // each skin weight and require all live XYZ words of export 36.
+        Some(0x5a4abd8f03feb716) => (&[
+            0x95c, 0x960, 0x964, 0x970, 0x974, 0x978, 0x984, 0x988, 0x98c,
+            0x9c8, 0x9cc, 0x9d0, 0x9dc, 0x9e0, 0x9e4, 0x9f0, 0x9f4, 0x9f8,
+            0xa34, 0xa38, 0xa3c, 0xa48, 0xa4c, 0xa50, 0xa5c, 0xa60, 0xa64,
+        ], &[(28, 36, 0), (29, 36, 1), (30, 36, 2)]),
+        // Skin transmission. Replay XYZ together for all nine groups
+        // of four multiply-adds, leaving the fourth component fused.
+        Some(0x65d7195203ff49e1) => (&[
+            0xac4, 0xac8, 0xacc, 0xad8, 0xadc, 0xae0, 0xaec, 0xaf0, 0xaf4,
+            0xb30, 0xb34, 0xb38, 0xb44, 0xb48, 0xb4c, 0xb58, 0xb5c, 0xb60,
+            0xb9c, 0xba0, 0xba4, 0xbb0, 0xbb4, 0xbb8, 0xbc4, 0xbc8, 0xbcc,
+        ], &[(40, 38, 0), (41, 38, 1), (42, 38, 2)]),
+        Some(0x943c9c4103fe0deb) => (&[0x268, 0x270],
+            &[(28, 36, 0), (29, 36, 1), (30, 36, 2), (31, 36, 3)]),
+        // MSNC skin transforms. Split only the XYZ unpack, then check
+        // all four components of parameter 11 or 15 on every live vertex.
+        Some(0xcbfaf8f003fef38e | 0xaea5f7a903ff6f58 | 0x96350cc903ffd1fb
+            | 0xf9e51ed603fe7f53 | 0xfeef153703fe5fc8 | 0x8538564803feb710) => (&[0x214, 0x220, 0x228],
+            &[(52, 43, 0), (53, 43, 1), (54, 43, 2), (55, 43, 3)]),
+        Some(0x84c2628b03ffd9ab | 0x7f2ee2f303ff5fe2) => (&[0x214, 0x220, 0x228],
+            &[(56, 43, 0), (57, 43, 1), (58, 43, 2), (59, 43, 3)]),
+        Some(0xaf25d90803ff03f3 | 0xdc06d5a003fea929 | 0x9260048403fff365) => (&[0x214, 0x220, 0x228],
+            &[(68, 47, 0), (69, 47, 1), (70, 47, 2), (71, 47, 3)]),
+        Some(0x81325de003ff79b1) => (&[0x214, 0x220, 0x228],
+            &[(72, 47, 0), (73, 47, 1), (74, 47, 2), (75, 47, 3)]),
+        // Mirror projection. Check every live channel of the export
+        // against a fixed split of the three input coordinates.
+        Some(0x0932ca4303fe8b8c) => (&[0x218, 0x220, 0x230],
+            &[(16, 35, 0), (17, 35, 1), (18, 35, 2), (19, 35, 3)]),
+        Some(0xec77b01003ff6fec | 0xe29d4fda03fef9fa) => (&[0x21c, 0x238, 0x248],
+            &[(28, 38, 0), (29, 38, 1), (30, 38, 2), (31, 38, 3)]),
+        Some(0x3a82ffe403fed3ef) => (&[0x228, 0x234, 0x23c],
+            &[(56, 44, 0), (57, 44, 1), (58, 44, 2), (59, 44, 3)]),
+        // Alpha prepass. Replay the three input coordinates together
+        // and require the entire projected vector on every live vertex.
+        Some(0x564bc4d703ff236a) => (&[0x2a0, 0x2a8, 0x2b0],
+            &[(52, 40, 0), (53, 40, 1), (54, 40, 2), (55, 40, 3)]),
+        Some(0xcc784e9d03fff1e3) => (&[0x280, 0x288],
+            &[(32, 36, 0), (33, 36, 1), (34, 36, 2), (35, 36, 3)]),
+        _ => (&[], &[]),
+    };
+    if !wide && !sites.is_empty()
+        && channels.iter().all(|&(col, target, component)|
+            m.vertex.get(col) == Some(&Some((target, component, Part::Whole))))
+        && let Ok((alt, _, replay_offsets, _)) = run(0, How { split_sites: sites, ..How::default() })
+        && replay_offsets == offsets
+    {
+        let stream = drawn.stream;
+        for start in (0..alt[stream].len() / 4).step_by(slot) {
+            for &(col, _, _) in channels {
+                let i = start + col;
+                if i < alt[stream].len() / 4 && offsets.contains_key(&i) && c.raced.binary_search(&(stream, i)).is_err() {
+                    c.mixed_fma.push((stream, i, u32::from_le_bytes(alt[stream][4*i..4*i+4].try_into().unwrap())));
+                }
+            }
+        }
+    }
+    // PedTransformSkinAlpha normalizes a vector before a half export.
+    // Moving every approximation together misses the observed rsqrt.
+    // Require the exact replay bits at an actual half vertex channel.
+    if wide && m.vertex.iter().flatten().any(|&(_, _, p)| p != Part::Whole)
+        && shaders::gfx10::decode(&native.patched_code()).is_ok_and(|insts| insts.iter().any(|i| i.name() == Some("v_rsq_f32")))
+    {
+        let stream = drawn.stream;
+        let replay = |rsq_midpoint| run(0, How { narrowed: true, rsq_midpoint, ..How::default() });
+        if let (Ok((base, ..)), Ok((alt, ..))) = (replay(false), replay(true)) {
+            fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+                bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().expect("4")))
+            }
+            for (i, ((a, b), original)) in words(&base[stream]).zip(words(&alt[stream])).zip(words(&c.buffers[stream])).enumerate() {
+                if a == original && a != b && matches!(m.vertex.get(i % slot), Some(Some((_, _, Part::Low | Part::High)))) && adjacent_halves(a, b) {
+                    c.reciprocal_words.push((stream, i, b));
+                }
+            }
+            c.reciprocal_words.sort_unstable();
+            c.reciprocal_words.dedup();
+        }
+    }
+    Ok(c)
+}
+
+fn adjacent_halves(a: u32, b: u32) -> bool {
+    let half = |x| interp::f16_from_f64(f64::from(f32::from_bits(x)));
+    let normal = |h| (0x0400..0x7c00).contains(&(h & 0x7fff));
+    let (x, y) = (half(a), half(b));
+    normal(x) && normal(y) && x.abs_diff(y) == 1 && Part::Low.of(u32::from(x)) == a && Part::Low.of(u32::from(y)) == b
 }
 
 /// Set for `shader-diff --probe`'s runs: a pixel the reference does not keep is not
@@ -4053,6 +11697,18 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
         return Err("a world that draws no pixels".to_owned());
     };
     let word = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4"));
+    // The patch table numbers the colors consecutively even if the
+    // render targets have gaps. Read the console exports in patch order,
+    // keeping the host row for readback and the clear value.
+    let mut colors = [0u8, 1, 2, 3, 4, 5, 6, 7, 8];
+    if let StageIo::Ps { patches, .. } = &native.io
+        && patches.len() == p.targets.len()
+        && patches.iter().enumerate().all(|(i, patch)| usize::from(patch.mrt) == i)
+    {
+        for (&(row, _), patch) in p.targets.iter().zip(patches) {
+            colors[usize::from(row)] = patch.mrt;
+        }
+    }
     // A pixel's item: its triangle's first vertex's.
     let items: Vec<Vec<u32>> =
         w.buffers[drawn.vertices].bytes.chunks(drawn.stride as usize).step_by(3).map(|i| i.chunks(4).map(word).collect()).collect();
@@ -4084,16 +11740,26 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
             (at(1, 0) - at(0, 0)) * (at(2, 1) - at(0, 1)) < (at(1, 1) - at(0, 1)) * (at(2, 0) - at(0, 0))
         })
         .collect();
-    let ids: Vec<u32> = (0..items.len() as u32).collect();
+    // (a [`whole_quad`]'s four pixels hold its first's item)
+    let (all, mut ids) = (items.len() as u32, quads());
+    if w.views.iter().any(|v| v.uav && matches!(v.kind, Kind::Image(_)))
+        && shaders::gfx10::decode(&native.patched_code()).is_ok_and(|insts| {
+            ["image_load", "image_store", "ds_swizzle_b32"].iter().all(|&name| insts.iter().any(|i| i.name() == Some(name)))
+        })
+    {
+        group_pixel_blocks(&mut ids);
+    }
     let quads = if native.wave64 { 16 } else { 8 };
     let place = |id: u32| (id % SIDE, id / SIDE);
     let cleared = |target: u8| p.cleared(target);
     let run = |rest: u32, how: How, weights: [f32; 2]| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took, Vec<(usize, usize)>), String> {
         let mut mem = Noted { how, ..Noted::new(memory.clone(), w) };
-        let (mut out, mut offsets, mut unkept) = (Vec::new(), Vec::new(), Vec::new());
+        let per = d.stream.iter().flatten().count();
+        let (mut out, mut offsets, mut unkept) = (vec![0u8; 4 * per * all as usize], vec![0u32; per * all as usize], Vec::new());
+        let mut run_wave = interp::draw_waves(native, &mut mem).map_err(interp_error)?;
         for (n, wave) in ids.chunks(quads).enumerate() {
             // What a lane of each quad holds, lane by lane.
-            let lanes = |f: &dyn Fn(u32, u32) -> u32| -> Vec<u32> { wave.iter().flat_map(|&id| (0..4).map(move |k| f(id, k))).collect() };
+            let lanes = |f: &dyn Fn(u32, u32) -> u32| -> Vec<u32> { wave.iter().flat_map(|q| (0..4).map(move |k| f(q[0], k))).collect() };
             let mut vgprs = Vec::new();
             for &(r, input) in &p.loaded {
                 let item = |id: u32, c: usize| items[id as usize][4 * d.position_row as usize + c];
@@ -4113,37 +11779,42 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
             let mut attributes = vec![Vec::new(); p.attributes.iter().map(|a| a.0).chain(p.halves.iter().map(|h| h.0)).map(|a| usize::from(a) + 1).max().unwrap_or(0)];
             for &(attr, row) in &p.attributes {
                 let row = |id: &u32| -> [u32; 4] { items[*id as usize][4 * row as usize..][..4].try_into().expect("a row") };
-                attributes[usize::from(attr)] = wave.iter().flat_map(|id| [row(id); 4]).collect();
+                attributes[usize::from(attr)] = wave.iter().flat_map(|q| [row(&q[0]); 4]).collect();
             }
             for (attr, rows) in &packed {
-                attributes[usize::from(*attr)] = wave.iter().flat_map(|&id| [rows[id as usize]; 4]).collect();
+                attributes[usize::from(*attr)] = wave.iter().flat_map(|q| [rows[q[0] as usize]; 4]).collect();
             }
             let lane = |q: usize, id: u32| 4 * q + ((place(id).0 & 1) + 2 * (place(id).1 & 1)) as usize;
-            let exec = wave.iter().enumerate().fold(0u64, |e, (q, &id)| e | 1 << lane(q, id));
+            let wave: Vec<(usize, u32)> = wave.iter().enumerate().flat_map(|(q, ids)| ids.iter().map(move |&id| (q, id))).collect();
+            let exec = wave.iter().fold(0u64, |e, &(q, id)| e | 1 << lane(q, id));
             let sgprs = user.iter().enumerate().map(|(k, &x)| (native.stage.user_sgpr(k as u8), x)).collect();
             let start = interp::Start { sgprs, vgprs, exec, rest, attributes, first_lane: 64 * n as u64, ..Default::default() };
-            let ran = interp::run_wave(native, &start, &mut [], &mut mem).map_err(interp_error)?;
+            let ran = run_wave(&start).map_err(interp_error)?;
             let masks: Vec<_> = ran.exports.iter().filter(|e| e.vm).collect();
             let [last] = masks[..] else {
                 return Err(format!("interpreter unsupported: a wave that exports the valid mask {} times", masks.len()));
             };
-            for (q, &id) in wave.iter().enumerate() {
+            for &(q, id) in &wave {
                 let lane = lane(q, id);
                 // A probe's pixel is kept where its lane exports target 0 (on at the probe).
                 let kept = match PROBING.get() {
                     Some(_) => ran.exports.iter().any(|e| e.target == 0 && e.lanes.iter().any(|l| l.0 == lane)),
                     None => last.lanes.iter().any(|l| l.0 == lane),
                 };
-                for &(target, ch, _) in &d.stream {
+                for (s, &(target, ch, _)) in d.stream.iter().flatten().enumerate() {
+                    let at = per * id as usize + s;
                     let channel = |e: &interp::Exported| {
-                        let lane = e.lanes.iter().find(|l| l.0 == lane).filter(|_| e.target == target)?;
+                        let lane = e.lanes.iter().find(|l| l.0 == lane).filter(|_| e.target == colors[usize::from(target)])?;
                         Some((e.offset, lane.1[usize::from(ch)]?))
                     };
                     let mut exports = ran.exports.iter().filter_map(channel);
                     if PROBING.get().is_some_and(|only| !kept || only.is_some_and(|p| p != id)) {
-                        unkept.push((drawn.stream, out.len() / 4));
+                        unkept.push((drawn.stream, at));
                     }
                     let (offset, x) = match (kept, exports.next()) {
+                        (false, _) if target == 8 && p.early => {
+                            (last.offset, items[id as usize][4 * d.position_row as usize + 2])
+                        }
                         (false, _) => (last.offset, cleared(target)),
                         (true, Some((offset, z))) if target == 8 => match f32::from_bits(z) {
                             z if z.is_nan() => return Err(format!("interpreter unsupported: a depth of NaN at {offset:#x}")),
@@ -4152,6 +11823,11 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
                         (true, Some(e)) => e,
                         // The triangle's own depth, where the program writes none.
                         (true, None) if target == 8 => (last.offset, items[id as usize][4 * d.position_row as usize + 2]),
+                        // A declared RGBA output with only an RGB export
+                        // must leave alpha at the render target clear value.
+                        // A channel exported on another path still needs a
+                        // value here or the reference refuses this seed.
+                        (true, None) if !p.written.contains(&(colors[usize::from(target)], ch)) => (last.offset, cleared(target)),
                         (true, None) => {
                             return Err(format!("interpreter unsupported: a pixel kept at {:#x} that does not export target {target} channel {ch}", last.offset));
                         }
@@ -4159,11 +11835,12 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
                     if kept && exports.next().is_some() {
                         return Err(format!("interpreter unsupported: a second export of target {target} by a pixel at {offset:#x}"));
                     }
-                    out.extend(x.to_le_bytes());
-                    offsets.push(offset);
+                    out[4 * at..4 * at + 4].copy_from_slice(&x.to_le_bytes());
+                    offsets[at] = offset;
                 }
             }
         }
+        drop(run_wave);
         mem.misread(w)?;
         let mut buffers: Vec<_> = w.buffers.iter().map(|b| mem.mem.take(b.address).unwrap_or_default()).collect();
         let stream = Arc::make_mut(&mut buffers[drawn.stream]);
@@ -4186,13 +11863,70 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
     raced.sort_unstable();
     raced.dedup();
     if let Some(Some(_)) = PROBING.get() {
-        raced.extend(buffers.iter().enumerate().filter(|&(k, _)| k != drawn.stream).flat_map(|(k, b)| (0..b.len() / 4).map(move |i| (k, i))));
+        // Ignore side effects while probing a pixel. Listing every read-only
+        // input dword here used more memory than the draw itself.
+        let writable = writable_buffers(w);
+        raced.extend(buffers.iter().enumerate()
+            .filter(|&(k, _)| k != drawn.stream && writable[k])
+            .flat_map(|(k, b)| (0..b.len() / 4).map(move |i| (k, i))));
         raced.sort_unstable();
     }
-    let c = sided(native, buffers, raced, took, wide, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?;
+    let mut c = sided(native, buffers, raced, took, wide, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?;
+    // In the deferred mirror and vehicle normals, moving all the reciprocal
+    // roots together hides changes at the tangent frame. Replay just
+    // the observed sites and require an exact neighboring float in
+    // the affected color channel. Leave coverage and depth alone.
+    if wide && PROBING.get().is_none() {
+        let replay: Option<(&'static [usize], u8, u8)> = match native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())) {
+            Some(0xbf61441a03ff5fe7 | 0x777d632203fe6197) => Some((&[0x538, 0x568], 4, 1)),
+            Some(0xd6da55b103ffe9ee | 0x05573dc603ff492a | 0x29ff3c4703fedd49 | 0x4aed63ab03ff33b2) => {
+                Some((&[0x4070], 4, 1))
+            }
+            Some(0x1a2b173d03ff935c) => Some((&[0x77c], 1, 0)),
+            _ => None,
+        };
+        if let Some((rsq_sites, target, channel)) = replay
+            && let Some(index) = d.stream.iter().position(|e| *e == Some((target, channel, Part::Whole)))
+            && let Ok((alt, ..)) = run(0, How { rsq_sites, ..How::default() }, WEIGHTS[0])
+        {
+            let stream = drawn.stream;
+            for (i, (a, b)) in c.buffers[stream].chunks_exact(4).zip(alt[stream].chunks_exact(4)).enumerate().skip(index).step_by(d.stream.len()) {
+                let (a, b) = (word(a), word(b));
+                if a.abs_diff(b) == 1 && [a, b].iter().all(|&x| f32::from_bits(x).is_normal()) {
+                    c.reciprocal_words.push((stream, i, b));
+                }
+            }
+            c.reciprocal_words.sort_unstable();
+            c.reciprocal_words.dedup();
+        }
+    }
+    // OctaSLOD narrows both the blend weights and the sampled values.
+    // Keep this separate from the tolerance and nudge runs. Never use
+    // this replay for a coverage change, a depth word or a resource store.
+    if wide && c.took.sampled_half && PROBING.get().is_none()
+        && let Ok((alt, ..)) = run(0, How { narrowed: true, sample_rtz: true, ..How::default() }, WEIGHTS[0])
+    {
+        let stream = drawn.stream;
+        let channels = d.stream.iter().flatten().cycle();
+        let words = c.buffers[stream].chunks_exact(4).zip(alt[stream].chunks_exact(4));
+        for (i, ((a, b), &(target, _, part))) in words.zip(channels).enumerate() {
+            if part == Part::Whole && p.targets.contains(&(target, true))
+                && a != b && word(a) != cleared(target) && word(b) != cleared(target)
+                && f32::from_bits(word(a)).is_finite() && f32::from_bits(word(b)).is_finite()
+            {
+                c.sample_rtz_words.push((stream, i, word(b)));
+            }
+        }
+    }
+    if c.took.stale_lod && PROBING.get().is_none()
+        && let Ok((alt, ..)) = run(0, How { fine_lod: true, ..How::default() }, WEIGHTS[0])
+    {
+        c.fine_lod_words = disagreements(&c.buffers, std::slice::from_ref(&alt)).into_iter()
+            .map(|(k, i)| (k, i, word(&alt[k][4 * i..4 * i + 4]))).collect();
+    }
     // A probe's pixel bit for bit: its value at the probe, not what the program makes of it.
     Ok(match PROBING.get() {
-        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), ..c },
+        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), reciprocal_words: Vec::new(), fine_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), ..c },
         _ => c,
     })
 }
@@ -4314,13 +12048,16 @@ pub fn identical(a: u32, b: u32) -> bool {
 }
 
 /// [`compare`] by `same((buffer, dword), console's, host's)`.
-fn compare_by(console: &[Arc<Vec<u8>>], host: &[Arc<Vec<u8>>], noisy: &[(usize, usize)], same: impl Fn((usize, usize), u32, u32) -> bool) -> Vec<Mismatch> {
+fn compare_by(console: &[Arc<Vec<u8>>], host: &[Arc<Vec<u8>>], noisy: &[(usize, usize)], mut same: impl FnMut((usize, usize), u32, u32) -> bool) -> Vec<Mismatch> {
     let mut out = Vec::new();
     for (buffer, (c, h)) in console.iter().zip(host).enumerate() {
+        if c == h {
+            continue;
+        }
         let words = |b: &[u8], i: usize| b.get(i * 4..i * 4 + 4).map_or(0, |w| u32::from_le_bytes(w.try_into().expect("4")));
         for dword in 0..c.len().max(h.len()).div_ceil(4) {
             let (a, b) = (words(c, dword), words(h, dword));
-            if !same((buffer, dword), a, b) && !noisy.contains(&(buffer, dword)) {
+            if a != b && !same((buffer, dword), a, b) && !noisy.contains(&(buffer, dword)) {
                 out.push(Mismatch { buffer, dword, console: a, host: b });
             }
         }
@@ -4377,6 +12114,10 @@ pub struct HeapLayout {
 /// [`shaders::emit::view_title_limit`]: the heap ends at the first, the title's
 /// slots at the second), or as small as it can be without them.
 pub fn heap_layout(w: &World, root_tables: u32) -> Result<HeapLayout, String> {
+    layout_with_limits(w, root_tables, shaders::emit::view_title_limit(), shaders::emit::view_heap_limit())
+}
+
+fn layout_with_limits(w: &World, root_tables: u32, title_limit: u32, heap_limit: u32) -> Result<HeapLayout, String> {
     let title = (w.heap.len() + w.views.len()) as u32;
     let mut view_slots: Vec<u32> = (0..w.views.len() as u32).map(|v| w.heap.len() as u32 + v).collect();
     for (i, v) in w.heap.iter().enumerate() {
@@ -4384,13 +12125,13 @@ pub fn heap_layout(w: &World, root_tables: u32) -> Result<HeapLayout, String> {
             view_slots[*v] = i as u32;
         }
     }
-    let null = match shaders::emit::view_title_limit() {
+    let null = match title_limit {
         0 => title,
         limit if title <= limit => limit,
         limit => return Err(format!("{title} views past the host's {limit} title slots")),
     };
     let (lists, roots) = (null + 2, null + 3);
-    let size = match shaders::emit::view_heap_limit() {
+    let size = match heap_limit {
         0 => roots + root_tables + 1,
         limit if roots + root_tables <= limit => limit + 1,
         limit => return Err(format!("{} slots past the host's view heap of {}", roots + root_tables, limit + 1)),
@@ -4414,8 +12155,8 @@ pub fn heap_layout(w: &World, root_tables: u32) -> Result<HeapLayout, String> {
 pub enum Verdict {
     /// Every buffer the same, and both ways wrote something: `written`
     /// dwords the host changed (`console` the reference), `approximate`
-    /// within the float tolerance only, `noisy` where host runs disagreed
-    /// and `raced` where the order of the groups or lanes, LDS read before
+    /// requiring approximation checks, `noisy` where host runs disagreed
+    /// and `raced` where the order of the groups or lanes, LDS or VGPRs read before
     /// written, a 16-bit result's high half or a turned-off lane in a quad's
     /// derivatives decides ([`run_console`]), neither of those compared.
     Equal { seeds: usize, dropped: usize, approximate: usize, noisy: usize, raced: usize, written: usize, console: usize },
@@ -4428,8 +12169,7 @@ pub enum Verdict {
     /// the first seed with any, its first few (the first host run's), and
     /// the world's buffer labels.
     HostNondeterministic { seed: u64, mismatches: Vec<Mismatch>, total: usize, labels: Vec<String> },
-    /// Every buffer the same, but neither way wrote anything: no verdict on
-    /// the translation (the worlds did not reach its stores).
+    /// Neither side changed a dword whose value could be checked.
     NoCoverage { seeds: usize, dropped: usize },
     /// The first seed that differs: its mismatches (the first few), how many
     /// in all, and the world's buffer labels.
@@ -4466,11 +12206,9 @@ pub enum Verdict {
     /// or another of these: named before those, as the only one a tolerance
     /// allows.
     Regrouped { seeds: usize, dropped: usize, dwords: usize, written: usize },
-    /// Neither the console's results nor its results with the multiply-adds unfused in
-    /// `dwords` dwords where those two differ beyond the tolerance, as every other dword is
-    /// the console's or another of these: which of them the host's compiler fuses decides
-    /// such a dword (`FMad`), so it is not compared. Named before the others, as the one
-    /// that judges least.
+    /// The host lies strictly between the fused and unfused references
+    /// in `dwords` words. This flags an unverified result for review. The
+    /// interval does not prove which operations, if any, were fused.
     FusionSensitive { seeds: usize, dropped: usize, dwords: usize, written: usize },
     /// No world differs but `cut` (of `seeds` and `dropped` besides), in which the console
     /// passes a loop as often as the translation lets a lane or more
@@ -4481,6 +12219,8 @@ pub enum Verdict {
     /// what atomics hand out ([`Console::appended`]: an append's slots),
     /// each buffer's the same multiset as the reference's.
     AppendOrder { seeds: usize, dropped: usize, dwords: usize, written: usize },
+    /// All buffers match a complete execution with overlapping allocations.
+    AllocationOrder { seeds: usize, dropped: usize, alternate: usize, written: usize },
     /// What a world cannot express.
     Skipped(String),
     /// The reference refused every seed (what it does not model); the host
@@ -4492,6 +12232,9 @@ pub enum Verdict {
     Failed(String),
     /// A host run failed: the pipeline, the device, the dispatch.
     HostFailed(String),
+    /// `verdict`, but for `dwords` the host's stream output does not capture
+    /// ([`Console::unstreamed`]), not compared.
+    Unstreamed { dwords: usize, verdict: Box<Verdict> },
 }
 
 impl Verdict {
@@ -4499,7 +12242,7 @@ impl Verdict {
     /// bit), `equal-within-approximations` (but dwords that hang on how the
     /// console's approximate instructions round, within the tolerance),
     /// `equal-but-zero-signs`, `no-coverage`, `unfused`, `legacy-products`,
-    /// `narrowed`, `nan-pick`, `regrouped`, `fusion-sensitive`, `equal-but-append-order`, `differs`, `loop-cut`, `host-nondeterministic`,
+    /// `narrowed`, `nan-pick`, `regrouped`, `fusion-sensitive`, `equal-but-append-order`, `equal-but-allocation-order`, `differs`, `loop-cut`, `host-nondeterministic`,
     /// `skipped`, `unsupported`, `failed` or `host-failed`.
     pub fn said(&self) -> (&'static str, String) {
         match self {
@@ -4507,8 +12250,8 @@ impl Verdict {
                 if *approximate == 0 { "equal" } else { "equal-within-approximations" },
                 format!(
                     "{seeds} seeds, {dropped} dropped; the console wrote {console} dwords, the host {written}; {approximate} \
-                     within the float tolerance only, {noisy} differently between host runs, {raced} decided by the order of \
-                     the groups or lanes, by LDS read before written, by a 16-bit result's high half or by a lane \
+                     requiring approximation checks, {noisy} differently between host runs, {raced} decided by the order of \
+                     the groups or lanes, by LDS or VGPRs read before written, by a 16-bit result's high half or by a lane \
                      turned off in a quad's derivatives"
                 ),
             ),
@@ -4524,7 +12267,7 @@ impl Verdict {
                 ),
             ),
             Self::NoCoverage { seeds, dropped } => {
-                ("no-coverage", format!("{seeds} seeds, {dropped} dropped: neither way wrote a dword"))
+                ("no-coverage", format!("{seeds} seeds, {dropped} dropped: no changed dword could be checked"))
             }
             Self::Differs { seed, mismatches, total, labels, worlds } => {
                 let most: Vec<String> = worlds.iter().take(5).map(|(seed, n)| format!("{seed} ({n})")).collect();
@@ -4535,50 +12278,53 @@ impl Verdict {
                 "unfused",
                 format!(
                     "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are not the console's \
-                     but its results with the fused multiply-adds unfused, the others the console's"
+                     but its results with the fused multiply-adds unfused"
                 ),
             ),
             Self::LegacyProducts { seeds, dropped, dwords, written } => (
                 "legacy-products",
                 format!(
                     "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are not the console's \
-                     but its results with the legacy products plain (0 times an infinity or a NaN a NaN), the others the console's"
+                     but its results with the legacy products plain (0 times an infinity or a NaN a NaN)"
                 ),
             ),
             Self::Narrowed { seeds, dropped, dwords, written } => (
                 "narrowed",
                 format!(
                     "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are not the console's \
-                     but its results with the narrowings to f16 toward zero, the others the console's"
+                     but its results with the narrowings to f16 toward zero"
                 ),
             ),
             Self::NanPick { seeds, dropped, dwords, written } => (
                 "nan-pick",
                 format!(
                     "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are not the console's \
-                     but its results with the last NaN of two NaN operands taken, the others the console's"
+                     but its results with the last NaN of two NaN operands taken"
                 ),
             ),
             Self::FusionSensitive { seeds, dropped, dwords, written } => (
                 "fusion-sensitive",
                 format!(
-                    "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are neither the console's \
-                     nor its results with the multiply-adds unfused, where those two differ: which the host fuses decides \
-                     them; the others the console's"
+                    "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} lie strictly between \
+                     the fused and unfused references, with the cause unverified"
                 ),
             ),
             Self::Regrouped { seeds, dropped, dwords, written } => (
                 "regrouped",
                 format!(
                     "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are not the console's \
-                     but within a few units of them where a host's compiler may regroup products, the others the console's"
+                     but within a few units of them where a host's compiler may regroup products"
                 ),
+            ),
+            Self::AllocationOrder { seeds, dropped, alternate, written } => (
+                "equal-but-allocation-order",
+                format!("{seeds} seeds, {dropped} dropped, {written} changed dwords, {alternate} seeds required another allocation schedule across all buffers"),
             ),
             Self::AppendOrder { seeds, dropped, dwords, written } => (
                 "equal-but-append-order",
                 format!(
-                    "{seeds} seeds, {dropped} dropped; of the {written} dwords the host wrote {dwords} are the console's in \
-                     another order, the slots atomics handed out (each buffer's the same multiset), the others the console's"
+                    "{seeds} seeds, {dropped} dropped; {written} changed dwords on the first run, {dwords} append slots differed in \
+                     at least one run (each buffer's the same multiset)"
                 ),
             ),
             Self::LoopCut { seeds, dropped, cut, seed, what } => {
@@ -4588,6 +12334,10 @@ impl Verdict {
             Self::Unsupported { what } => ("unsupported", what.clone()),
             Self::Failed(why) => ("failed", why.clone()),
             Self::HostFailed(why) => ("host-failed", why.clone()),
+            Self::Unstreamed { dwords, verdict } => {
+                let (kind, detail) = verdict.said();
+                (kind, format!("{detail}; {dwords} dwords of clip and cull distances not judged: the host's stream output does not capture them"))
+            }
         }
     }
 }
@@ -4699,6 +12449,10 @@ pub fn judge(
     judge_runs(&reference_runs(seeds, make, reference), host, |_| Default::default(), tol)
 }
 
+/// Extra approximate words, nudged buffers, regrouped words and exact
+/// alternative reciprocal and half-sample results for a world that differed.
+pub type Widened = (Vec<(usize, usize)>, Vec<Vec<Arc<Vec<u8>>>>, Vec<(usize, usize)>, Vec<(usize, usize, u32)>, Vec<(usize, usize, u32)>);
+
 /// [`judge`] of worlds the reference has run. Where dwords would differ,
 /// `widen(world)` names more that hang on approximations, with its nudged
 /// runs, and those that hang on regroupable products (a reference that looks
@@ -4706,8 +12460,173 @@ pub fn judge(
 pub fn judge_runs(
     runs: &Referenced,
     host: impl Fn(&World) -> Result<Vec<Vec<Vec<u8>>>, String>,
-    widen: impl Fn(&World) -> (Vec<(usize, usize)>, Vec<Vec<Arc<Vec<u8>>>>, Vec<(usize, usize)>),
+    widen: impl Fn(&World) -> Widened,
     tol: Tolerance,
+) -> Verdict {
+    judge_runs_with_stats(runs, host, widen, tol, &mut AgreementStats::default())
+}
+
+/// As [`judge_runs`], retaining the rules used by a scene comparison.
+pub fn judge_runs_with_stats(
+    runs: &Referenced,
+    host: impl Fn(&World) -> Result<Vec<Vec<Vec<u8>>>, String>,
+    widen: impl Fn(&World) -> Widened,
+    tol: Tolerance,
+    stats: &mut AgreementStats,
+) -> Verdict {
+    judge_shared(runs, |w| Ok(host(w)?.into_iter()
+        .map(|run| run.into_iter().map(Arc::new).collect()).collect()), widen, tol, None, stats)
+}
+
+/// Evidence for reviewing a conditional result. Count the rules used across
+/// all worlds, including ones hidden by the primary verdict's precedence.
+#[derive(Default)]
+pub struct AgreementStats {
+    /// No changed or unobserved words, for checking paths with no output.
+    pub unchanged: bool,
+    pub empty_compute: bool,
+    pub read_only_compute: bool,
+    pub discard_control: usize,
+    rules: String,
+    channels: std::collections::BTreeMap<(u8, u8), ChannelError>,
+}
+
+#[derive(Default)]
+struct ChannelError {
+    up: usize,
+    down: usize,
+    signed: f64,
+    absolute: f64,
+    magnitude: f64,
+}
+
+impl ChannelError {
+    fn record(&mut self, reference: f32, host: f32) {
+        if !reference.is_finite() || !host.is_finite() || reference == host {
+            return;
+        }
+        let (a, b) = (f64::from(reference), f64::from(host));
+        self.up += usize::from(b > a);
+        self.down += usize::from(b < a);
+        self.signed += b - a;
+        self.absolute += (b - a).abs();
+        self.magnitude += b.abs() - a.abs();
+    }
+}
+
+impl AgreementStats {
+    // Only these checked mesh exports are known to hold whole floats.
+    // Include all live components of the replay, even when another
+    // rule already explained part of the vector.
+    fn mixed_export(&mut self, mesh: &MeshDraw, console: &Console) {
+        for &(buffer, i, host) in &console.mixed_fma {
+            let Some(&Some((target, channel, Part::Whole))) = mesh.vertex.get(i % mesh.slot()) else { continue };
+            let bytes = &console.buffers[buffer][4 * i..4 * i + 4];
+            self.channels.entry((target, channel)).or_default()
+                .record(f32::from_le_bytes(bytes.try_into().unwrap()), f32::from_bits(host));
+        }
+    }
+
+    fn pixel(&mut self, w: &World, draw: Option<&Draw>, changes: &[Mismatch]) {
+        let (Some(d), Some(drawn)) = (draw, w.drawn) else { return };
+        let Some(pixel) = &d.pixel else { return };
+        for m in changes.iter().filter(|m| m.buffer == drawn.stream) {
+            let Some((target, channel, Part::Whole)) = d.stream[m.dword % d.stream.len()] else { continue };
+            if target == 8 || pixel.targets.contains(&(target, true)) {
+                self.channels.entry((target, channel)).or_default()
+                    .record(f32::from_bits(m.console), f32::from_bits(m.host));
+            }
+        }
+    }
+
+    /// Sums over finite, unequal float target samples, grouped by
+    /// target and component so that errors in unrelated channels cannot cancel.
+    pub fn detail(&self) -> String {
+        use std::fmt::Write;
+        if self.read_only_compute {
+            return "; read-only compute, console and DXIL effects checked, dispatch unchanged".into();
+        }
+        if self.empty_compute {
+            return "; empty compute, console termination and DXIL return verified".into();
+        }
+        if self.discard_control != 0 {
+            return format!("; unconditional discard, {} marker words verified", self.discard_control);
+        }
+        if self.rules.is_empty() { return String::new(); }
+        let mut text = self.rules.clone();
+        for (&(t, c), e) in &self.channels {
+            if e.up + e.down != 0 {
+                let _ = write!(text, "; f32[{t}.{c}] up={} down={} signed={:.8e} absolute={:.8e} magnitude={:.8e}",
+                    e.up, e.down, e.signed, e.absolute, e.magnitude);
+            }
+        }
+        text
+    }
+}
+
+// A split multiply-add can cancel the whole vector before normalization.
+// Treat three live, aligned mesh components going from unit length to zero
+// as a discrepancy even when the unfused reference predicts all three.
+fn lost_mesh_directions(drawn: Option<Drawn>, found: &[Mismatch]) -> Vec<(usize, usize)> {
+    let Some(d) = drawn.filter(|d| d.vertices == d.stream && d.stride % 16 == 0) else {
+        return Vec::new();
+    };
+    let mut lost = Vec::new();
+    for xyz in found.windows(3) {
+        let base = xyz[0].dword;
+        if base % 4 != 0 || !xyz.iter().enumerate().all(|(i, m)|
+            m.buffer == d.stream && m.dword == base + i && f32::from_bits(m.host) == 0.0)
+        {
+            continue;
+        }
+        let norm2: f32 = xyz.iter().map(|m| f32::from_bits(m.console).powi(2)).sum();
+        if (norm2 - 1.0).abs() < 0.001 {
+            lost.extend(xyz.iter().map(|m| (m.buffer, m.dword)));
+        }
+    }
+    lost
+}
+
+/// Compare shared buffer snapshots without materializing read-only resources.
+pub fn judge_shared(
+    runs: &Referenced,
+    host: impl Fn(&World) -> Result<Vec<Vec<Arc<Vec<u8>>>>, String>,
+    widen: impl Fn(&World) -> Widened,
+    tol: Tolerance,
+    draw: Option<&Draw>,
+    stats: &mut AgreementStats,
+) -> Verdict {
+    let verdict = judge_streamed(runs, host, widen, tol, draw, stats);
+    match runs.iter().filter_map(|(_, r)| r.as_ref().ok()).map(|c| c.unstreamed.len()).sum() {
+        0 => verdict,
+        dwords => Verdict::Unstreamed { dwords, verdict: Box::new(verdict) },
+    }
+}
+
+// Compare complete records wherever the interpreter witnessed slots
+// moving. A word multiset alone can miss a field exchanged between
+// different triangles. Leave every stationary dword to the usual checks.
+fn triangle_appends(reference: &[u8], host: &[u8], moved: &[(usize, usize)], buffer: usize) -> bool {
+    if reference.len() != host.len() || reference.len() % 44 != 0 { return false; }
+    let mut indices: Vec<_> = moved.iter().filter(|d| d.0 == buffer).map(|d| d.1 / 11).collect();
+    indices.dedup();
+    if indices.iter().any(|&i| i >= reference.len() / 44) { return false; }
+    let records = |bytes: &[u8]| {
+        let mut records: Vec<[u8; 44]> = indices.iter().map(|&i| bytes[44*i..44*i+44].try_into().unwrap()).collect();
+        records.sort_unstable();
+        records
+    };
+    records(reference) == records(host)
+}
+
+/// [`judge_runs`] but for the dwords not streamed ([`Console::unstreamed`]), not compared.
+fn judge_streamed(
+    runs: &Referenced,
+    host: impl Fn(&World) -> Result<Vec<Vec<Arc<Vec<u8>>>>, String>,
+    widen: impl Fn(&World) -> Widened,
+    tol: Tolerance,
+    draw: Option<&Draw>,
+    stats: &mut AgreementStats,
 ) -> Verdict {
     let exact = Tolerance { ulps: 0, relative: 0.0, absolute: 0.0 };
     let cut: Vec<_> = runs.iter().filter_map(|(w, r)| Some((w.seed, r.as_ref().err().filter(|e| e.starts_with(CUT))?))).collect();
@@ -4731,22 +12650,66 @@ pub fn judge_runs(
             (None, None) => Verdict::Failed("no seed".to_owned()),
         };
     }
+    let mut mixed_fma = 0;
+    let mut rsq_half = 0;
+    let mut pixel_reciprocal = 0;
+    let mut edge_words = 0;
+    let mut fine_lod = 0;
+    let mut sample_rtz = 0;
+    let (mut nudge_matches, mut nudge_intervals) = (0, 0);
     let (mut approximate, mut noisy, mut raced, mut written, mut console_written, mut clean) = (0, 0, 0, 0, 0, 0);
     let (mut unfused, mut plain, mut narrowed, mut regrouped, mut fusing, mut picked) = (0, 0, 0, 0, 0, 0);
     let (mut signs, mut first_signs, mut unsteady, mut first_unsteady, mut appends) = (0, None, 0, None, 0);
+    let mut allocations = 0;
     let (mut differs, mut worlds) = (None, Vec::new());
+    let mut covered = false;
     for (w, c) in runs.iter().filter_map(|(w, r)| r.as_ref().ok().map(|c| (w, c))) {
         let runs = match host(w) {
-            Ok(runs) if !runs.is_empty() => runs.into_iter().map(|r| r.into_iter().map(Arc::new).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            Ok(runs) if !runs.is_empty() => runs,
             Ok(_) => return Verdict::HostFailed("no host device".to_owned()),
             Err(e) => return Verdict::HostFailed(format!("seed {}: {e}", w.seed)),
         };
+        if let Some(alternatives) = &c.allocations {
+            // Do this before host noise and race exclusions. A mixture
+            // of two valid schedules across buffers is still a failure.
+            let mut alternate = false;
+            for output in &runs {
+                if output == &c.buffers { continue; }
+                if output.len() != c.buffers.len() || output.iter().zip(&c.buffers).any(|(a, b)| a.len() != b.len()) {
+                    return Verdict::HostFailed(format!("seed {}: allocation replay buffer sizes differ", w.seed));
+                }
+                // The schedule delta stores complete words. A particle
+                // index buffer can end in a single u16. Compare every
+                // trailing byte directly before checking the delta.
+                if output.iter().zip(&c.buffers).any(|(a, b)| a.chunks_exact(4).remainder() != b.chunks_exact(4).remainder()) {
+                    return Verdict::HostFailed(format!("seed {}: allocation replay trailing bytes differ", w.seed));
+                }
+                let mut mismatches = compare_by(&c.buffers, output, &[], |_, _, _| false);
+                if !alternatives.contains(&mismatches) {
+                    let total = mismatches.len();
+                    mismatches.truncate(FIRST_MISMATCHES);
+                    let labels = w.buffers.iter().map(|b| b.label.clone()).collect();
+                    return Verdict::Differs { seed: w.seed, mismatches, total, labels, worlds: vec![(w.seed, total)] };
+                }
+                alternate = true;
+            }
+            let initial: Vec<_> = w.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
+            written += disagreements(&initial, &runs[..1]).len();
+            console_written += disagreements(&initial, std::slice::from_ref(&c.buffers)).len();
+            covered |= runs.iter().any(|r| r != &initial);
+            allocations += usize::from(alternate);
+            clean += 1;
+            continue;
+        }
         let mut quiet = disagreements(&runs[0], &runs[1..]);
         noisy += quiet.len();
         let word = |b: &[Arc<Vec<u8>>], k: usize, i: usize| b[k].get(i * 4..i * 4 + 4).map_or(0, |x| u32::from_le_bytes(x.try_into().expect("4")));
-        if let Some(Some(pixel)) = PROBING.get() {
+        if let Some(Some(pixel)) = PROBING.get() && let Some(drawn) = w.drawn {
             // The probed pixel's channels, the reference's and the host's.
-            let at = |b: &[Arc<Vec<u8>>]| (0..b.len()).flat_map(|k| (0..b[k].len() / 4).map(move |i| (k, i))).filter(|d| c.raced.binary_search(d).is_err()).take(4).map(|(k, i)| format!("{:#010x}", word(b, k, i))).collect::<Vec<_>>().join(" ");
+            let stream = drawn.stream;
+            let at = |b: &[Arc<Vec<u8>>]| (0..b[stream].len() / 4)
+                .filter(|&i| c.raced.binary_search(&(stream, i)).is_err())
+                .take(4).map(|i| format!("{:#010x}", word(b, stream, i))).collect::<Vec<_>>().join(" ");
             eprintln!("seed {} pixel {pixel}: console {} host {}", w.seed, at(&c.buffers), at(&runs[0]));
         }
         // The dwords the order of appends decides: each buffer's the same
@@ -4760,16 +12723,35 @@ pub fn judge_runs(
             v
         };
         let loose = |k: usize| c.approximate.as_ref().is_none_or(|a| c.appended.iter().any(|d| d.0 == k && a.binary_search(d).is_ok()));
+        let triangles = w.tables.iter().find(|t| t.slot == 1)
+            .and_then(|t| t.entries.get(7).copied().flatten()).and_then(|i| w.views.get(i))
+            .filter(|v| v.uav && v.kind == Kind::Structured(44)).map(|v| v.buffer);
+        // Perturbing exp2 can turn 1 - exp2(x) into zero. A legacy
+        // multiply then drops an infinite factor. Never accept that
+        // change of class just because a perturbed replay matches.
+        let finite_pair = |x, y| f32::from_bits(x).is_finite() && f32::from_bits(y).is_finite();
         let alike = |r: &[Arc<Vec<u8>>], k: usize| {
+            if triangles == Some(k) && c.appended.iter().any(|d| d.0 == k) {
+                return triangle_appends(&c.buffers[k], &r[k], &c.appended, k);
+            }
             let mut console: Vec<(u32, usize)> = c.appended.iter().filter(|d| d.0 == k).map(|&(_, i)| (word(&c.buffers, k, i), i)).collect();
             console.sort_unstable();
-            let others = c.nudged.iter().chain(&c.narrowed).chain(&c.unfused).chain(&c.plain).chain(&c.picked);
-            let near = |x: u32, (y, i): (u32, usize)| std::iter::once(y).chain(others.clone().map(|n| word(n, k, i))).any(|v| v == x || loose(k) && same(v, x, tol));
+            let others = c.narrowed.iter().chain(&c.plain).chain(&c.picked);
+            let near = |x: u32, (y, i): (u32, usize)| {
+                let matches = |v| v == x || loose(k) && same(v, x, tol);
+                matches(y) || others.clone().any(|n| matches(word(n, k, i)))
+                    || finite_pair(x, y) && c.nudged.iter().chain(&c.unfused).any(|n| matches(word(n, k, i)))
+            };
             matched(&multiset(r, k), &console, near)
         };
         let reordered = runs.iter().all(|r| (0..c.buffers.len()).all(|k| alike(r, k)));
         let reordered: &[(usize, usize)] = if reordered { &c.appended } else { &[] };
-        appends += reordered.iter().filter(|&&(k, i)| word(&runs[0], k, i) != word(&c.buffers, k, i)).count();
+        // A later dispatch can be the only one to permute the list.
+        // Count each changed slot once, independent of dispatch order.
+        appends += reordered.iter().filter(|&&(k, i)| {
+            let expected = word(&c.buffers, k, i);
+            runs.iter().any(|r| word(r, k, i) != expected)
+        }).count();
         let said: Vec<Mismatch> = quiet
             .iter()
             .filter(|d| c.raced.binary_search(d).is_err() && reordered.binary_search(d).is_err())
@@ -4780,16 +12762,66 @@ pub fn judge_runs(
             first_unsteady = Some((w.seed, said.into_iter().take(FIRST_MISMATCHES).collect(), w.buffers.iter().map(|b| b.label.clone()).collect()));
         }
         raced += c.raced.iter().filter(|d| !quiet.contains(d)).count();
-        quiet.extend(c.raced.iter().chain(reordered).copied());
+        quiet.extend(c.raced.iter().chain(reordered).chain(&c.unstreamed).copied());
         let initial: Vec<_> = w.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
-        written += compare(&initial, &runs[0], &[], exact).len();
-        console_written += compare(&initial, &c.buffers, &[], exact).len();
+        // Count all changes for the diagnostics. A write ignored on both sides
+        // cannot establish coverage. Reordered appends were checked as a multiset.
+        let mut changes = |buffers: &[Arc<Vec<u8>>]| {
+            // Measure changes bit for bit. Even zero tolerance treats
+            // some adjacent finite floats as equivalent packed half NaNs.
+            let changed = compare_by(&initial, buffers, &[], |_, _, _| false);
+            covered |= changed.iter().any(|m| {
+                let at = (m.buffer, m.dword);
+                !quiet.contains(&at) || reordered.binary_search(&at).is_ok()
+            });
+            changed.len()
+        };
+        written += changes(&runs[0]);
+        console_written += changes(&c.buffers);
         clean += 1;
+        // Compare counters and packed records before applying float
+        // tolerances or NaN equivalence. A mantissa bit can change a channel or coordinate.
+        let packed = c.packed_output.into_iter().flat_map(|k| (0..c.buffers[k].len() / 4).map(move |i| (k, i)));
+        // Require the complete buffer from a single rounding mode.
+        // A mixture of reference and RTZ words cannot qualify.
+        let rtz = c.packed_output.filter(|&k| c.packed_rtz.as_ref() == Some(&runs[0][k]));
+        let mut wrong_bits = Vec::new();
+        // A replay can explain roundoff in a color, but must never
+        // explain away a discard. Depth can legitimately equal its clear.
+        let mut coverage = Vec::new();
+        if let (Some(d), Some(drawn)) = (draw.filter(|d| d.pixel.is_some()), w.drawn) {
+            let buffer = drawn.stream;
+            let colors = d.stream.iter().take_while(|e| matches!(e, Some((0..=7, _, _)))).count();
+            if colors != 0 {
+                let stride = d.stream.len();
+                for (pixel, clear) in initial[buffer].chunks_exact(4 * stride).enumerate() {
+                    let start = pixel * stride;
+                    let bytes = 4 * start..4 * (start + colors);
+                    let untouched = |data: &[u8]| data[bytes.clone()] == clear[..4 * colors];
+                    if untouched(&c.buffers[buffer]) != untouched(&runs[0][buffer]) {
+                        coverage.extend((start..start + colors).map(|i| (buffer, i)));
+                    }
+                }
+            }
+        }
+        for (buffer, dword) in c.sums.iter().copied().chain(packed).chain(coverage) {
+            let console = word(&c.buffers, buffer, dword);
+            let host = word(&runs[0], buffer, dword);
+            if console != host && !quiet.contains(&(buffer, dword)) {
+                if rtz == Some(buffer) {
+                    narrowed += 1;
+                } else {
+                    wrong_bits.push(Mismatch { buffer, dword, console, host });
+                }
+                quiet.push((buffer, dword));
+            }
+        }
         // Within the tolerance where the reference lets a dword be (of its
         // own, or of a nudged run's), else bit for bit; and where that leaves
         // any, again with those `widen` names and its nudged runs'.
-        let (mut wide, mut widened): ((Vec<_>, Vec<Vec<Arc<Vec<u8>>>>, Vec<_>), bool) = Default::default();
-        let (found, others) = loop {
+        let (mut wide, mut widened): (Widened, bool) = Default::default();
+        let mut lost = Vec::new();
+        let (found, others, mesh_midpoints, pixel_midpoints) = loop {
             let loose = |at: &(usize, usize)| c.approximate.as_ref().is_none_or(|a| a.binary_search(at).is_ok()) || wide.0.binary_search(at).is_ok();
             let nudged = |(k, i): (usize, usize), b: u32| c.nudged.iter().chain(&wide.1).any(|n| same(word(n, k, i), b, tol));
             // Or a float between the reference's and its nudged runs' (a sine a host gives between
@@ -4799,8 +12831,50 @@ pub fn judge_runs(
                 let (lo, hi) = all().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
                 all().chain([f32::from_bits(b)]).all(f32::is_normal) && (lo..=hi).contains(&f32::from_bits(b))
             };
-            let judged = |console: &[Arc<Vec<u8>>]| compare_by(console, &runs[0], &quiet, |at, a, b| if loose(&at) { same(a, b, tol) || nudged(at, b) || between(at, a, b) } else { identical(a, b) });
-            let mut found = judged(&c.buffers);
+            // A small change before a dependent texture read can move the
+            // output far beyond direct float tolerance. Count those words
+            // separately, only on the final pass over the original reference.
+            let judged = |console: &[Arc<Vec<u8>>], more: &[(usize, usize)], mut counts: Option<&mut [usize; 2]>| {
+                compare_by(console, &runs[0], &quiet, |at, a, b| {
+                    if !loose(&at) && more.binary_search(&at).is_err() {
+                        return identical(a, b);
+                    }
+                    if same(a, b, tol) { return true; }
+                    if !finite_pair(word(&c.buffers, at.0, at.1), b) { return false; }
+                    let matched = nudged(at, b);
+                    if !matched && !between(at, a, b) { return false; }
+                    if let Some(totals) = counts.as_deref_mut() && !quiet.contains(&at) {
+                        totals[usize::from(!matched)] += 1;
+                    }
+                    true
+                })
+            };
+            let mut counts = [0; 2];
+            let mut found = judged(&c.buffers, &[], Some(&mut counts));
+            if !widened && c.unfused.is_some() {
+                lost = lost_mesh_directions(w.drawn, &found);
+            }
+            if !lost.is_empty() {
+                found.retain(|m| {
+                    if lost.binary_search(&(m.buffer, m.dword)).is_err() { return true; }
+                    if !widened { wrong_bits.push(m.clone()); }
+                    false
+                });
+            }
+            let mut mesh_midpoints = 0;
+            let mut pixel_midpoints = 0;
+            found.retain(|m| {
+                let key = (m.buffer, m.dword, m.host);
+                let matched = c.reciprocal_words.binary_search(&key).is_ok() || wide.3.binary_search(&key).is_ok();
+                // Loop reciprocal replays only move one f32 step.
+                if matched && m.console.abs_diff(m.host) > 1 && draw.is_some_and(|d| d.mesh.is_some()) {
+                    mesh_midpoints += 1;
+                }
+                if matched && draw.is_some_and(|d| d.pixel.is_some()) {
+                    pixel_midpoints += 1;
+                }
+                !matched
+            });
             // But a dword that is the reference's with the multiply-adds
             // unfused: a host fuses what it will (a card's vertex shader
             // what does not go to the position), so each dword is either's.
@@ -4809,15 +12883,21 @@ pub fn judge_runs(
             // f16 values a step further: a host may narrow a multiply-add's
             // unrounded result, as 58b1400a40af4738's card).
             // A dword the narrowings move takes any NaN in a half where that run has one.
+            // Where the narrowed runs disagree (the nudges move it), within the tolerance of one.
             // And a dword that is the reference's with the last NaN of two taken.
             let mut others = [0; 6];
+            let spread = c.narrowed.split_first().map_or_else(Vec::new, |(n, rest)| disagreements(n, rest));
             let sides = c.unfused.iter().map(|u| (0, u)).chain(c.plain.iter().map(|u| (1, u))).chain(c.narrowed.iter().map(|u| (2, u))).chain(c.picked.iter().map(|u| (5, u)));
             for (k, u) in sides {
                 if !found.is_empty() {
                     let moved = |m: &Mismatch| k == 2 && m.console != word(&c.buffers, m.buffer, m.dword) && same(m.console, m.host, exact);
-                    let neither: std::collections::HashSet<_> = judged(u).iter().filter(|m| !moved(m)).map(|m| (m.buffer, m.dword)).collect();
+                    let neither: std::collections::HashSet<_> = judged(u, if k == 2 { &spread } else { &[] }, None).iter().filter(|m| !moved(m)).map(|m| (m.buffer, m.dword)).collect();
                     let before = found.len();
-                    found.retain(|m| neither.contains(&(m.buffer, m.dword)));
+                    // A split multiply-add can change a branch and turn a
+                    // finite color into NaN (wet decal, input 3, word 168).
+                    // A matching split replay alone cannot justify that.
+                    found.retain(|m| neither.contains(&(m.buffer, m.dword))
+                        || k == 0 && !finite_pair(m.console, m.host));
                     others[k] += before - found.len();
                 }
             }
@@ -4827,27 +12907,82 @@ pub fn judge_runs(
             let regroups = |at| c.regrouped.binary_search(&at).is_ok() || wide.2.binary_search(&at).is_ok();
             found.retain(|m| !regroups((m.buffer, m.dword)) || !same(m.console, m.host, REGROUPED));
             others[3] = before - found.len();
-            // And a dword the unfused run puts elsewhere beyond the tolerance: one that hangs
-            // on which multiply-adds the host fuses, not compared (but for a zero's sign).
+            // A difference between the reference runs alone says nothing
+            // about the host. Keep only interior values for fusion review.
+            // A mixed sequence can also land outside this interval, but
+            // such a result needs its own replay before being explained.
             let before = found.len();
             if let Some(u) = &c.unfused {
-                found.retain(|m| zero_signs(m.console, m.host) || same(m.console, word(u, m.buffer, m.dword), tol));
+                found.retain(|m| {
+                    let other = word(u, m.buffer, m.dword);
+                    let [a, b, x] = [m.console, other, m.host].map(f32::from_bits);
+                    zero_signs(m.console, m.host) || same(m.console, other, tol)
+                        || ![a, b, x].iter().all(|v| v.is_normal() || *v == 0.0)
+                        || !(a.min(b) < x && x < a.max(b))
+                });
             }
             others[4] = before - found.len();
             if !widened && found.iter().any(|m| !zero_signs(m.console, m.host)) {
                 (wide, widened) = (widen(w), true);
                 continue;
             }
-            break (found, others);
+            nudge_matches += counts[0];
+            nudge_intervals += counts[1];
+            break (found, others, mesh_midpoints, pixel_midpoints);
         };
-        let other = others.iter().sum::<usize>();
+        rsq_half += mesh_midpoints;
+        pixel_reciprocal += pixel_midpoints;
+        let mut other = others.iter().sum::<usize>();
         unfused += others[0];
         plain += others[1];
         narrowed += others[2];
         regrouped += others[3];
         fusing += others[4];
         picked += others[5];
-        let (signed, mismatches): (Vec<_>, Vec<_>) = found.into_iter().partition(|m| zero_signs(m.console, m.host));
+        let (signed, mut mismatches): (Vec<_>, Vec<_>) = found.into_iter().partition(|m| zero_signs(m.console, m.host));
+        if !mismatches.is_empty() && !c.mixed_fma.is_empty()
+            && mismatches.iter().all(|m| finite_pair(m.console, m.host)
+                && c.mixed_fma.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+            && c.mixed_fma.iter().all(|&(k, i, expected)| runs.iter().all(|r| word(r, k, i) == expected))
+        {
+            if let Some(mesh) = draw.and_then(|d| d.mesh.as_ref()) {
+                stats.mixed_export(mesh, c);
+            }
+            mixed_fma += mismatches.len();
+            unfused += mismatches.len();
+            other += mismatches.len();
+            mismatches.clear();
+        }
+        if !mismatches.is_empty()
+            && [&c.sample_rtz_words, &wide.4].iter().any(|words| {
+                mismatches.iter().all(|m| words.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+            })
+        {
+            sample_rtz += mismatches.len();
+            narrowed += mismatches.len();
+            other += mismatches.len();
+            mismatches.clear();
+        }
+        if !mismatches.is_empty() && !c.fine_lod_words.is_empty()
+            && c.fine_lod_words.iter().all(|&(k, i, x)| word(&runs[0], k, i) == x)
+            && mismatches.iter().all(|m| c.fine_lod_words.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+        {
+            fine_lod += mismatches.len();
+            mismatches.clear();
+        }
+        // Count only compared packed words. Require every dispatch
+        // to match the full replay, even where the original reference
+        // excluded a word because traversal order could affect it.
+        if !wrong_bits.is_empty() && runs.len() >= 2
+            && wrong_bits.len() == c.edge_words.iter().filter(|&&(k, i, _)| c.raced.binary_search(&(k, i)).is_err()).count()
+            && wrong_bits.iter().all(|m| c.edge_words.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+            && runs.iter().all(|r| c.edge_words.iter().all(|&(k, i, x)| word(r, k, i) == x))
+        {
+            edge_words += wrong_bits.len();
+            approximate += wrong_bits.len();
+        } else {
+            mismatches.extend(wrong_bits);
+        }
         if !mismatches.is_empty() {
             worlds.push((w.seed, mismatches.len()));
             if differs.is_none() {
@@ -4861,7 +12996,9 @@ pub fn judge_runs(
         }
         // Of the dwords that are not the console's bit for bit ([`same`]
         // with no tolerance still takes two 16-bit NaNs for one).
-        approximate += compare_by(&c.buffers, &runs[0], &quiet, |_, a, b| identical(a, b)).len() - signed.len() - other;
+        let changes = compare_by(&c.buffers, &runs[0], &quiet, |_, a, b| identical(a, b));
+        approximate += changes.len() - signed.len() - other;
+        stats.pixel(w, draw, &changes);
         signs += signed.len();
         if first_signs.is_none() && !signed.is_empty() {
             first_signs = Some((w.seed, signed.into_iter().take(FIRST_MISMATCHES).collect(), w.buffers.iter().map(|b| b.label.clone()).collect()));
@@ -4876,10 +13013,37 @@ pub fn judge_runs(
     if let Some(v) = loop_cut(clean) {
         return v;
     }
-    if written == 0 && console_written == 0 {
-        Verdict::NoCoverage { seeds: clean, dropped }
-    } else if let Some((seed, mismatches, labels)) = first_unsteady {
+    if first_unsteady.is_none() && covered
+        && approximate + signs + fusing + regrouped + picked + unfused + plain + narrowed + appends > 0
+    {
+        stats.rules = format!("; rules float={approximate} zero={signs} fusion={fusing} regrouped={regrouped} nan={picked} unfused={unfused} legacy={plain} narrowed={narrowed} append={appends} dropped={dropped} noisy={noisy} excluded={raced}");
+        if nudge_matches + nudge_intervals != 0 {
+            stats.rules += &format!(" nudge_match={nudge_matches} nudge_interval={nudge_intervals}");
+        }
+        if sample_rtz != 0 {
+            stats.rules += &format!(" sample_rtz={sample_rtz}");
+        }
+        if edge_words != 0 {
+            stats.rules += &format!(" triangle_edge={edge_words}");
+        }
+        if fine_lod != 0 {
+            stats.rules += &format!(" fine_lod={fine_lod}");
+        }
+        if pixel_reciprocal != 0 {
+            stats.rules += &format!(" pixel_reciprocal={pixel_reciprocal}");
+        }
+        if mixed_fma != 0 {
+            stats.rules += &format!(" mixed_fma={mixed_fma}");
+        }
+        if rsq_half != 0 {
+            stats.rules += &format!(" rsq_half={rsq_half}");
+        }
+    }
+    if let Some((seed, mismatches, labels)) = first_unsteady {
         Verdict::HostNondeterministic { seed, mismatches, total: unsteady, labels }
+    } else if !covered {
+        stats.unchanged = written == 0 && console_written == 0 && noisy == 0 && raced == 0;
+        Verdict::NoCoverage { seeds: clean, dropped }
     } else if let Some((seed, mismatches, labels)) = first_signs {
         Verdict::ZeroSigns { seed, mismatches, total: signs, labels }
     } else if fusing != 0 {
@@ -4894,6 +13058,8 @@ pub fn judge_runs(
         Verdict::LegacyProducts { seeds: clean, dropped, dwords: plain, written }
     } else if narrowed != 0 {
         Verdict::Narrowed { seeds: clean, dropped, dwords: narrowed, written }
+    } else if allocations != 0 {
+        Verdict::AllocationOrder { seeds: clean, dropped, alternate: allocations, written }
     } else if appends != 0 {
         Verdict::AppendOrder { seeds: clean, dropped, dwords: appends, written }
     } else {
@@ -4946,8 +13112,126 @@ pub struct Prepared {
 /// verdict without the host: what a world cannot express, or what the
 /// reference did with every seed when it finished none.
 pub fn prepare(container: &[u8], seeds: &[u64]) -> Result<Prepared, Verdict> {
-    let Shaped { native, shader, shape } = shaped(container).map_err(Verdict::Skipped)?;
-    let runs = reference_runs(seeds, |seed| world(&native, &shape, seed), |w| reference(&native, &shape, w, false));
+    prepare_shaped(shaped(container).map_err(Verdict::Skipped)?, seeds)
+}
+
+fn comparable_write((w, result): &(World, Result<Console, String>)) -> bool {
+    let Ok(c) = result else { return false };
+    let initial: Vec<_> = w.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
+    let exact = Tolerance { ulps: 0, relative: 0.0, absolute: 0.0 };
+    compare(&initial, &c.buffers, &c.raced, exact).iter().any(|m| !c.unstreamed.contains(&(m.buffer, m.dword)))
+}
+
+/// Run the reference after the caller has inspected the translation's wave size.
+pub fn prepare_shaped(program: Shaped, seeds: &[u64]) -> Result<Prepared, Verdict> {
+    let Shaped { native, shader, shape } = program;
+    let batch = test_seeds(&native.code, &shape, seeds);
+    let run = |inputs: &[u64]| reference_runs(inputs, |seed| make_world(&native, &shape, seed, true), |w| reference(&native, &shape, w, false));
+    let mut runs = run(&batch);
+    // Retry only inputs the reference rejected for a view mismatch.
+    // Keep every valid comparison and the original error if both fail.
+    if seeds.len() > 1 && shape.entries.iter().any(|e| matches!(e.kind, Kind::Image(u) if dual_shadow(u))) {
+        for (w, result) in &mut runs {
+            let alt = w.seed | OTHER_SHADOW_VIEW;
+            let mismatch = result.as_ref().is_err_and(|e| {
+                e.contains("dim 5 through a T# (dim not its type 9)") || e.contains("dim 1 through a T# (dim not its type 13)")
+            });
+            if mismatch && alt != w.seed && !batch.contains(&alt) {
+                let bounded = native.stage == HwStage::Ps
+                    && (mirror_tables(&shape, alt) || pedestrian_draw(&native.code, alt) || particle_draw(&native.code, alt));
+                let other = make_world(&native, &shape, alt, bounded);
+                if let Ok(c) = reference(&native, &shape, &other, false) {
+                    *w = other;
+                    *result = Ok(c);
+                }
+            }
+        }
+    }
+    // A gather or glint material can reach a cube sample through a
+    // 2D view. Only gathers also have the array shadow. Keep the
+    // original error if the matching environment layout fails too.
+    let gather = seeds.len() > 1 && gather_views(&shape);
+    if gather || (seeds.len() > 1 && glint_cubes(&shape)) {
+        for (w, result) in &mut runs {
+            let alt = w.seed | GATHER_VIEWS;
+            let eligible = if gather { w.seed < GATHER_VIEWS } else { (1..=4).contains(&w.seed) };
+            if eligible && !batch.contains(&alt)
+                && result.as_ref().is_err_and(|e| (gather && e.contains("dim 5 through a T# (dim not its type 9)"))
+                    || e.contains("dim 3 through a T# (dim not its type 9)"))
+            {
+                let other = make_world(&native, &shape, alt, true);
+                if let Ok(c) = reference(&native, &shape, &other, false) {
+                    *w = other;
+                    *result = Ok(c);
+                }
+            }
+        }
+    }
+    // VS_NoStripImmutableTable exports zero in every streamed channel.
+    // Keep the ordinary draws and distinguish a zero export from no store
+    // by repeating the first draw with a nonzero stream output buffer.
+    if seeds.len() > 1 && batch.contains(&1) && !batch.contains(&VERTEX_MARKER)
+        && shape.draw.as_ref().is_some_and(|d| d.vertex.is_some())
+        && runs.iter().any(|(w, c)| w.seed == 1 && c.is_ok()) && !runs.iter().any(comparable_write)
+    {
+        runs.extend(run(&[VERTEX_MARKER]));
+    }
+    // A visible draw can still fault on the material chosen by seed 3.
+    // Reuse the other original worlds, sharing all but the mask or vertex buffer.
+    if seeds.len() > 1 && batch.contains(&VISIBLE_QUAD) && let Some(input) = visibility(&native.code, &shape)
+        && !runs.iter().any(comparable_write)
+    {
+        for seed in [1, 2, 4] {
+            if batch.contains(&(VISIBLE_MASK | seed)) { continue; }
+            let Some((base, _)) = runs.iter().find(|(w, _)| w.seed == seed) else { continue };
+            let mut w = base.clone();
+            show_visible(&mut w, input);
+            let result = reference(&native, &shape, &w, false);
+            runs.push((w, result));
+            if runs.last().is_some_and(comparable_write) { break; }
+        }
+    }
+    // The textured and fire variants can exhaust all four materials
+    // without a visible store. Keep these larger inputs out of draws
+    // which have already produced a comparable result.
+    if seeds.len() > 1 && batch.contains(&VISIBLE_QUAD) && !runs.iter().any(comparable_write)
+        && quad_mask(&native.code, &shape).is_some()
+    {
+        for seed in [8, 7, 9].map(|n| VISIBLE_MASK | n) {
+            if batch.contains(&seed) { continue; }
+            runs.extend(run(&[seed]));
+            if runs.last().is_some_and(comparable_write) { break; }
+        }
+    }
+    // Some mirror materials have no visibility mask, but all original
+    // draws can still fail on the shadow or environment view dimension.
+    if seeds.len() > 1 && (batch.contains(&VISIBLE_QUAD) || !any_clean(&runs))
+        && lighting_views(&shape).is_some() && !runs.iter().any(comparable_write)
+    {
+        for seed in LIT_INPUTS.map(|n| LIT_QUAD + n) {
+            if batch.contains(&seed) { continue; }
+            runs.extend(run(&[seed]));
+            if runs.last().is_some_and(comparable_write) { break; }
+        }
+    }
+    // An empty queue or an unsupported sample can leave every run
+    // without a comparable store. Try more hits only in that case,
+    // keeping all previous runs and never consulting host results.
+    if seeds.len() > 1 && batch.contains(&RESOLVE_HIT) && resolve_list(&shape).is_some() && !runs.iter().any(comparable_write) {
+        for seed in RESOLVE_EXTRA {
+            if !batch.contains(&seed) {
+                runs.extend(run(&[seed]));
+                if runs.last().is_some_and(comparable_write) {
+                    break;
+                }
+            }
+        }
+    }
+    if seeds.len() > 1 && !seeds.contains(&MESH_TRIANGLE) && mesh_triangle(&shape).is_some()
+        && runs.iter().all(|(_, r)| r.as_ref().is_err_and(|e| e.starts_with("console fault at ") && e.ends_with("write: false }")))
+    {
+        runs.extend(run(&[MESH_TRIANGLE]));
+    }
     if !any_clean(&runs) {
         return Err(judge_runs(&runs, |_| Err("not run".to_owned()), |_| Default::default(), shape.tolerance()));
     }
@@ -4971,21 +13255,62 @@ impl Prepared {
     /// each site's own as well ([`nudged_dwords`]), those runs, and the
     /// dwords that hang on regroupable products ([`Console::regrouped`]): a
     /// [`judge_runs`] `widen`.
-    pub fn widened(&self, w: &World) -> (Vec<(usize, usize)>, Vec<Vec<Arc<Vec<u8>>>>, Vec<(usize, usize)>) {
-        reference(&self.native, &self.shape, w, true).ok().map(|c| (c.approximate.unwrap_or_default(), c.nudged, c.regrouped)).unwrap_or_default()
+    pub fn widened(&self, w: &World) -> Widened {
+        reference(&self.native, &self.shape, w, true).ok().map(|c| (c.approximate.unwrap_or_default(), c.nudged, c.regrouped, c.reciprocal_words, c.sample_rtz_words)).unwrap_or_default()
     }
 }
 
 #[cfg(windows)]
 impl Prepared {
     /// The verdict of the translation on `hosts` (each must agree with the
-    /// others where compared).
+    /// others where compared), but for a vertex program's clip and cull
+    /// distances where a host does not stream them
+    /// ([`shaders::emit::host::Host::streams_distances`]).
     pub fn verdict(&self, hosts: &[shaders::emit::host::Host]) -> Verdict {
+        self.verdict_when_ready(hosts, || {})
+    }
+
+    /// Notify the caller after pipeline creation, before running any world.
+    pub fn verdict_when_ready(&self, hosts: &[shaders::emit::host::Host], ready: impl FnOnce()) -> Verdict {
+        self.verdict_with_replay(hosts, ready, |_| {})
+    }
+
+    /// Notify the watchdog when the reference interpreter starts and finishes
+    /// a wider comparison between completed host runs.
+    pub fn verdict_with_replay(
+        &self, hosts: &[shaders::emit::host::Host], ready: impl FnOnce(), replay: impl Fn(bool),
+    ) -> Verdict {
+        self.verdict_with_stats(hosts, ready, replay, &mut AgreementStats::default())
+    }
+
+    /// As [`Self::verdict_with_replay`], retaining the comparison evidence.
+    pub fn verdict_with_stats(
+        &self, hosts: &[shaders::emit::host::Host], ready: impl FnOnce(), replay: impl Fn(bool), stats: &mut AgreementStats,
+    ) -> Verdict {
+        *stats = AgreementStats::default();
         let pipelines: Vec<_> = hosts.iter().map(|h| host::pipeline(h, &self.shader, self.shape.draw.as_ref())).collect();
         let run = |w: &World| {
-            hosts.iter().zip(&pipelines).map(|(h, p)| host::run_with(h, &self.shader, p.as_ref().map_err(Clone::clone)?, w)).collect()
+            hosts.iter().zip(&pipelines).map(|(h, p)| host::run_shared(h, &self.shader, p.as_ref().map_err(Clone::clone)?, w, None, &|_, _, _| false)).collect()
         };
-        judge_runs(&self.runs, run, |w| self.widened(w), self.shape.tolerance())
+        let mut runs = std::borrow::Cow::Borrowed(&self.runs);
+        if let Some(d) = self.shape.draw.as_ref().filter(|d| d.vertex.is_some() && hosts.iter().any(|h| !h.streams_distances())) {
+            for (w, c) in runs.to_mut().iter_mut() {
+                if let (Ok(c), Some(drawn)) = (c, w.drawn) {
+                    let vertices = w.buffers[drawn.stream].bytes.len() / 4 / d.stream.len();
+                    // The position vectors after `pos0` ([`vertex_draw`]).
+                    let distances = d.stream.iter().enumerate().filter(|s| s.1.is_some_and(|s| (13..=16).contains(&s.0)));
+                    c.unstreamed = distances.flat_map(|(at, _)| (0..vertices).map(move |v| (drawn.stream, v * d.stream.len() + at))).collect();
+                    c.unstreamed.sort_unstable();
+                }
+            }
+        }
+        ready();
+        judge_shared(&runs, run, |w| {
+            replay(true);
+            let widened = self.widened(w);
+            replay(false);
+            widened
+        }, self.shape.tolerance(), self.shape.draw.as_ref(), stats)
     }
 }
 
@@ -5018,6 +13343,7 @@ pub mod host {
 
     fn dxgi(format: u8) -> DXGI_FORMAT {
         match format {
+            20 => DXGI_FORMAT_R32_UINT,
             22 => DXGI_FORMAT_R32_FLOAT,
             64 => DXGI_FORMAT_R32G32_FLOAT,
             13 => DXGI_FORMAT_R16_FLOAT,
@@ -5036,7 +13362,7 @@ pub mod host {
             Kind::Image(_) | Kind::Sampler { .. } => 0,
             Kind::Raw | Kind::Constants => 1,
             Kind::Structured(s) => s,
-            Kind::Typed(f) => format_bytes(f) | if matches!(f, 11 | 27 | 69) { VIEW_INTEGER } else { 0 },
+            Kind::Typed(f) => format_bytes(f) | if matches!(f, 11 | 20 | 27 | 69) { VIEW_INTEGER } else { 0 },
         }
     }
 
@@ -5217,11 +13543,13 @@ pub mod host {
 
     /// An upload buffer holding `bytes`.
     pub fn upload(device: &ID3D12Device, bytes: &[u8]) -> Result<ID3D12Resource, String> {
-        let b = buffer(device, (bytes.len() as u64).max(256), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // Keep the same alignment as a default-heap buffer used as a CBV.
+        let size = (bytes.len() as u64).max(256).next_multiple_of(256);
+        let b = buffer(device, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         // SAFETY: a mapped upload buffer of at least `bytes.len()` bytes.
         unsafe {
             let mut p = std::ptr::null_mut();
-            b.Map(0, None, Some(&mut p)).map_err(err)?;
+            b.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p)).map_err(err)?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
             b.Unmap(0, None);
         }
@@ -5365,6 +13693,9 @@ pub mod host {
     pub struct Pipeline {
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
+        // One world at a time owns these. After the fence, restore null
+        // views and default samplers before returning the queue and heaps.
+        spare: Mutex<Option<(ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12DescriptorHeap)>>,
     }
 
     /// [`Pipeline`] of `shader` on `host`: a geometry program's behind a
@@ -5395,7 +13726,7 @@ pub mod host {
             }
             _ => host.compute_pipeline_with(&root, &shader.dxil)?,
         };
-        Ok(Pipeline { root, pso })
+        Ok(Pipeline { root, pso, spare: Mutex::default() })
     }
 
     /// The render targets a pixel translation writes, in its signature's
@@ -5437,17 +13768,57 @@ pub mod host {
         w: &World,
         bind: &dyn Fn(u8, u8, D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
     ) -> Result<Vec<Vec<u8>>, String> {
+        run_bound_scene(host, shader, pipeline, w, None, bind)
+    }
+
+    /// As `run_bound`, also binding the first acceleration structure at the
+    /// heap slot reserved by `select_heap_scene`, if supplied.
+    pub fn run_bound_scene(
+        host: &Host,
+        shader: &HostShader,
+        pipeline: &Pipeline,
+        w: &World,
+        heap_scene: Option<u32>,
+        bind: &dyn Fn(u8, u8, D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        Ok(run_shared(host, shader, pipeline, w, heap_scene, bind)?
+            .into_iter().map(Arc::unwrap_or_clone).collect())
+    }
+
+    // Share the initial contents of read-only resources across the two
+    // hardware runs and the interpreter. A single view can occupy 16 MiB.
+    pub fn run_shared(
+        host: &Host,
+        shader: &HostShader,
+        pipeline: &Pipeline,
+        w: &World,
+        heap_scene: Option<u32>,
+        bind: &dyn Fn(u8, u8, D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
+    ) -> Result<Vec<Arc<Vec<u8>>>, String> {
+        run_in_heap(host, shader, pipeline, w, heap_scene, bind, heap_layout)
+    }
+
+    // The sampling oracle indexes only texture 0, input 1 and output 2.
+    // Its cached pipelines need no reserved title or replacement slots.
+    pub(crate) fn sample_output(host: &Host, shader: &HostShader, pipeline: &Pipeline, w: &World) -> Result<Vec<u8>, String> {
+        let slots = |w: &World, n| super::layout_with_limits(w, n, 0, 0);
+        let mut out = run_in_heap(host, shader, pipeline, w, None, &|_, _, _| false, slots)?;
+        Ok(Arc::unwrap_or_clone(out.swap_remove(2)))
+    }
+
+    fn run_in_heap(
+        host: &Host,
+        shader: &HostShader,
+        pipeline: &Pipeline,
+        w: &World,
+        heap_scene: Option<u32>,
+        bind: &dyn Fn(u8, u8, D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
+        heap_layout: fn(&World, u32) -> Result<HeapLayout, String>,
+    ) -> Result<Vec<Arc<Vec<u8>>>, String> {
         let device = &host.device;
-        let Pipeline { root, pso } = pipeline;
+        let Pipeline { root, pso, spare } = pipeline;
         let views = layout(shader);
-        // Which buffers are written: those of unordered views and root UAVs.
-        let mut written = vec![false; w.buffers.len()];
-        for v in w.views.iter().filter(|v| v.uav) {
-            written[v.buffer] = true;
-        }
-        for r in w.roots.iter().filter(|r| r.1 == ResourceType::Uav) {
-            written[r.2] = true;
-        }
+        let written = writable_buffers(w);
         let heap_layout = heap_layout(w, views.len() as u32)?;
         let HeapLayout { view_slots: ref host_slot, lists: lists_slot, roots: roots_slot, size: heap_slots, ref words, ref starts, .. } = heap_layout;
         let user = user_data(shader, w, words, starts)?;
@@ -5473,58 +13844,83 @@ pub mod host {
         // SAFETY: D3D12 calls on live objects with valid descriptions; every
         // resource outlives the list's execution (waited for below).
         unsafe {
-            let queue: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .map_err(err)?;
             let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
-            let heap: ID3D12DescriptorHeap = device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: heap_slots,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .map_err(err)?;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            let cpu = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + (slot * step) as usize };
-            let gpu = |slot: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot * step) };
-            // Every slot null to begin with: no index the shader can form
-            // names a descriptor of nothing.
             let (null, _) = raw_desc(1);
-            for slot in 0..heap_slots {
-                device.CreateShaderResourceView(None, Some(&null), cpu(slot));
-            }
-            // Every sampler index valid: the world's samplers at theirs, a
-            // plain one at the others.
-            let sampler_heap: ID3D12DescriptorHeap = device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                    NumDescriptors: SAMPLER_SLOTS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .map_err(err)?;
+            let handles = |ty, n, flags| -> Result<ID3D12DescriptorHeap, String> {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: n, Flags: flags, NodeMask: 0 };
+                device.CreateDescriptorHeap(&desc).map_err(err)
+            };
+            let plain = sampler_desc(&interp::SamplerDescriptor::default());
             let sampler_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-            for index in 0..SAMPLER_SLOTS {
-                let s = w.samplers.iter().find(|s| s.0 == index).map_or_else(interp::SamplerDescriptor::default, |s| s.1);
-                let at = sampler_heap.GetCPUDescriptorHandleForHeapStart().ptr + (index * sampler_step) as usize;
-                device.CreateSampler(&sampler_desc(&s), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at });
+            let cached = spare.lock().unwrap().take();
+            let (queue, heap, sampler_heap) = match cached.filter(|(_, h, _)| h.GetDesc().NumDescriptors == heap_slots) {
+                Some(resources) => resources,
+                None => {
+                    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+                    let queue = device.CreateCommandQueue(&desc).map_err(err)?;
+                    let visible = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                    let heap = handles(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, heap_slots, visible)?;
+                    let sampler_heap = handles(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, visible)?;
+                    let mut at = heap.GetCPUDescriptorHandleForHeapStart();
+                    for _ in 0..heap_slots {
+                        device.CreateShaderResourceView(None, Some(&null), at);
+                        at.ptr += step as usize;
+                    }
+                    let mut at = sampler_heap.GetCPUDescriptorHandleForHeapStart();
+                    for _ in 0..SAMPLER_SLOTS {
+                        device.CreateSampler(&plain, at);
+                        at.ptr += sampler_step as usize;
+                    }
+                    (queue, heap, sampler_heap)
+                }
+            };
+            let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let mut dirty = Vec::new();
+            let mut cpu = |slot: u32| {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + (slot * step) as usize };
+                dirty.push(at);
+                at
+            };
+            let gpu = |slot: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot * step) };
+            let samplers = sampler_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let bound = w.samplers.iter().rev().filter(|s| s.0 < SAMPLER_SLOTS).map(|(i, s)| {
+                (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: samplers + (i * sampler_step) as usize }, s)
+            });
+            // Reverse order so the first sampler at each index wins.
+            for (at, desc) in bound.clone() {
+                device.CreateSampler(&sampler_desc(desc), at);
             }
             let mut keep: Vec<ID3D12Resource> = Vec::new();
-            // The world's buffers and images, filled from one upload buffer:
-            // an image's subresources at `prints` there.
-            let mut offsets = Vec::new();
-            let mut prints = Vec::new();
-            let mut all = Vec::new();
-            for (k, b) in w.buffers.iter().enumerate() {
-                let at = all.len() as u64;
-                offsets.push(at);
+            // Pack staged resources together, with image subresources at
+            // their footprints. Direct uploads have no staging offset.
+            let mut offsets = vec![0; w.buffers.len()];
+            let mut prints = vec![Vec::new(); w.buffers.len()];
+            let alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize;
+            let mut upload_bytes = 0usize;
+            // Place writable resources first so the readback can share
+            // their upload offsets without reserving room for read-only
+            // inputs. Stream output and mesh capture have no UAV view.
+            let read_back = |k| written[k] || w.drawn.is_some_and(|d| d.stream == k);
+            // Large read-only buffers can stay in their own upload heap.
+            // Avoid holding another full copy in the staging allocation.
+            let direct = |k: usize| {
+                let b = &w.buffers[k];
+                shader.stage == HwStage::Cs && !read_back(k) && b.image.is_none()
+                    && b.bytes.len() >= 4 * 1024 * 1024
+            };
+            let indices = 0..w.buffers.len();
+            let mut back_bytes = 0;
+            for k in indices.clone().filter(|&k| read_back(k)).chain(indices.filter(|&k| !read_back(k))) {
+                let b = &w.buffers[k];
+                if direct(k) { continue; }
+                let at = upload_bytes as u64;
+                offsets[k] = at;
                 let Some(d) = &b.image else {
-                    prints.push(Vec::new());
-                    all.extend_from_slice(&b.bytes);
-                    all.resize(all.len().next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize), 0);
+                    upload_bytes = (upload_bytes + b.bytes.len()).next_multiple_of(alignment);
+                    if read_back(k) { back_bytes = upload_bytes; }
                     continue;
                 };
                 let desc = texture(d, written[k]);
@@ -5532,14 +13928,27 @@ pub mod host {
                 let mut p = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
                 let mut total = 0;
                 device.GetCopyableFootprints(&desc, 0, n, at, Some(p.as_mut_ptr()), None, None, Some(&mut total));
-                all.resize((at + total) as usize, 0);
-                for (from, to, len) in rows(d, &p) {
-                    all[to..to + len].copy_from_slice(&b.bytes[from..from + len]);
-                }
-                all.resize(all.len().next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize), 0);
-                prints.push(p);
+                upload_bytes = (upload_bytes + total as usize).next_multiple_of(alignment);
+                prints[k] = p;
+                if read_back(k) { back_bytes = upload_bytes; }
             }
-            let staging = upload(device, &all)?;
+            // Fill the upload allocation directly. Large structured views can
+            // otherwise cost another full world's worth of host memory.
+            let staging = buffer(device, (upload_bytes as u64).max(256), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut mapped = std::ptr::null_mut();
+            staging.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)).map_err(err)?;
+            let dst = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), upload_bytes);
+            for (k, b) in w.buffers.iter().enumerate() {
+                if direct(k) { continue; }
+                if let Some(d) = &b.image {
+                    for (from, to, len) in rows(d, &prints[k]) {
+                        dst[to..to + len].copy_from_slice(&b.bytes[from..from + len]);
+                    }
+                } else {
+                    dst[offsets[k] as usize..][..b.bytes.len()].copy_from_slice(&b.bytes);
+                }
+            }
+            staging.Unmap(0, None);
             // A copy between subresource `sub` of `texture` and `prints` of `buffer`.
             let copy = |texture: &ID3D12Resource, buffer: &ID3D12Resource, sub: usize, prints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]| {
                 (
@@ -5561,6 +13970,9 @@ pub mod host {
                 .iter()
                 .enumerate()
                 .map(|(k, b)| {
+                    if direct(k) {
+                        return upload(device, &b.bytes);
+                    }
                     let r = if let Some(d) = &b.image {
                         let mut r: Option<ID3D12Resource> = None;
                         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -5588,11 +14000,8 @@ pub mod host {
             // back to after the buffers, its state, and the bytes of a
             // texel that are the stream's.
             let slots = targets.iter().map(|t| t.0 + 1).max().unwrap_or(0);
-            let handles = |ty: D3D12_DESCRIPTOR_HEAP_TYPE, n: u32| -> Result<ID3D12DescriptorHeap, String> {
-                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 };
-                device.CreateDescriptorHeap(&desc).map_err(err)
-            };
-            let (rtvs, dsvs) = (handles(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots.max(1))?, handles(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1)?);
+            let rtvs = handles(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, slots.max(1), D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+            let dsvs = handles(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
             let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
             let rtv = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + (slot * rtv_step) as usize };
             let dsv = dsvs.GetCPUDescriptorHandleForHeapStart();
@@ -5604,8 +14013,6 @@ pub mod host {
                 };
                 device.CreateRenderTargetView(None, Some(&none), rtv(slot));
             }
-            let targets_at = all.len().next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize);
-            let mut back_bytes = targets_at;
             let mut textures: Vec<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATES, usize, std::ops::Range<usize>)> = Vec::new();
             let mut texture = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES, texel: usize, stream: std::ops::Range<usize>| {
                 let desc = D3D12_RESOURCE_DESC {
@@ -5643,9 +14050,24 @@ pub mod host {
             barriers.push(transition(&filled, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_STREAM_OUT));
             list.ResourceBarrier(&barriers);
             drop(barriers);
+            // Only mark an actual TLAS descriptor, never a raw or null view.
+            // The alias is private to this dispatch and separate from the table view.
+            if let Some(slot) = heap_scene {
+                if slot == 0 || slot >= SLOT_STRIDES_COUNT || slot as usize + 1 != w.heap.len()
+                    || w.heap.last() != Some(&w.views.len().checked_sub(1))
+                    || host_slot.last() != Some(&slot)
+                    || !shader.root_srvs.contains(&SLOT_SHIFTS)
+                    || !bind(shaders::emit::sites::SLOT_RTAS, 1, cpu(slot))
+                {
+                    return Err("missing heap scene binding".into());
+                }
+            }
             // Each view at its slot: untyped ones raw, typed ones in their
             // format, images whole.
             for (k, v) in w.views.iter().enumerate() {
+                if heap_scene == Some(host_slot[k]) {
+                    continue;
+                }
                 let r = &resources[v.buffer];
                 let len = w.buffers[v.buffer].bytes.len() as u32;
                 let (mut srv, mut uav) = raw_desc(len / 4);
@@ -5678,15 +14100,6 @@ pub mod host {
             let (lists_view, _) = raw_desc(words.len() as u32);
             device.CreateShaderResourceView(&lists_buffer, Some(&lists_view), cpu(lists_slot));
             keep.push(lists_buffer);
-            // The tables of strides and shifts by host slot, as long as
-            // indices into them are clamped to (`d3d12x`'s are).
-            let mut strides = vec![0u32; SLOT_STRIDES_COUNT as usize];
-            for (k, v) in w.views.iter().enumerate() {
-                strides[host_slot[k] as usize] = stride_word(v);
-            }
-            let as_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
-            let strides = upload(device, &as_bytes(&strides))?;
-            let shifts = upload(device, &vec![0; SLOT_STRIDES_COUNT as usize * 4])?;
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(sampler_heap.clone())]);
             list.SetPipelineState(pso);
             // The root arguments of a compute or a graphics pipeline.
@@ -5717,7 +14130,22 @@ pub mod host {
             }
             for (k, &(slot, kind, param, tabled)) in views.iter().enumerate() {
                 if !tabled {
-                    root_view(param, if slot == SLOT_STRIDES { strides.GetGPUVirtualAddress() } else { shifts.GetGPUVirtualAddress() });
+                    // Only build the tables the shader binds. Keep their full
+                    // clamped extent, including zero entries outside the world.
+                    let mut table = vec![0; SLOT_STRIDES_COUNT as usize * 4];
+                    if slot == SLOT_STRIDES {
+                        for (v, &at) in w.views.iter().zip(host_slot) {
+                            let i = at as usize * 4;
+                            table[i..i + 4].copy_from_slice(&stride_word(v).to_le_bytes());
+                        }
+                    }
+                    if slot == SLOT_SHIFTS && let Some(at) = heap_scene {
+                        let i = at as usize * 4;
+                        table[i..i + 4].copy_from_slice(&shaders::emit::SHIFT_STRUCTURE.to_le_bytes());
+                    }
+                    let buffer = upload(device, &table)?;
+                    root_view(param, buffer.GetGPUVirtualAddress());
+                    keep.push(buffer);
                     continue;
                 }
                 if kind == 1 && slot == SLOT_TABLES {
@@ -5763,7 +14191,6 @@ pub mod host {
                 }
                 root_table(param, at);
             }
-            keep.extend([strides, shifts]);
             match w.drawn {
                 Some(_) if mesh.is_some() => {
                     let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
@@ -5815,6 +14242,15 @@ pub mod host {
                 None => list.Dispatch(w.groups[0], w.groups[1], w.groups[2]),
             }
             keep.push(filled);
+            // Submit mesh capture before the copy. With both in one
+            // list, RADV through vkd3d-proton sometimes returned entire
+            // 2 KiB regions of the initial buffer instead of the exports.
+            // Keep the allocator and resources alive until the final fence.
+            if mesh.is_some() {
+                list.Close().map_err(err)?;
+                queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+                list.Reset(&alloc, None).map_err(err)?;
+            }
             let back = buffer(device, (back_bytes as u64).max(256), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             for (r, print, state, ..) in &textures {
                 list.ResourceBarrier(&[transition(r, *state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -5822,6 +14258,7 @@ pub mod host {
                 list.CopyTextureRegion(&placed, 0, 0, 0, &texture, None);
             }
             for (k, r) in resources.iter().enumerate() {
+                if !read_back(k) { continue; }
                 list.ResourceBarrier(&[transition(r, state(k), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 if w.buffers[k].image.is_some() {
                     for sub in 0..prints[k].len() {
@@ -5833,31 +14270,41 @@ pub mod host {
                 }
             }
             execute(device, &queue, &list)?;
+            drop(staging);
+            for at in dirty {
+                device.CreateShaderResourceView(None, Some(&null), at);
+            }
+            for (at, _) in bound {
+                device.CreateSampler(&plain, at);
+            }
+            *spare.lock().unwrap() = Some((queue, heap, sampler_heap));
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(err)?;
             let bytes = std::slice::from_raw_parts(p.cast::<u8>(), back_bytes);
-            let mut out: Vec<Vec<u8>> = w
+            let mut out: Vec<Arc<Vec<u8>>> = w
                 .buffers
                 .iter()
                 .enumerate()
                 .map(|(k, b)| match &b.image {
+                    _ if !read_back(k) => b.bytes.clone(),
                     Some(d) => {
                         let mut texels = vec![0; b.bytes.len()];
                         for (to, from, len) in rows(d, &prints[k]) {
                             texels[to..to + len].copy_from_slice(&bytes[from..from + len]);
                         }
-                        texels
+                        Arc::new(texels)
                     }
-                    None => bytes[offsets[k] as usize..][..b.bytes.len()].to_vec(),
+                    None => Arc::new(bytes[offsets[k] as usize..][..b.bytes.len()].to_vec()),
                 })
                 .collect();
             // The targets' channels (and the depth) in the stream's place, pixel by pixel.
             if let (Some(d), false) = (w.drawn, textures.is_empty()) {
-                out[d.stream].clear();
+                let target = Arc::make_mut(&mut out[d.stream]);
+                target.clear();
                 for at in 0..(SIDE * SIDE) as usize {
                     for (_, print, _, texel, stream) in &textures {
                         let texel = print.Offset as usize + at / SIDE as usize * print.Footprint.RowPitch as usize + at % SIDE as usize * texel;
-                        out[d.stream].extend_from_slice(&bytes[texel + stream.start..texel + stream.end]);
+                        target.extend_from_slice(&bytes[texel + stream.start..texel + stream.end]);
                     }
                 }
             }
@@ -5887,20 +14334,40 @@ pub(crate) mod tests {
         buffers.iter().map(|b| b.to_vec()).collect()
     }
 
+    #[test]
+    fn diffusion_keeps_zero_offsets_and_positive_extents() {
+        let mut code = vec![0; 1856];
+        code[..8].copy_from_slice(&0x03fe097cd580311fu64.to_le_bytes());
+        code[16..24].copy_from_slice(&0x1f9d42fb03fe2b3fu64.to_le_bytes());
+        let mut values = [0, 0, 54, 0];
+        diffusion_dimensions(&code, 1, &mut values);
+        assert_eq!(values, [0, 0, 54, 0]);
+        diffusion_dimensions(&code, 2, &mut values);
+        assert_eq!(values, [0, 0, 54, 1]);
+        values = [26, 7, 0, 4];
+        diffusion_dimensions(&code, 2, &mut values);
+        assert_eq!(values, [26, 7, 1, 4]);
+        code[16] ^= 1;
+        values = [0; 4];
+        diffusion_dimensions(&code, 2, &mut values);
+        assert_eq!(values, [0; 4]);
+    }
+
     /// [`parallel`] keeps the order of its items and runs 8 at once, on threads of the process.
     #[test]
     fn parallel_runs_eight_at_once_in_order() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let out = parallel(40, |k| {
-            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            now.fetch_sub(1, SeqCst);
-            k * 2
-        });
-        assert_eq!((out, most.load(SeqCst)), ((0..40).map(|k| k * 2).collect(), 8));
-        // The same threads each call (their heaps kept), a call within on its caller's.
-        let threads = || parallel(40, |_| std::thread::current().id()).into_iter().collect::<std::collections::HashSet<_>>();
+        // All eight workers must arrive before any can claim a second job.
+        let gate = std::sync::Barrier::new(8);
+        let threads = || {
+            let jobs = parallel(40, |k| {
+                gate.wait();
+                (k * 2, std::thread::current().id())
+            });
+            let (out, ids): (Vec<_>, std::collections::HashSet<_>) = jobs.into_iter().unzip();
+            assert_eq!(out, (0..40).map(|k| k * 2).collect::<Vec<_>>());
+            assert_eq!(ids.len(), 8);
+            ids
+        };
         assert_eq!(threads(), threads());
         assert_eq!(parallel(8, |k| parallel(2, |j| k + j)), (0..8).map(|k| vec![k, k + 1]).collect::<Vec<_>>());
     }
@@ -6004,6 +14471,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn allocation_order_requires_a_complete_schedule_for_every_host() {
+        let native = sum_program(false);
+        let w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        let mut base = by_hand(&w, false);
+        base[0].extend([0x12, 0x34]);
+        let mut other = base.clone();
+        other[0][0] ^= 1;
+        other[1][0] ^= 1;
+        let mut mixed = other.clone();
+        mixed[0] = base[0].clone();
+        let serial = Console::from(base.clone());
+        let reordered = Console::from(other.clone());
+        let delta = compare_by(&serial.buffers, &reordered.buffers, &[], |_, _, _| false);
+        let c = Console {
+            allocations: Some(vec![delta]),
+            raced: vec![(0, 0), (1, 0)],
+            ..serial
+        };
+        let runs = vec![(w, Ok(c))];
+        let check = |second: Vec<Vec<u8>>| judge_runs(
+            &runs, |_| Ok(vec![base.clone(), second.clone()]), |_| Default::default(), Tolerance::default(),
+        );
+        let mut changed_tail = other.clone();
+        *changed_tail[0].last_mut().unwrap() ^= 1;
+        assert!(matches!(check(changed_tail), Verdict::HostFailed(_)));
+        assert!(matches!(check(other), Verdict::AllocationOrder { alternate: 1, .. }));
+        assert!(matches!(check(mixed), Verdict::Differs { total: 1, .. }));
+        assert!(matches!(check(base.clone()), Verdict::Equal { .. }));
+    }
+
+    #[test]
     fn worlds_of_special_seeds_hold_infinities_and_nans_and_the_others_none() {
         let native = sum_program(false);
         let shape = shape(&native, &translated(&native)).expect("shape");
@@ -6082,6 +14580,44 @@ pub(crate) mod tests {
         assert_eq!((t.stride, t.num_records, t.format, t.dst_sel), (4, 48, 22, [4, 0, 0, 1]));
         let t = d(Kind::Typed(71));
         assert_eq!((t.stride, t.num_records, t.format, t.dst_sel), (8, 24, 71, [4, 5, 6, 7]));
+    }
+
+    #[test]
+    fn collapsed_mesh_direction_still_differs_after_an_unfused_replay() {
+        let program = mesh_program(128, 128, false);
+        let w = world(&program.1, &mesh_shape(&program), 1);
+        let stream = w.drawn.unwrap().stream;
+        let mut base: Vec<_> = w.buffers.iter().map(|b| b.bytes.as_ref().clone()).collect();
+        base[stream][12..16].copy_from_slice(&1f32.to_le_bytes());
+        let mut split = base.clone();
+        for (i, word) in [0x3e037ea2u32, 0x3f7d98d4, 0xbd3fedc5].into_iter().enumerate() {
+            base[stream][4*i..4*i+4].copy_from_slice(&word.to_le_bytes());
+            split[stream][4*i..4*i+4].fill(0);
+        }
+        let mut c = Console::from(base.clone());
+        c.unfused = Some(Console::from(split.clone()).buffers);
+        let runs = vec![(w, Ok(c))];
+        let check = |b: Vec<Vec<u8>>| judge_runs(
+            &runs, |_| Ok(vec![b.clone(), b.clone()]), |_| Default::default(), Tolerance::default(),
+        );
+        assert!(matches!(check(base), Verdict::Equal { .. }));
+        assert!(matches!(check(split), Verdict::Differs { total: 3, .. }));
+    }
+
+    #[test]
+    fn split_multiply_add_cannot_erase_a_mesh_direction() {
+        // d7b729bd3b94ac74, first vertex on draw 1.
+        let d = Drawn { vertices: 13, stream: 13, stride: 240, instances: 1 };
+        let mut xyz: Vec<_> = [0x3e037ea2, 0x3f7d98d4, 0xbd3fedc5].into_iter().enumerate()
+            .map(|(i, console)| Mismatch { buffer: 13, dword: 40 + i, console, host: 0 }).collect();
+        assert_eq!(lost_mesh_directions(Some(d), &xyz), [(13, 40), (13, 41), (13, 42)]);
+        assert!(lost_mesh_directions(Some(d), &xyz[..2]).is_empty());
+        assert!(lost_mesh_directions(Some(Drawn { vertices: 12, ..d }), &xyz).is_empty());
+        xyz[1].console = 0.125f32.to_bits();
+        assert!(lost_mesh_directions(Some(d), &xyz).is_empty());
+        xyz[1].console = 0x3f7d98d4;
+        xyz[2].host = xyz[2].console;
+        assert!(lost_mesh_directions(Some(d), &xyz).is_empty());
     }
 
     #[test]
@@ -6182,6 +14718,35 @@ pub(crate) mod tests {
         assert_eq!(dword(&c.buffers), 0x193A_0000);
         let mut host = owned(&c.buffers);
         host[uav][..4].copy_from_slice(&0x1939_0000u32.to_le_bytes());
+        let runs = vec![(w, Ok(c))];
+        let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(v, Verdict::Narrowed { dwords: 1, .. }), "{v:?}");
+    }
+
+    /// A dword the approximate results move only where the narrowings are toward zero is
+    /// narrowed within the tolerance: 68d936143d892527 PS_StudioPedTextured_Eight's light,
+    /// which a texture coordinate narrowed toward zero turns on, a hair off the narrowed run's
+    /// on node-008's Radeon. v3 = (f16(s0) - s1) * rcp(s2): s1 is s0 to nearest even, so 0 to
+    /// the console whatever the reciprocal; toward zero -1/1024 of it, which the nudges move.
+    #[test]
+    fn a_dword_the_nudges_move_only_in_the_narrowed_runs_is_narrowed_within_the_tolerance() {
+        use crate::interp::tests::{v, vop1, vop2};
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1("v_mov_b32", 1, 0), vop1("v_mov_b32", 2, 1), vop1("v_cvt_f16_f32", 3, v(1)), vop1("v_cvt_f32_f16", 3, v(3))]);
+        code.extend([vop2("v_sub_f32", 3, v(3), 2), vop1("v_rcp_f32", 4, 2), vop2("v_mul_f32", 3, v(3), 4), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(3, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[..3].copy_from_slice(&[(1.0f32 + 0.75 / 1024.0).to_bits(), (1.0f32 + 1.0 / 1024.0).to_bits(), 3f32.to_bits()]);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let dword = |b: &[Arc<Vec<u8>>]| u32::from_le_bytes(b[uav][..4].try_into().unwrap());
+        let narrowed = dword(c.narrowed.first().expect("a narrowed run"));
+        assert_eq!((dword(&c.buffers), narrowed), (0, (-1.0f32 / 1024.0 * (1.0 / 3.0f32)).to_bits()));
+        assert_eq!(c.approximate, Some(Vec::new()));
+        // A host whose reciprocal is two units off.
+        let mut host = owned(&c.buffers);
+        host[uav][..4].copy_from_slice(&(narrowed + 2).to_le_bytes());
         let runs = vec![(w, Ok(c))];
         let v = judge_runs(&runs, move |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default());
         assert!(matches!(v, Verdict::Narrowed { dwords: 1, .. }), "{v:?}");
@@ -6465,6 +15030,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dword_a_sines_unit_moves_but_not_2_to_the_minus_22_is_within_approximations() {
+        // fract(sin(s0) × 2^22), the sine at 0.59: its 2^-22, four units, moves the product
+        // a whole 1 and leaves the dword, but a card's sine a unit down (as 55d0d745
+        // PS_VehicleLivery's cosine near 1) moves it a quarter.
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 1, sgpr(0)), vop1(0x035, 3, vgpr(1)), vop2(0x08, 4, sgpr(1), 3), vop1(0x020, 5, vgpr(4)), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(5, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[..2].copy_from_slice(&[0.1f32, 4194304.0].map(f32::to_bits));
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let sine = (f64::from(0.1f32) * std::f64::consts::TAU).sin() as f32;
+        let hash = |up: i32| {
+            let x = f32::from_bits(sine.to_bits().wrapping_add_signed(up)) * 4194304.0;
+            (x - x.floor()).to_bits()
+        };
+        assert_eq!(u32::from_le_bytes(c.buffers[uav][..4].try_into().unwrap()), hash(0));
+        assert!(hash(4) == hash(0) && hash(-4) == hash(0) && hash(-1) != hash(0));
+        let runs = vec![(w, Ok(c))];
+        let mut b = owned(&runs[0].1.as_ref().unwrap().buffers);
+        b[uav][..4].copy_from_slice(&hash(-1).to_le_bytes());
+        let v = judge_runs(&runs, move |_| Ok(vec![b.clone()]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
+    }
+
+    #[test]
+    fn a_dword_between_replays_is_distinct_from_direct_tolerance() {
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 1, sgpr(0)), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(1, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.constants[0].1[0] = 1f32.to_bits();
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let mut c = run_console(&native, &w).expect("reference");
+        let mut replay = c.buffers.clone();
+        Arc::make_mut(&mut replay[uav])[..4].copy_from_slice(&1.5f32.to_le_bytes());
+        c.nudged = vec![replay];
+        c.approximate = Some(vec![(uav, 0)]);
+        let runs = vec![(w, Ok(c))];
+        for (value, rule) in [(1.000001f32, None), (1.25, Some("nudge_match=0 nudge_interval=1")), (1.5, Some("nudge_match=1 nudge_interval=0"))] {
+            let mut b = owned(&runs[0].1.as_ref().unwrap().buffers);
+            b[uav][..4].copy_from_slice(&value.to_le_bytes());
+            let mut stats = AgreementStats::default();
+            let v = judge_runs_with_stats(&runs, |_| Ok(vec![b.clone()]), |_| Default::default(), Tolerance::default(), &mut stats);
+            assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
+            if let Some(rule) = rule {
+                assert!(stats.detail().contains(rule), "{}", stats.detail());
+            } else {
+                assert!(!stats.detail().contains("nudge_"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_nudge_or_split_multiply_add_cannot_explain_away_a_nonfinite_output() {
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 1, sgpr(0)), S_WAITCNT_LGKM0]);
+        code.extend(buffer_store_dword(1, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let finite = 0x3e9cbed8;
+        for exceptional in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for (reference, device) in [(exceptional.to_bits(), finite), (finite, exceptional.to_bits())] {
+                w.constants[0].1[0] = reference;
+                let mut c = run_console(&native, &w).expect("reference");
+                let mut replay = c.buffers.clone();
+                Arc::make_mut(&mut replay[uav])[..4].copy_from_slice(&device.to_le_bytes());
+                let host = |_: &World| Ok(vec![owned(&replay)]);
+                c.approximate = Some(vec![(uav, 0)]);
+                for mode in 0..5 {
+                    c.nudged = if matches!(mode, 0 | 2) { vec![replay.clone()] } else { vec![] };
+                    c.unfused = (mode >= 3).then(|| replay.clone());
+                    c.appended = if matches!(mode, 2 | 4) { vec![(uav, 0)] } else { vec![] };
+                    let wide = |_: &World| (vec![(uav, 0)], vec![replay.clone()], vec![], vec![], vec![]);
+                    let runs = vec![(w.clone(), Ok(c.clone()))];
+                    let v = judge_runs(&runs, host, wide, Tolerance::default());
+                    assert!(matches!(v, Verdict::Differs { total: 1, .. }), "{mode} {v:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_dword_may_be_a_wide_nudged_runs_where_the_reference_looks_harder() {
         // As in 0a7786db (a 3D image's dword a thousand units off, among the
         // values runs that nudge each site its own way give):
@@ -6484,7 +15135,7 @@ pub(crate) mod tests {
         let c = run_console(&native, &w).expect("reference");
         assert_eq!(c.approximate, Some(Vec::new()));
         let prepared = Prepared { native, shader, shape, runs: vec![(w, Ok(c))] };
-        let (wide, nudged, _) = prepared.widened(&prepared.runs[0].0);
+        let (wide, nudged, ..) = prepared.widened(&prepared.runs[0].0);
         assert_eq!(wide, [(uav, 0)]);
         assert!(nudged.iter().any(|n| n[uav][..4] == 0.125f32.to_le_bytes()));
         let host = |_: &World| {
@@ -6492,8 +15143,10 @@ pub(crate) mod tests {
             b[uav][..4].copy_from_slice(&0.125f32.to_le_bytes());
             Ok(vec![b])
         };
-        let v = judge_runs(&prepared.runs, host, |w| prepared.widened(w), Tolerance::default());
+        let mut stats = AgreementStats::default();
+        let v = judge_runs_with_stats(&prepared.runs, host, |w| prepared.widened(w), Tolerance::default(), &mut stats);
         assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
+        assert!(stats.detail().contains("nudge_match=1 nudge_interval=0"), "{}", stats.detail());
     }
 
     #[test]
@@ -6501,16 +15154,19 @@ pub(crate) mod tests {
         // As in a1f08b8b PS_BrightPass: s2 × (s1 × x) and s2 × (s1 × y), which
         // a card takes as (s2 × s1) × x and (s2 × s1) × y, a unit off.
         use crate::interp::tests::{v, vop1, vop2};
-        let program = |both: bool| {
+        // So are legacy products whose factors may be zero (`f5211894` PS_TexturedForward).
+        let products = |both: bool, mul: &str| {
             let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
-            code.extend([vop1("v_mov_b32", 1, 0), vop2("v_mul_f32", 2, 1, 1), vop2("v_mul_f32", 3, 2, 2)]);
-            code.extend([vop1("v_mov_b32", 4, 3), vop2("v_mul_f32", 5, 1, 4), if both { vop2("v_mul_f32", 6, 2, 5) } else { vop1("v_mov_b32", 6, v(5)) }, S_WAITCNT_LGKM0]);
+            code.extend([vop1("v_mov_b32", 1, 0), vop2(mul, 2, 1, 1), vop2(mul, 3, 2, 2)]);
+            code.extend([vop1("v_mov_b32", 4, 3), vop2(mul, 5, 1, 4), if both { vop2(mul, 6, 2, 5) } else { vop1("v_mov_b32", 6, v(5)) }, S_WAITCNT_LGKM0]);
             code.extend(buffer_store_dword(3, 8, 0));
             code.extend(buffer_store_dword(6, 8, 4));
             table_program(&code, &[(0, ResourceType::Uav, 1)], &[0])
         };
+        let program = |both: bool| products(both, "v_mul_f32");
         // a chain that shares no factor with another is the console's
         assert_eq!(crate::interp::regroupable(&program(false)), [] as [usize; 0]);
+        assert_eq!(crate::interp::regroupable(&products(true, "v_mul_legacy_f32")), [20, 32]);
         let native = program(true);
         assert_eq!(crate::interp::regroupable(&native), [20, 32]);
         let shader = translated(&native);
@@ -6535,10 +15191,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dword_of_a_constant_a_host_may_fold_into_a_multiply_adds_addend_is_regrouped() {
+        // As in 6d2d9e5e PS_DeferredTextured_AlphaClip: 0.5 + fma(x, s1, 0.5), which a card
+        // takes as fma(x, s1, 1.0), a unit off; with an addend of the constants' s2, not.
+        use crate::interp::tests::{vop1, vop2, vop3};
+        let program = |addend: u32| {
+            let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+            code.extend([vop1("v_mov_b32", 1, 0)]);
+            code.extend(vop3("v_fma_f32", 2, [257, 1, addend]));
+            code.extend([vop2("v_add_f32", 3, 240, 2), S_WAITCNT_LGKM0]);
+            code.extend(buffer_store_dword(3, 8, 0));
+            table_program(&code, &[(0, ResourceType::Uav, 1)], &[0])
+        };
+        assert_eq!(crate::interp::regroupable(&program(2)), [] as [usize; 0]);
+        let native = program(240);
+        assert_eq!(crate::interp::regroupable(&native), [24]);
+        let shader = translated(&native);
+        let shape = shape(&native, &shader).expect("shape");
+        let mut w = world(&native, &shape, 1);
+        w.constants[0].1[..2].copy_from_slice(&[0.3f32, 0.7].map(f32::to_bits));
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let c = run_console(&native, &w).expect("reference");
+        let prepared = Prepared { native, shader, shape, runs: vec![(w, Ok(c))] };
+        assert_eq!(prepared.widened(&prepared.runs[0].0).2, [(uav, 0)]);
+        let host = |up: u32| {
+            let mut b = owned(&prepared.runs[0].1.as_ref().unwrap().buffers);
+            let x = u32::from_le_bytes(b[uav][..4].try_into().unwrap());
+            b[uav][..4].copy_from_slice(&(x + up).to_le_bytes());
+            Ok(vec![b])
+        };
+        let v = judge_runs(&prepared.runs, |_| host(1), |w| prepared.widened(w), Tolerance::default());
+        assert!(matches!(v, Verdict::Regrouped { dwords: 1, .. }), "{v:?}");
+        let v = judge_runs(&prepared.runs, |_| host(5), |w| prepared.widened(w), Tolerance::default());
+        assert!(matches!(v, Verdict::Differs { total: 1, .. }), "{v:?}");
+    }
+
+    #[test]
     fn a_dword_the_unfused_run_puts_beyond_the_tolerance_is_fusion_sensitive() {
         // As in 0a7786db CS_BakeACESWithGamutCompressLUT: s2 × fma(s0, s1, -(s0 × s1)), the
         // product's rounding error (0 unfused) scaled up, and s0 × s1 itself.
-        use crate::interp::tests::{v, vop1, vop2};
+        use crate::interp::tests::{vop1, vop2};
         let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
         code.extend([vop1("v_mov_b32", 2, 1), vop2("v_mul_f32", 1, 0, 2), vop2("v_sub_f32", 3, 128, 1), vop2("v_fmac_f32", 3, 0, 2)]);
         code.extend([vop2("v_mul_f32", 4, 2, 3), S_WAITCNT_LGKM0]);
@@ -6552,6 +15244,7 @@ pub(crate) mod tests {
         let dword = |b: &[u8], i: usize| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
         assert_ne!(dword(&c.buffers[uav], 0), 0.0);
         assert_eq!(c.unfused.as_ref().map(|u| dword(&u[uav], 0)), Some(0.0));
+        let midpoint = dword(&c.buffers[uav], 0) * 0.5;
         let runs = vec![(w, Ok(c))];
         // The host's dword 0, and dword 1 a unit up or not.
         let host = |x: f32, up: u32| {
@@ -6562,9 +15255,12 @@ pub(crate) mod tests {
             judge_runs(&runs, move |_| Ok(vec![b.clone()]), |_| Default::default(), Tolerance::default())
         };
         assert!(matches!(host(0.0, 0), Verdict::Unfused { dwords: 1, .. }), "{:?}", host(0.0, 0));
-        assert!(matches!(host(3.0, 0), Verdict::FusionSensitive { dwords: 1, .. }), "{:?}", host(3.0, 0));
+        assert!(matches!(host(midpoint, 0), Verdict::FusionSensitive { dwords: 1, .. }), "{:?}", host(midpoint, 0));
+        for outlier in [-midpoint, midpoint * 4.0, f32::INFINITY, f32::NAN, f32::from_bits(1)] {
+            assert!(matches!(host(outlier, 0), Verdict::Differs { total: 1, .. }), "{outlier:?}");
+        }
         // Every other dword is still judged.
-        assert!(matches!(host(3.0, 1), Verdict::Differs { total: 1, .. }), "{:?}", host(3.0, 1));
+        assert!(matches!(host(midpoint, 1), Verdict::Differs { total: 1, .. }), "{:?}", host(midpoint, 1));
     }
 
     #[test]
@@ -6673,6 +15369,29 @@ pub(crate) mod tests {
         native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7, threads: [1, 1, 1] });
         native.code.splice(0..0, vop1(0x001, 7, sgpr(5)).to_le_bytes());
         native
+    }
+
+    #[test]
+    fn pair_replay_keeps_the_slot_returned_by_each_atomic() {
+        let native = append_program();
+        let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        w.groups = [2, 1, 1];
+        let run = |start, pauses| {
+            let (mut mem, user_sgprs) = console(&native, &w).unwrap();
+            let d = interp::Dispatch { program: &native, user_sgprs, groups: w.groups };
+            interp::run_pair(&d, &mut mem, start, pauses).unwrap();
+            w.buffers.iter().map(|b| mem.take(b.address).unwrap()).collect::<Vec<_>>()
+        };
+        let forward = probe_buffers(&native, &w).unwrap();
+        let backward = run(true, &[]);
+        assert_ne!(forward, backward);
+        // The atomic add starts at byte 24 and ends at 32. Reversing
+        // the stores after it must preserve each group's slot.
+        assert_eq!(run(false, &[(24, true)]), backward);
+        assert_eq!(run(false, &[(32, true)]), forward);
+        assert_eq!(run(true, &[(32, false)]), backward);
+        assert_eq!(run(true, &[(24, false)]), forward);
+        assert_eq!(run(true, &[(24, false), (32, true)]), forward);
     }
 
     #[test]
@@ -6794,6 +15513,107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn atomic_retries_count_every_write_but_keep_one_copy_of_each_lane() {
+        use crate::interp::Memory;
+        let mut code = Vec::from(s_load_dwordx4(8, 4));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(buffer_store_dword(0, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        let w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        let base = w.buffers[w.views[0].buffer].address;
+        let mut mem = Noted::new(console(&native, &w).unwrap().0, &w);
+        mem.loading(Some(5));
+        for _ in 0..4096 {
+            mem.write(base, &[0; 8]).unwrap();
+        }
+        mem.tainted.insert(7);
+        mem.loading(Some(7));
+        mem.write(base, &[0; 4]).unwrap();
+        mem.loading(None);
+        assert_eq!(mem.counters[&base], 4097);
+        assert_eq!(mem.counters[&(base + 4)], 4096);
+        assert_eq!(mem.handed.len(), 2);
+        // A later tainted participant makes earlier participants' slots
+        // ambiguous too. A slot written by an unrelated lane stays checked.
+        for (offset, lane) in [(8, 5), (12, 9)] {
+            mem.storing(Some(lane));
+            mem.write(base + offset, &[0; 4]).unwrap();
+        }
+        mem.slots(&w);
+        for offset in [0, 4, 8] { assert!(mem.contended.contains(&(base + offset))); }
+        assert!(!mem.contended.contains(&(base + 12)));
+    }
+
+    #[test]
+    fn atomic_swaps_require_one_writer_across_groups() {
+        for disjoint in [true, false] {
+            let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+            code.extend([vop2(0x1A, 1, 130, 0), S_WAITCNT_LGKM0]);
+            let mut swap = mubuf(0x30, 0, 1, 8, false, 0);
+            if disjoint { swap[0] |= 1 << 12; } // byte offset = group index * 4
+            code.extend(swap);
+            let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+            native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7, threads: [1, 1, 1] });
+            native.code.splice(0..0, vop1(0x001, 0, sgpr(5)).to_le_bytes());
+            let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+            w.groups = [2, 1, 1];
+            let uav = w.views[0].buffer;
+            Arc::make_mut(&mut w.buffers[uav].bytes)[..8].fill(0);
+            let c = run_console(&native, &w).unwrap();
+            if disjoint {
+                assert_eq!(c.sums, [(uav, 0), (uav, 1)]);
+                assert!(c.raced.is_empty());
+                assert_eq!(&c.buffers[uav][4..8], &1u32.to_le_bytes());
+            } else {
+                assert!(c.sums.is_empty());
+                assert!(c.raced.contains(&(uav, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_or_masks_preserve_initial_bits_and_reject_missing_group_bits() {
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(mubuf(0x3a, 0, 0, 8, false, 0)); // atomic OR of the group index
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7, threads: [1, 1, 1] });
+        // Capture the group index before table_program zeros s5.
+        native.code.splice(0..0, vop1(0x001, 0, sgpr(5)).to_le_bytes());
+        let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        w.groups = [3, 1, 1];
+        let uav = w.views[0].buffer;
+        Arc::make_mut(&mut w.buffers[uav].bytes)[..4].copy_from_slice(&0x100u32.to_le_bytes());
+        let mut c = run_console(&native, &w).unwrap();
+        assert_eq!(&c.buffers[uav][..4], &0x103u32.to_le_bytes());
+        assert_eq!(c.sums, [(uav, 0)]);
+        assert!(!c.raced.contains(&(uav, 0)));
+        let mut missing = c.buffers.clone();
+        Arc::make_mut(&mut missing[uav])[0] = 1;
+        c.approximate = Some(vec![(uav, 0)]);
+        c.nudged.push(missing.clone());
+        let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![owned(&missing)]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn a_single_groups_atomic_count_must_survive_a_float_replay() {
+        let native = append_program();
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let mut w = world(&native, &shape, 1);
+        w.groups = [1; 3];
+        let uav = w.views[0].buffer;
+        let mut c = run_console(&native, &w).unwrap();
+        assert_eq!(c.sums, [(uav, 0)]);
+        let mut missing = c.buffers.clone();
+        Arc::make_mut(&mut missing[uav])[..4].copy_from_slice(&w.buffers[uav].bytes[..4]);
+        c.approximate = Some(vec![(uav, 0)]);
+        c.nudged.push(missing.clone());
+        let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![owned(&missing)]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
+    #[test]
     fn what_atomics_hand_out_in_the_order_groups_run_is_compared_as_a_multiset() {
         let native = append_program();
         let shader = translated(&native);
@@ -6801,7 +15621,10 @@ pub(crate) mod tests {
         let mut w = world(&native, &shape, 1);
         w.groups = [3, 1, 1];
         let uav = w.views[0].buffer;
-        let c = run_console(&native, &w).unwrap();
+        Arc::make_mut(&mut w.buffers[uav].bytes)[..4].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut c = run_console(&native, &w).unwrap();
+        assert_eq!(c.sums, [(uav, 0)]);
+        c.approximate = Some(vec![(uav, 0)]);
         let count = u32::from_le_bytes(w.buffers[uav].bytes[..4].try_into().unwrap());
         let mut slots: Vec<_> = (0..3).map(|g| (uav, 1 + (count.wrapping_add(g) & 7) as usize)).collect();
         slots.sort_unstable();
@@ -6818,14 +15641,38 @@ pub(crate) mod tests {
         let id = |i: usize| u32::from_le_bytes(console[uav][i * 4..i * 4 + 4].try_into().unwrap());
         let [x, y, z] = [0, 1, 2].map(|k| id(slots[k].1));
         let judged = |runs: Vec<Vec<Vec<u8>>>| judge_runs(&prepared.runs, |_| Ok(runs.clone()), |_| Default::default(), Tolerance::default());
+        // Rotating the slots is permitted. Losing the counter increment
+        // must still fail even though every group touched that same word.
+        let mut missing = console.clone();
+        missing[uav][..4].copy_from_slice(&count.to_le_bytes());
+        let lost = judged(vec![missing]);
+        assert!(matches!(lost, Verdict::Differs { .. }), "{lost:?}");
         let v = judged(vec![with([z, x, y])]);
         assert!(matches!(v, Verdict::AppendOrder { dwords: 3, .. }), "{v:?}");
         // Host runs that append in orders of their own: not nondeterministic.
-        let v = judged(vec![console.clone(), with([y, z, x])]);
-        assert!(matches!(v, Verdict::Equal { noisy: 3, .. }), "{v:?}");
+        for runs in [
+            vec![console.clone(), with([y, z, x])],
+            vec![with([y, z, x]), console.clone()],
+            vec![console.clone(), with([y, x, z]), with([x, z, y])],
+        ] {
+            let v = judged(runs);
+            assert!(matches!(v, Verdict::AppendOrder { dwords: 3, .. }), "{v:?}");
+        }
         // But a slot no group's.
         let v = judged(vec![with([z, x, x])]);
         assert!(matches!(v, Verdict::Differs { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn lds_fills_distinguish_a_changed_value_from_a_moved_store() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: 0, bytes: vec![0; 12].into(), label: String::new(), image: None }];
+        let run = |x, y| vec![Arc::new([x, y, 0u32].into_iter().flat_map(u32::to_le_bytes).collect())];
+        let base = run(1, 0);
+        assert!(lds_decided(&w, &base, &[base.clone()]).is_empty());
+        assert_eq!(lds_decided(&w, &base, &[run(2, 0)]), [(0, 0)]);
+        let moved = lds_decided(&w, &base, &[run(0, 1)]);
+        assert!(moved.contains(&(0, 2)));
     }
 
     #[test]
@@ -6858,6 +15705,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_reciprocal_replay_accepts_only_the_observed_word() {
+        let native = sum_program(false);
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let w = world(&native, &shape, 1);
+        let mut b = by_hand(&w, false);
+        let k = b.iter().zip(&w.buffers).position(|(x, y)| x != y.bytes.as_ref()).unwrap();
+        b[k][..4].copy_from_slice(&0x3e226b0du32.to_le_bytes());
+        let mut c = Console::from(b.clone());
+        c.approximate = Some(Vec::new());
+        let runs = vec![(w, Ok(c))];
+        let mut check = |bits: u32| {
+            b[k][..4].copy_from_slice(&bits.to_le_bytes());
+            judge_runs(&runs, |_| Ok(vec![b.clone()]), |_| (vec![], vec![], vec![], vec![(k, 0, 0x3e226b0e)], vec![]), Tolerance::default())
+        };
+        assert!(matches!(check(0x3e226b0e), Verdict::Equal { approximate: 1, .. }));
+        assert!(matches!(check(0x3e226b0c), Verdict::Differs { total: 1, .. }));
+    }
+
+    #[test]
     fn the_verdict_names_the_first_mismatch_and_host_runs_that_disagree() {
         let native = sum_program(false);
         let shape = shape(&native, &translated(&native)).unwrap();
@@ -6878,7 +15744,10 @@ pub(crate) mod tests {
         assert_eq!((mismatches[0].buffer, mismatches[0].dword), (uav, 0));
         let raced = |w: &World| Ok(Console { raced: vec![(uav, 0)], ..by_hand(w, true).into() });
         let v = judge(&[1], make, raced, split, Tolerance::default());
-        assert_eq!(v, Verdict::Equal { seeds: 1, dropped: 0, approximate: 0, noisy: 1, raced: 0, written: 1, console: 1 });
+        assert_eq!(v, Verdict::NoCoverage { seeds: 1, dropped: 0 });
+        // Even a repeatable host write proves nothing when the only result is raced.
+        let v = judge(&[1], make, raced, |w| Ok(vec![by_hand(w, true)]), Tolerance::default());
+        assert_eq!(v, Verdict::NoCoverage { seeds: 1, dropped: 0 });
     }
 
     #[test]
@@ -6917,6 +15786,27 @@ pub(crate) mod tests {
         let v = judge(&[1], make, |w| Ok(zero(w, 0).into()), other, Tolerance::default());
         let Verdict::Differs { mismatches, total: 1, .. } = v else { panic!("{v:?}") };
         assert_eq!(mismatches[0].dword, 1);
+    }
+
+    #[test]
+    fn alpha_scratch_probes_preserve_written_registers() {
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend([vop1(0x001, 13, 255), 0x1234]);
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(buffer_store_dword(12, 8, 0));
+        code.extend(buffer_store_dword(13, 8, 4));
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let w = world(&native, &shape, 1);
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        let run = |mip_scratch| run_groups(&native, &w, [1, 1, 1], How { mip_scratch, ..How::default() }).unwrap().0;
+        let base = run(0);
+        let varied = run(1f32.to_bits());
+        assert_eq!(varied[uav][..4], 1f32.to_le_bytes());
+        assert_eq!(varied[uav][4..8], 0x1234u32.to_le_bytes());
+        assert_eq!(disagreements(&base, &[varied]), [(uav, 0)]);
     }
 
     #[test]
@@ -7030,6 +15920,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn finite_float_change_with_nan_half_bits_counts_as_written() {
+        let native = sum_program(false);
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let make = |seed| {
+            let mut w = world(&native, &shape, seed);
+            Arc::make_mut(&mut w.buffers[0].bytes)[..4].copy_from_slice(&0x3f7dfc8cu32.to_le_bytes());
+            w
+        };
+        let update = |w: &World| {
+            let mut out: Vec<_> = w.buffers.iter().map(|b| b.bytes.to_vec()).collect();
+            out[0][..4].copy_from_slice(&0x3f7dfc8bu32.to_le_bytes());
+            out
+        };
+        let v = judge(&[1], make, |w| Ok(update(w).into()), |w| Ok(vec![update(w)]), Tolerance::default());
+        assert_eq!(v, Verdict::Equal { seeds: 1, dropped: 0, approximate: 0, noisy: 0, raced: 0, written: 1, console: 1 });
+    }
+
+    #[test]
     fn seeds_the_reference_faults_in_are_dropped_and_no_write_is_no_coverage() {
         let native = sum_program(false);
         let shape = shape(&native, &translated(&native)).unwrap();
@@ -7137,6 +16045,28 @@ pub(crate) mod tests {
         assert!(shape.words.contains(&(Word::Constant { slot: 0, dword: 2 }, Class::Cap)), "{:?}", shape.words);
         for seed in 1..=4 {
             assert_eq!(world(&native, &shape, seed).constants.iter().find(|c| c.0 == 0).map(|c| c.1[2]), Some(CAP), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_reused_float_destination_is_not_an_index_but_a_masked_source_is() {
+        use crate::interp::tests::{k, vop2 as v2};
+        for (source, expected) in [(0, Class::Float), (1, Class::Offset)] {
+            let mut code = s_load_dwordx4(8, 4).to_vec();
+            let mut second = s_load_dwordx4(12, 4);
+            second[1] |= 32;
+            code.extend(second);
+            code.push(S_WAITCNT_LGKM0);
+            code.extend(mubuf(0x00, 1, 0, 8, true, 0));
+            code.push(S_WAITCNT_VM0);
+            code.push(v2("v_mul_f32", 2, k(1), 1));
+            code.push(v2("v_and_b32", 1, k(15), source));
+            code.extend(mubuf(BUFFER_LOAD_DWORD, 4, 1, 12, true, 0));
+            code.push(S_WAITCNT_VM0);
+            let native = table_program(&code, &[(0, ResourceType::Srv, 4), (8, ResourceType::Srv, 4)], &[0]);
+            let shape = shape(&native, &translated(&native)).unwrap();
+            let word = Word::Field { place: Place::Table { slot: 1, entry: 0 }, byte: 0 };
+            assert!(shape.words.contains(&(word, expected)), "{:?}", shape.words);
         }
     }
 
@@ -7418,6 +16348,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_fuzz_copy_keeps_a_cubes_edge_texels_alike() {
+        use crate::interp::tests::{k, vop1};
+        // `image_program`'s sample of face 0 (v3) of a cube at s and t 1 more (in [1, 2], as the
+        // console takes them), of texels on its edges and off them.
+        let mut native = image_program("image_sample_lz");
+        let mut words: Vec<u32> = native.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        for w in words.iter_mut().filter(|w| [0.013f32, 0.27].map(f32::to_bits).contains(w)) {
+            *w = (f32::from_bits(*w) + 1.0).to_bits();
+        }
+        let sample = words.iter().position(|&w| w >> 26 == 0x3C).unwrap();
+        words[sample] += 2 << 3;
+        words.insert(sample, vop1("v_mov_b32", 3, k(0)));
+        native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let w = world(&native, &shape, 1);
+        let parent = took(&native, &shape, &w).unwrap();
+        let sites = crate::fuzz::places(&w, &parent, &[], &shape);
+        let (mut rng, mut texels) = (Rng::new(0), 0);
+        for _ in 0..1000 {
+            let copy = crate::fuzz::copy(&w, &parent, &sites, &Took::default(), &mut rng);
+            for (b, was) in copy.buffers.iter().zip(&w.buffers).filter(|(b, _)| b.image.is_some_and(|d| d.ty == 11)) {
+                let mut alike = b.bytes.to_vec();
+                cube_edges(&b.image.unwrap(), &mut alike);
+                assert!(alike == *b.bytes, "a copy's cube with an edge texel drawn anew");
+                texels += usize::from(b.bytes != was.bytes);
+            }
+        }
+        assert!(texels > 0, "no copy drew a texel off the cube's edges anew");
+    }
+
+    #[test]
     fn the_fuzz_keeps_a_world_that_turns_one_of_two_compares_a_branch_takes_together() {
         use crate::interp::tests::{op, vop1};
         use shaders::gfx10::Encoding;
@@ -7506,7 +16467,7 @@ pub(crate) mod tests {
         let [flat, array, cube] = [1, 5, 3].map(|dim| ImageUse::of("image_load", dim, 1, false).unwrap());
         let both = flat.and(array).unwrap();
         assert_eq!(both, array.and(flat).unwrap());
-        let types: std::collections::BTreeSet<u8> = (1..=16).map(|seed| image(&mut Rng::new(seed), both, false, BUFFER_ADDRESS).0.ty).collect();
+        let types: std::collections::BTreeSet<u8> = (1..=16).map(|seed| image(&mut Rng::new(seed), both, false, BUFFER_ADDRESS, false).0.ty).collect();
         assert_eq!(types, [9, 13].into());
         assert_eq!(both.and(cube).unwrap_err(), "an image read as three dimensions [1, 3, 5]");
     }
@@ -7516,7 +16477,7 @@ pub(crate) mod tests {
         let load = ImageUse::of("image_load", 1, 1, true).unwrap();
         let both = ImageUse::of("image_gather4_lz", 1, 1, false).unwrap().and(load).unwrap();
         for seed in 1..=8 {
-            let format = image(&mut Rng::new(seed), both, false, BUFFER_ADDRESS).0.format;
+            let format = image(&mut Rng::new(seed), both, false, BUFFER_ADDRESS, false).0.format;
             assert!(IMAGE_FORMATS.iter().any(|f| f.0 == format && f.3 == 4 && f.4 == Channel::Uint), "{format}");
         }
         let sample = ImageUse::of("image_sample_lz", 1, 1, false).unwrap();
@@ -7528,7 +16489,7 @@ pub(crate) mod tests {
         let atomic = ImageUse::of("image_atomic_add", 1, 1, true).unwrap();
         let both = atomic.and(ImageUse::of("image_load", 1, 3, true).unwrap()).unwrap();
         for seed in 1..=8 {
-            let d = image(&mut Rng::new(seed), both, true, BUFFER_ADDRESS).0;
+            let d = image(&mut Rng::new(seed), both, true, BUFFER_ADDRESS, false).0;
             assert_eq!((d.format, d.dst_sel), (20, [4, 0, 0, 1]));
         }
     }
@@ -7606,6 +16567,16 @@ pub(crate) mod tests {
         let c = run_console(&native, &w).unwrap();
         assert_eq!(c.buffers[uav][4 + 4 * ((x + 1) & 1)..][..4], 7u32.to_le_bytes());
         assert_eq!(c.raced, [(uav, 0), (uav, 1 + ((x + 1) & 1))]);
+
+        // The same race with a private LDS exchange in each group. Even
+        // when rotating groups changes the last writer, neither store is
+        // an append to a list shared between groups.
+        code.extend(crate::interp::tests::ds("ds_wrxchg_rtn_b32", 6, 0, 4, 0, 0, 0));
+        let mut local = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        local.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [1, 1, 1] });
+        let exchanged = run_console(&local, &w).unwrap();
+        assert!(exchanged.appended.is_empty());
+        assert_eq!(exchanged.raced, c.raced);
     }
 
     #[test]
@@ -7702,6 +16673,72 @@ pub(crate) mod tests {
         let c = run_console(&native, &w).expect("reference");
         assert_ne!(c.buffers[uav][..4], c.buffers[uav][4..8]);
         assert_eq!(c.raced, (0..66).map(|i| (uav, i)).collect::<Vec<_>>());
+    }
+
+    /// One group of three waves of 32: each lane loads a life at dword 0 and stores it less
+    /// 1, and where it was more than 0 appends its id to the list at dword 3 by the counter
+    /// at dword 1 (where not, with `dead`, adds 1 to dword 2), as ce9bffef CS_UpdateDecals's
+    /// particles do. The verdict on a host run that, with a life of `life`, appends `ids` (the
+    /// counter left at their number).
+    fn raced_appends(life: u32, dead: bool, ids: impl Iterator<Item = u32>) -> Verdict {
+        use crate::interp::tests::{sop1, sop2, vop1, vop2, vopc};
+        let mut add = mubuf(0x32, 3, 0, 8, false, 4);
+        add[0] |= 1 << 14; // glc
+        let mut append = mubuf(0x1C, 0, 3, 8, false, 12);
+        append[0] |= 1 << 12; // offen
+        let mut code = Vec::from(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(mubuf(BUFFER_LOAD_DWORD, 1, 0, 8, false, 0));
+        code.extend([S_WAITCNT_VM0, vop2("v_subrev_nc_u32", 2, 129, 1)]);
+        code.extend(buffer_store_dword(2, 8, 0));
+        code.extend([sop1("s_mov_b32", 20, 126), vopc("v_cmpx_lt_i32", 128, 1), vop1("v_mov_b32", 3, 129)]);
+        code.extend(add);
+        code.extend([S_WAITCNT_VM0, vop2("v_lshlrev_b32", 3, 130, 3)]);
+        code.extend(append);
+        if dead {
+            code.extend([sop2("s_andn2_b32", 126, 20, 126), vop1("v_mov_b32", 3, 129)]);
+            code.extend(mubuf(0x32, 3, 0, 8, false, 8));
+        }
+        let mut native = table_program(&code, &[(0, ResourceType::Uav, 1)], &[0]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [96, 1, 1] });
+        let mut w = world(&native, &shape(&native, &translated(&native)).expect("shape"), 1);
+        w.groups = [1, 1, 1];
+        let uav = w.views[w.tables[0].entries[0].unwrap()].buffer;
+        Arc::make_mut(&mut w.buffers[uav].bytes)[..12].copy_from_slice(&[life, 0, 0].map(u32::to_le_bytes).concat());
+        let c = run_console(&native, &w).expect("reference");
+        let mut host = owned(&c.buffers);
+        let ids: Vec<u32> = ids.collect();
+        host[uav][4..8].copy_from_slice(&(ids.len() as u32).to_le_bytes());
+        host[uav][12..].copy_from_slice(&w.buffers[uav].bytes[12..]);
+        for (i, id) in ids.into_iter().enumerate() {
+            host[uav][12 + 4 * i..16 + 4 * i].copy_from_slice(&id.to_le_bytes());
+        }
+        judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![host.clone()]), |_| Default::default(), Tolerance::default())
+    }
+
+    #[test]
+    fn the_slots_counters_a_lane_a_race_decides_moved_hand_out_are_raced() {
+        // When the race decides every changed word, no output can be verified.
+        // A life of 2: waves 0 and 1 append one after the other (64 ids), the second (finding
+        // the first's store) moving the counter; at once all three may, or only the first.
+        for ids in [0..64, 0..96, 0..32, 32..64] {
+            let v = raced_appends(2, false, ids.clone());
+            assert_eq!(v, Verdict::NoCoverage { seeds: 1, dropped: 0 }, "{ids:?}");
+        }
+        // A life of 1: the wave after the first, finding its store, does not append (which
+        // wave's ids the list holds hangs on the order). Where it moves another counter, the
+        // race decided which, and at once it may append too.
+        for ids in [0..32, 0..64, 0..96] {
+            let v = raced_appends(1, true, ids.clone());
+            assert_eq!(v, Verdict::NoCoverage { seeds: 1, dropped: 0 }, "{ids:?}");
+        }
+        // Where it moves none, no lane a race decides moved a counter: the counter and the slots
+        // past it are compared.
+        assert!(matches!(raced_appends(1, false, 0..32), Verdict::Equal { .. }));
+        for ids in [0..33, 0..31, 0..64] {
+            let v = raced_appends(1, false, ids.clone());
+            assert!(matches!(v, Verdict::Differs { .. }), "{ids:?}: {v:?}");
+        }
     }
 
     #[test]
@@ -7880,8 +16917,169 @@ pub(crate) mod tests {
         }
     }
 
-    /// A texel the program reads through a bit field sets no field of it: a
-    /// world sets an image's channels whole.
+    #[test]
+    fn sparse_draws_preserve_controls_and_single_seed_replays() {
+        let skin = Some(0x796fc9ec03ffd194);
+        assert_eq!(draw_prefix(skin, 15, 48, 96), Some(24576));
+        assert_eq!(draw_prefix(skin, 10, 80, 1580), Some(404480));
+        assert_eq!(draw_prefix(skin, 4, 48, 96), None);
+        assert_eq!(draw_prefix(skin, 12, 80, 1580), None);
+        assert_eq!(draw_prefix(skin, 10, 1, 416), None);
+        assert_eq!(draw_prefix(Some(0xfdc3ac1903ff8324), 16, 1, 416), Some(106496));
+        let shape = Shape::default();
+        for (tag, expected) in [
+            (0xd9e8b64903ff4519u64, &[1, 23, 27][..]),
+            (0x74044f2403fe03c3, &[1, 23, 27]),
+            (0x8f87afd503ffeb92, &[1, 23, 9]),
+            (0x75f5536c03ff9f8e, &[1, 23, 9]),
+            (0xab97a8f103feed02, &[1, 23, 6, 8, 9, 64]),
+            (0x28d7955003ff35a8, &[1, 23, 6, 7]),
+            (0x39ca45f503fea5c1, &[1, 23, 6, 12]),
+            (0xfdc3ac1903ff8324, &[1, 23, 10, 12, 14, 16]),
+            (0x796fc9ec03ffd194, &[1, 23, 6, 10, 15]),
+            (0xf16d42d703fff122, &[1, 23, 5, 27]),
+            (0x5b6ed84e03ff7d13, &[1, 23, 25, 26]),
+            (0xe9b3944e03ff1b9b, &[1, 23, 20, 29]),
+        ] {
+            let mut code = [0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(test_seeds(&code, &shape, &[23]).as_ref(), &[23]);
+            let batch = test_seeds(&code, &shape, &[1, 23]);
+            assert_eq!(batch.as_ref(), expected);
+            assert_eq!(test_seeds(&code, &shape, &batch), batch);
+            code[16] ^= 1;
+            assert_eq!(test_seeds(&code, &shape, &[1, 2]).as_ref(), &[1, 2]);
+        }
+    }
+
+    #[test]
+    fn volumetric_miss_adds_regressions_only_to_multi_seed_runs() {
+        let shape = Shape::default();
+        let mut code = vec![0; 15040];
+        code[16..24].copy_from_slice(&VOLUMETRIC_MISS.to_le_bytes());
+        assert_eq!(test_seeds(&code, &shape, &[1]).as_ref(), &[1]);
+        let batch = test_seeds(&code, &shape, &[1, 180]);
+        assert_eq!(batch.as_ref(), &[1, 180, 58, 186]);
+        assert_eq!(test_seeds(&code, &shape, &batch), batch);
+        code[16] ^= 1;
+        assert_eq!(test_seeds(&code, &shape, &[1, 2]).as_ref(), &[1, 2]);
+    }
+
+    #[test]
+    fn a_resolve_list_adds_one_replayable_hit_with_matching_material_ids() {
+        let mut native = image_program("image_load");
+        native.layout = vec![RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 2 }];
+        let mut shape = Shape::default();
+        for (slot, entry, kind) in [(0, 36, Kind::Structured(116)), (0, 52, Kind::Structured(2048)), (1, 8, Kind::Structured(64))]
+            .into_iter().chain([6, 7, 9, 11, 12].map(|entry| (1, entry, Kind::Typed(22))))
+        {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav: false });
+        }
+        for (entry, width) in [(6, 11), (12, 16)] {
+            let word = Word::Field { place: Place::Table { slot: 1, entry }, byte: 0 };
+            shape.fields.push((word, 16, width, Class::Coordinate));
+        }
+        assert_eq!(&*test_seeds(&[], &shape, &[3]), &[3]);
+        for (pick, dim) in [
+            (Pick::Field { slot: 0, entry: 36, byte: 60, float: false }, 0),
+            (Pick::Every { slot: 0, entry: 36, stride: 116, byte: 60, float: false }, 1),
+        ] {
+            let image = ImageUse { dim, filtered: dim == 1, floats: true, integers: false, compare: false, atomic: 0, channels: 1, other: None };
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind: Kind::Image(image), uav: false });
+        }
+        shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 81 }, kind: Kind::Raw, uav: false });
+        let texture_kind = Kind::Image(ImageUse { dim: 1, filtered: true, floats: true, integers: false, compare: false, atomic: 0, channels: 1, other: None });
+        for (pick, kind) in [
+            (Pick::Field { slot: 0, entry: 36, byte: 12, float: false }, Kind::Raw),
+            (Pick::Field { slot: 0, entry: 36, byte: 108, float: false }, texture_kind),
+            (Pick::Every { slot: 0, entry: 81, stride: 128, byte: 124, float: false }, texture_kind),
+        ] {
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+        }
+        let batch = [1, 2, 3, RESOLVE_HIT];
+        assert_eq!(&*test_seeds(&[], &shape, &[1, 2, 3]), &batch);
+        assert_eq!(&*test_seeds(&[], &shape, &batch), &batch);
+        let w = world(&native, &shape, RESOLVE_HIT);
+        assert_eq!(&w.constants[0].1[..2], &[0, 2]);
+        let read = |slot: usize, entry: usize, byte: usize| {
+            let view = w.tables[slot].entries[entry].unwrap();
+            let data = &w.buffers[w.views[view].buffer].bytes;
+            u32::from_le_bytes(data[byte..byte + 4].try_into().unwrap())
+        };
+        let layer = read(0, 36, 104) as usize;
+        let count = read(0, 36, 100) as usize;
+        assert!(count >= layer + 128);
+        assert_eq!(read(0, 81, count), 1);
+        assert!(matches!(w.views[w.heap[read(0, 81, layer + 124) as usize].unwrap()].kind, Kind::Image(_)));
+        assert!(matches!(w.views[w.heap[read(0, 36, 108) as usize].unwrap()].kind, Kind::Raw));
+        let texture = w.heap[read(0, 36, 60) as usize].unwrap();
+        assert!(matches!(w.views[texture].kind, Kind::Image(ImageUse { dim: 1, filtered: true, .. })));
+        assert_eq!(read(1, 7, 0), 1);
+        assert_eq!(read(1, 6, 8), 1 << 31);
+        assert_eq!(read(0, 36, 8), read(0, 52, 0x710));
+        let quad = world(&native, &shape, RESOLVE_QUAD);
+        assert_eq!(&*test_seeds(&[], &shape, &[RESOLVE_QUAD]), &[RESOLVE_QUAD]);
+        let input = |entry: usize, byte: usize| {
+            let view = quad.tables[1].entries[entry].unwrap();
+            let data = &quad.buffers[quad.views[view].buffer].bytes;
+            u32::from_le_bytes(data[byte..byte + 4].try_into().unwrap())
+        };
+        assert_eq!(input(7, 0), 4);
+        for x in 0..4 {
+            assert_eq!(input(12, 4 * x), x as u32);
+            assert_eq!(input(6, 12 * x + 8), 1 << 31);
+        }
+        for e in &mut shape.entries {
+            if let Place::Table { slot: 1, entry } = &mut e.place && *entry > 6 {
+                *entry += 1;
+            }
+        }
+        shape.fields[1].0 = Word::Field { place: Place::Table { slot: 1, entry: 13 }, byte: 0 };
+        assert_eq!(resolve_list(&shape).map(|l| l.count), Some(8));
+        let word = shape.fields[0].0;
+        shape.fields[0] = (word, 0, 15, Class::Coordinate);
+        assert!(resolve_list(&shape).is_none());
+        shape.fields.push((word, 0, 10, Class::Coordinate));
+        assert_eq!(resolve_list(&shape).map(|l| l.hit), Some(6));
+        shape.entries.iter_mut().find(|e| e.place == Place::Table { slot: 1, entry: 13 }).unwrap().uav = true;
+        assert_eq!(&*test_seeds(&[], &shape, &[1, 2, 3]), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn packed_resolve_texels_exercise_the_high_two_bits_and_keep_coordinates_small() {
+        use crate::interp::tests::{LIT, k, v, vop2, vop3};
+        let mut native = image_program("image_load");
+        let mut words: Vec<u32> = native.code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let at = words.iter().position(|&w| w == 1 | 4 << 8 | 2 << 16 | 5 << 21).unwrap() + 1;
+        let mut packed = vec![S_WAITCNT_VM0, vop2("v_and_b32", 8, LIT, 4), 0xFFF];
+        packed.extend(vop3("v_bfe_u32", 9, [v(4), k(12), k(12)]));
+        packed.push(vop2("v_lshrrev_b32", 10, k(30), 4));
+        packed.extend([words[at - 2], 8 | 4 << 8 | 2 << 16 | 5 << 21]);
+        words.splice(at..at, packed);
+        native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let word = Word::Texel { place: Place::Table { slot: 1, entry: 1 } };
+        assert!(shape.fields.contains(&(word, 30, 2, Class::Count)), "{:?}", shape.fields);
+        assert_eq!(&*test_seeds(&[], &shape, &[3]), &[3]);
+        assert_eq!(&*test_seeds(&[], &shape, &[1, 2, 3, 4]), &[1, 2, 3, 4, TAGGED | 3]);
+        let ordinary = world(&native, &shape, 3);
+        let mut plain = shape.clone();
+        plain.fields.retain(|f| f.0 != word);
+        assert_eq!(ordinary, world(&native, &plain, 3));
+        let w = world(&native, &shape, TAGGED | 3);
+        let image = &w.buffers[w.views[w.tables[0].entries[1].unwrap()].buffer];
+        assert_eq!(image.image.unwrap().format, 75);
+        let mut flags = 0;
+        for pixel in image.bytes.chunks_exact(16) {
+            let x = u32::from_le_bytes(pixel[..4].try_into().unwrap());
+            flags |= 1 << (x >> 30);
+            assert!(x & 0x3FFF_FFFF < 2);
+        }
+        assert_eq!(flags, 15);
+        run_console(&native, &w).unwrap();
+    }
+
+    /// Taking low coordinate bits alone needs no packed flags.
     #[test]
     fn a_texel_read_through_a_bit_field_sets_no_field() {
         let mut native = image_program("image_load");
@@ -7909,7 +17107,7 @@ pub(crate) mod tests {
             let (sample, store) = (op == "image_sample_lz", op == "image_store");
             // (a load of dmask 0xF returns four channels)
             let channels = if op == "image_load" { 4 } else { 1 };
-            let image = ImageUse { dim: 1, floats: true, integers: false, filtered: sample, compare: false, atomic: false, channels, other: None };
+            let image = ImageUse { dim: 1, floats: true, integers: false, filtered: sample, compare: false, atomic: 0, channels, other: None };
             let mut want = vec![
                 Entry { place: Place::Table { slot: 1, entry: 0 }, kind: Kind::Raw, uav: true },
                 Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Image(image), uav: store },
@@ -8493,6 +17691,30 @@ pub(crate) mod tests {
         assert_eq!(shape(&native, &translated(&sum_program(false))), Err("a heap index from data".to_owned()));
     }
 
+    #[test]
+    fn a_packed_sign_flag_can_take_both_values_even_when_used_as_an_offset() {
+        use crate::interp::tests::vop2;
+        let mut code = s_load_dwordx4(8, 4).to_vec();
+        code.extend(smem(S_LOAD_DWORDX4, 12, 4, 32, SGPR_NULL));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(mubuf(0, 1, 0, 8, true, 0));
+        code.push(S_WAITCNT_VM0);
+        // Both the sign bit alone and a wider field containing it feed addresses.
+        for shift in [31, 17] {
+            code.push(vop2("v_lshrrev_b32", 2, 128 + shift, 1));
+            code.extend(mubuf(BUFFER_LOAD_DWORD, 3, 2, 12, true, 0));
+        }
+        code.push(S_WAITCNT_VM0);
+        code.extend(where_negative(1, 3));
+        let native = table_program(&code, &[(0, ResourceType::Srv, 4), (8, ResourceType::Srv, 4)], &[0]);
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let w = world(&native, &shape, 4);
+        let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+        let signs = records.chunks_exact(4).map(|r| r[3] >> 7);
+        assert!(signs.clone().any(|s| s == 0));
+        assert!(signs.clone().any(|s| s == 1));
+    }
+
     /// An element of a typed view of channels of 32 bits that the program
     /// reads by index is a dword of every record the world sets by its class,
     /// as a structured view's (Gather_Classified's tile, else past every image).
@@ -8523,6 +17745,3107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_single_read_only_heap_buffer_can_share_a_zero_index_with_an_offset() {
+        let native = table_program(&[], &[(0, ResourceType::Srv, 4)], &[0]);
+        let pick = Pick::Field { slot: 1, entry: 0, byte: 0, float: false };
+        let mut shape = Shape::default();
+        let place = Place::Table { slot: 1, entry: 0 };
+        shape.entries.push(Entry { place, kind: Kind::Structured(4), uav: false });
+        shape.words.push((Word::Field { place, byte: 0 }, Class::Index));
+        for kind in [Kind::Structured(256), Kind::Raw] {
+            let mut shape = shape.clone();
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+            assert!(shape.can_bind_zero(pick));
+            shape.heap_zero = Some(pick);
+            let w = world(&native, &shape, 1);
+            assert!(matches!(w.heap.as_slice(), [Some(_)]));
+            assert_eq!(w.views[w.heap[0].unwrap()].kind, kind);
+            let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+            assert!(records.iter().all(|b| *b == 0));
+            shape.entries[1].uav = true;
+            assert!(!shape.can_bind_zero(pick));
+            shape.entries[1].uav = false;
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 1 }, kind, uav: false });
+            assert!(!shape.can_bind_zero(pick));
+        }
+    }
+
+    #[test]
+    fn a_shadow_viewport_requires_both_loads_and_the_scene_record() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 2);
+        let index = w.buffers.len();
+        w.buffers.push(Buffer { address: 0, bytes: vec![7; 288].into(), label: String::new(), image: None });
+        w.tables.push(Table { slot: 1, address: 0, entries: vec![None, None, None, Some(w.views.len())] });
+        w.views.push(View { buffer: index, kind: Kind::Structured(288), uav: false });
+        let mut code = vec![0u8; 0x74];
+        code[0x40..0x48].copy_from_slice(&0xfa000060_f4081106u64.to_le_bytes());
+        assert_eq!(temporal_viewport(&code, &mut w), None);
+        code[0x6c..].copy_from_slice(&0xfa000044_f4281222u64.to_le_bytes());
+        w.views.last_mut().unwrap().uav = true;
+        assert_eq!(temporal_viewport(&code, &mut w), None);
+        w.views.last_mut().unwrap().uav = false;
+        temporal_viewport(&code, &mut w).unwrap();
+        let bytes = &w.buffers[index].bytes;
+        assert!(bytes[..68].iter().chain(&bytes[84..]).all(|&b| b == 7));
+        assert_eq!(bytes[68..84], [8.0f32, 8.0, 0.125, 0.125].map(f32::to_le_bytes).concat());
+    }
+
+    #[test]
+    fn glint_retry_requires_both_environment_indices_but_no_array_shadow() {
+        let program = pixel_program(Pixel::Right);
+        let mut shape = pixel_shape(&program);
+        for (slot, entry, stride) in [(0, 10, 8), (0, 22, 2044), (0, 24, 2048), (0, 27, 512), (1, 3, 8)] {
+            let place = Place::Table { slot, entry };
+            shape.entries.push(Entry { place, kind: Kind::Structured(stride), uav: false });
+            shape.scalar_reach.push((place, 65536));
+        }
+        for &(pick, dim) in &lit_views(0, 27, 48)[1..] {
+            assert!(!glint_cubes(&shape));
+            let view = |d| ImageUse::of("image_sample_l", d, 1, false).unwrap();
+            let kind = Kind::Image(view(1).and(view(dim)).unwrap());
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+        }
+        assert!(glint_cubes(&shape));
+        assert!(!gather_views(&shape));
+        shape.entries.last_mut().unwrap().uav = true;
+        assert!(!glint_cubes(&shape));
+    }
+
+    #[test]
+    fn gather_retry_preserves_descriptors_and_sets_consistent_light_axes() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut shape = Shape::default();
+        for (entry, stride) in [(0, 136), (10, 512)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind: Kind::Structured(stride), uav: false });
+        }
+        for (pick, dim) in lit_views(0, 10, 48) {
+            assert!(!gather_views(&shape));
+            let op = if dim == 5 { "image_sample_c_lz" } else { "image_sample_l" };
+            let view = |d| ImageUse::of(op, d, 1, false).unwrap();
+            let kind = Kind::Image(view(1).and(view(dim)).unwrap());
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+        }
+        assert!(gather_views(&shape));
+        let base = world(&native, &shape, 3);
+        let w = world(&native, &shape, GATHER_VIEWS | 3);
+        assert_eq!(w.seed, GATHER_VIEWS | 3);
+        assert_eq!(w.groups, [1; 3]);
+        assert_eq!(base.heap, w.heap);
+        let slot = |entry: usize| w.views[w.tables[0].entries[entry].unwrap()].buffer;
+        for (entry, offset, ty) in [(0, 4, 13), (10, 48, 11), (10, 76, 11)] {
+            let b = slot(entry);
+            let bytes = &w.buffers[b].bytes[offset..offset + 4];
+            assert_eq!(bytes, &base.buffers[b].bytes[offset..offset + 4]);
+            let k = u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
+            let image = w.views[w.heap[k].unwrap()].buffer;
+            assert_eq!(w.buffers[image].image.unwrap().ty, ty);
+        }
+        assert_eq!(w.buffers[slot(0)].bytes[0] & 3, 0);
+        let light = &w.buffers[slot(10)].bytes;
+        assert_eq!(light[27] >> 6, 0);
+        assert_eq!(&light[20..26], &[0, 0, 0, 0, 0, 60]);
+        assert_eq!(&light[32..38], &[0, 60, 0, 0, 0, 0]);
+        assert_eq!(&light[44..46], &0x2800u16.to_le_bytes());
+
+        for entry in [0, 10] {
+            let place = Place::Table { slot: 0, entry };
+            shape.scalar_reach.push((place, 600));
+            shape.words.push((Word::Field { place, byte: 12 }, Class::Count));
+        }
+        native.code.resize(24, 0);
+        let full = world(&native, &shape, GATHER_VIEWS | 3);
+        for (tag, records) in [(0xec65ce8f03ff239du64, 512), (0xc9a4d04b03ff716f, 600)] {
+            native.code[16..24].copy_from_slice(&tag.to_le_bytes());
+            let small = world(&native, &shape, GATHER_VIEWS | 3);
+            assert_eq!(small.heap, full.heap);
+            assert_eq!(small.buffers[slot(0)].bytes.len(), 136 * 512);
+            assert_eq!(small.buffers[slot(10)].bytes.len(), 512 * records);
+            for (a, b) in small.buffers.iter().zip(&full.buffers) {
+                assert_eq!(&a.bytes[..], &b.bytes[..a.bytes.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_buffer_words_preserves_the_random_stream() {
+        for seed in [0, 1, 4, SPECIAL | 3, u64::MAX] {
+            let mut generated = Rng::new(seed);
+            let mut skipped = generated.clone();
+            for n in [0, 1, 7, 256, 65537] {
+                for _ in 0..n {
+                    generated.dword(ELEMENTS);
+                }
+                skipped.skip_dwords(n);
+                assert_eq!(generated.next_u64(), skipped.next_u64());
+            }
+        }
+    }
+
+    #[test]
+    fn resource_address_does_not_enable_or_disable_special_floats() {
+        for seed in [1, SPECIAL | 1] {
+            let rng = Rng::resource(seed, BUFFER_ADDRESS);
+            assert_eq!(rng.1, Rng::new(seed).1);
+            assert_ne!(rng.0, Rng::new(seed).0);
+        }
+    }
+
+    #[test]
+    fn an_alternate_shadow_view_preserves_each_mips_first_slice_and_other_inputs() {
+        let native = table_program(&[], &[], &[]);
+        let mut shape = Shape::default();
+        let image = |dim| ImageUse::of("image_sample_c_lz", dim, 1, false).unwrap();
+        let dual = image(1).and(image(5)).unwrap();
+        for (entry, kind) in [(0, Kind::Image(dual)), (1, Kind::Structured(16))] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: false });
+        }
+        let mut seen = [false; 2];
+        for seed in 1..=16 {
+            let w = world(&native, &shape, seed);
+            let alt = world(&native, &shape, seed | OTHER_SHADOW_VIEW);
+            assert_eq!(alt.seed, seed | OTHER_SHADOW_VIEW);
+            let buffer = |entry: usize| w.views[w.tables[0].entries[entry].unwrap()].buffer;
+            let k = buffer(1);
+            assert_eq!(w.buffers[k], alt.buffers[k]);
+            let i = buffer(0);
+            let (a, b) = (&w.buffers[i], &alt.buffers[i]);
+            let (d, other) = (a.image.unwrap(), b.image.unwrap());
+            seen[usize::from(d.ty == 13)] = true;
+            assert!(matches!((d.ty, other.ty), (9, 13) | (13, 9)));
+            let orig = interp::ImageLayout::of(&d).unwrap();
+            let layout = interp::ImageLayout::of(&other).unwrap();
+            let (mut src, mut dst) = (0, 0);
+            for level in 0..=u32::from(d.max_mip) {
+                let size = layout.level_bytes(level);
+                assert_eq!(a.bytes[src..src + size], b.bytes[dst..dst + size]);
+                src += orig.level_bytes(level);
+                dst += size;
+            }
+            assert_eq!(b.bytes.len(), dst);
+        }
+        assert_eq!(seen, [true, true]);
+    }
+
+    #[test]
+    fn a_shadow_tile_selects_one_light_for_each_texel_width() {
+        let mut shape = Shape::default();
+        let volume = Kind::Image(ImageUse::of("image_load", 2, 1, true).unwrap());
+        for (entry, kind) in [(3, Kind::Structured(8)), (4, Kind::Structured(288)), (6, volume)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: false });
+        }
+        let mut code = vec![0u8; 0xc4];
+        code[0xa8..0xb0].copy_from_slice(&0xfa000080_f408002du64.to_le_bytes());
+        code[0xbc..].copy_from_slice(&0xfa000044_f4281300u64.to_le_bytes());
+        for seed in 1..=12 {
+            let mut w = world(&table_program(&[], &[], &[]), &shape, seed);
+            let origins = w.views[w.tables[0].entries[3].unwrap()].buffer;
+            Arc::make_mut(&mut w.buffers[origins].bytes).resize(4096, 7);
+            temporal_viewport(&code, &mut w).unwrap();
+            assert!(w.buffers[origins].bytes[..4096].iter().all(|&x| x == 0));
+            let b = &w.buffers[w.views[w.tables[0].entries[6].unwrap()].buffer];
+            let layout = interp::ImageLayout::of(b.image.as_ref().unwrap()).unwrap();
+            for z in 0..2 {
+                let i = layout.texel_offset(0, [0, 0, z]).unwrap();
+                assert_eq!(b.bytes[i], z as u8);
+                assert!(b.bytes[i + 1..i + layout.element as usize].iter().all(|&x| x == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_export_errors_follow_the_vertex_slot_and_channel() {
+        let mesh = MeshDraw {
+            vertex: vec![Some((47, 1, Part::Whole)), Some((47, 2, Part::Whole)), None],
+            primitive: vec![None],
+            threads: 32, stride: 1, lds_bytes: 0,
+        };
+        let mut console: Console = vec![1.0f32.to_le_bytes().repeat(2 * mesh.slot())].into();
+        console.mixed_fma = vec![
+            (0, 0, 1.5f32.to_bits()), (0, 1, 0.75f32.to_bits()),
+            (0, 2, 0), (0, 3, 0), (0, mesh.slot(), 1.25f32.to_bits()),
+        ];
+        let mut stats = AgreementStats::default();
+        stats.mixed_export(&mesh, &console);
+        assert_eq!(stats.channels.len(), 2);
+        assert_eq!(stats.channels[&(47, 1)].signed, 0.75);
+        assert_eq!(stats.channels[&(47, 2)].signed, -0.25);
+    }
+
+    #[test]
+    fn opposite_errors_can_cancel_while_magnitudes_shrink() {
+        let mut e = ChannelError::default();
+        e.record(1.0, 0.75);
+        e.record(-1.0, -0.75);
+        e.record(-0.0, 0.0);
+        e.record(f32::NAN, 1.0);
+        e.record(1.0, f32::INFINITY);
+        assert_eq!((e.up, e.down, e.signed, e.absolute, e.magnitude), (1, 1, 0.0, 0.5, -0.5));
+    }
+
+    #[test]
+    fn projected_trails_release_into_claimed_slots_and_pick_a_material_section() {
+        let mut program = table_program(&[0; 8], &[], &[]);
+        let mut shape = Shape::default();
+        for (entry, stride) in [(0, 120), (7, 4)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind: Kind::Structured(stride), uav: entry == 7 });
+        }
+        let before = world(&program, &shape, 1);
+        program.code[16..24].copy_from_slice(&0x1470b11003fff59bu64.to_le_bytes());
+        let w = world(&program, &shape, 1);
+        let buffer = |entry: usize| w.views[w.tables.iter().find(|t| t.slot == 1).unwrap().entries[entry].unwrap()].buffer;
+        let slots = &w.buffers[buffer(7)].bytes;
+        assert_eq!(slots[..4], [0; 4]);
+        assert!(slots[4..].chunks_exact(4).all(|s| s == 0xc000_0000u32.to_le_bytes()));
+        let mesh = buffer(0);
+        for (a, b) in before.buffers[mesh].bytes.chunks_exact(120).zip(w.buffers[mesh].bytes.chunks_exact(120)) {
+            assert_eq!(a[..4], b[..4]);
+            assert_eq!(a[8..], b[8..]);
+            assert_eq!(b[4..8], (u32::from_le_bytes(a[4..8].try_into().unwrap()) % 3).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn paraboloid_counter_stride_preserves_flags_and_fits_the_last_bin() {
+        let mut program = table_program(&[0; 8], &[], &[]);
+        program.layout[0].slot = 1;
+        let mut shape = Shape::default();
+        shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 4 }, kind: Kind::Raw, uav: true });
+        let before = world(&program, &shape, 1);
+        for id in [0xda8d951403fe8d00u64, 0x4690b67303fe5b1f] {
+            program.code[16..24].copy_from_slice(&id.to_le_bytes());
+            let w = world(&program, &shape, 1);
+            let word = w.constants[0].1[0];
+            assert_eq!(word, (before.constants[0].1[0] & !0x03ff_ffff) | 4);
+            let counters = &w.buffers[w.views[w.tables[0].entries[4].unwrap()].buffer].bytes;
+            assert!(counters.len() >= 1024 * (word & 0x03ff_ffff) as usize);
+            assert!(counters.iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn decal_attachment_only_pins_the_descriptor_half_of_each_lds_pair() {
+        for (nodes, index, vertex) in [(true, 1836, 1844), (false, 1860, 1868), (false, 5368, 5376)] {
+            assert_eq!(attachment_field(nodes, index, 0), Some(56));
+            assert_eq!(attachment_field(nodes, index, 1), None);
+            assert_eq!(attachment_field(nodes, vertex, 1), Some(60));
+            assert_eq!(attachment_field(nodes, vertex, 0), None);
+            assert_eq!(attachment_field(!nodes, vertex, 1), None);
+        }
+        assert_eq!(attachment_field(true, 5328, 1), Some(60));
+        assert_eq!(attachment_nodes(&[0; 24]), None);
+    }
+
+    #[test]
+    fn a_decal_stack_claims_only_available_in_range_records() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let mut table = Table { slot: 1, address: 0, entries: vec![None; 10] };
+        for (entry, stride, count) in [(0, 120, 1), (5, 4, 8), (9, 200, 6)] {
+            table.entries[entry] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind: Kind::Structured(stride), uav: entry != 0 });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0; stride as usize * count].into(), label: String::new(), image: None });
+        }
+        let stack = w.views[table.entries[5].unwrap()].buffer;
+        w.tables.push(table);
+        w.heap = vec![Some(w.views.len())];
+        w.views.push(View { buffer: w.buffers.len(), kind: Kind::Typed(22), uav: false });
+        w.buffers.push(Buffer { address: 0, bytes: vec![0xff; 24].into(), label: String::new(), image: None });
+        let mut code = vec![0u8; 0xb58];
+        code[0xa28..0xa30].copy_from_slice(&0xfa0000a0_f4080614u64.to_le_bytes());
+        assert_eq!(decal_stack(&code, &mut w), None);
+        code[0xb50..].copy_from_slice(&0x3fffffff_36061effu64.to_le_bytes());
+        decal_stack(&code, &mut w).unwrap();
+        let words = |k: usize| w.buffers[k].bytes.chunks_exact(4).map(|a| u32::from_le_bytes(a.try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(w.groups[0], 1);
+        assert_eq!(words(stack), [5, 0x80000001, 0x80000002, 0x80000003, 0x80000004, 0x80000005, 0, 0]);
+        assert_eq!(words(w.buffers.len() - 1), [0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn pre_skin_requests_use_distinct_positions_and_valid_hit_descriptors() {
+        let mut native = table_program(&[], &[], &[]);
+        native.code.resize(24, 0);
+        native.code[16..24].copy_from_slice(&0xfae1b1ae03fff3b6u64.to_le_bytes());
+        let mut shape = Shape::default();
+        let image = ImageUse { dim: 1, floats: false, integers: true, filtered: false, compare: false, atomic: 0, channels: 4, other: None };
+        for (slot, entry, kind) in [(0, 2, Kind::Structured(48)), (0, 4, Kind::Structured(216)), (0, 59, Kind::Image(image)), (1, 0, Kind::Structured(12))] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav: slot == 1 });
+        }
+        for (channel, kind) in [(1, Kind::Raw), (2, Kind::Typed(22))] {
+            shape.entries.push(Entry { place: Place::Heap { pick: Pick::Hit { channel }, offset: 0 }, kind, uav: false });
+        }
+        for seed in [1, 2] {
+            let w = world(&native, &shape, seed);
+            let buffer = |slot: usize, entry: usize| &w.buffers[w.views[w.tables[slot].entries[entry].unwrap()].buffer];
+            let word = |bytes: &[u8], offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            let half = buffer(1, 0).bytes.len() / 24;
+            let count = if seed == 1 { half } else { half / 2 };
+            let requests = &buffer(0, 4).bytes;
+            assert_eq!(requests.len(), count * 216);
+            for (i, r) in requests.chunks_exact(216).enumerate() {
+                assert_eq!(word(r, 8), i as u32);
+                assert_eq!(word(r, 12), if seed == 1 { u32::MAX } else { (count + i) as u32 });
+            }
+            for pixel in buffer(0, 59).bytes.chunks_exact(16) {
+                let kind = |at| w.views[w.heap[(word(pixel, at) & 0xfffff) as usize].unwrap()].kind;
+                assert_eq!(kind(4), Kind::Raw);
+                assert_eq!(kind(8), Kind::Typed(22));
+                assert!((word(pixel, 8) >> 20) + (word(pixel, 12) >> 20) <= 4095);
+            }
+        }
+    }
+
+    #[test]
+    fn four_screen_probe_hits_keep_the_material_flags() {
+        let mut shape = Shape::default();
+        for (slot, entry) in [(0, 7), (1, 3)] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind: Kind::Typed(22), uav: false });
+        }
+        let mut w = world(&table_program(&[], &[], &[]), &shape, 1);
+        let mut code = vec![0u8; 0x84];
+        let k = w.views[w.tables[1].entries[3].unwrap()].buffer;
+        let before = w.buffers[k].bytes.clone();
+        for (at, bits) in [(0x5c, 0x00001fff_360806ffu64), (0x64, 0x02351b03_d5480005), (0x7c, 0x39000400_0e0a0aff)] {
+            code[at..at + 8].copy_from_slice(&bits.to_le_bytes());
+        }
+        probe_hits(&code, &mut w).unwrap();
+        let after = &w.buffers[k].bytes;
+        for i in (0..48).step_by(12) {
+            assert_eq!(after[i + 4..i + 8], [0; 4]);
+            assert_eq!(after[i + 8..i + 11], before[i + 8..i + 11]);
+            assert_eq!(after[i + 11], before[i + 11] | 0x80);
+        }
+        assert_eq!(after[48..], before[48..]);
+    }
+
+    #[test]
+    fn voxel_bins_address_disjoint_pixel_lists() {
+        let mut shape = Shape::default();
+        for entry in [2, 3] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind: Kind::Typed(22), uav: false });
+        }
+        let mut w = world(&table_program(&[], &[], &[]), &shape, 1);
+        let mut code = vec![0u8; 0x74];
+        code[0x64..0x6c].copy_from_slice(&0xfa000060_f4080018u64.to_le_bytes());
+        code[0x6c..].copy_from_slice(&0x07ffffff_8705ff05u64.to_le_bytes());
+        voxel_tiles(&code, &mut w).unwrap();
+        let word = |entry: usize, i: usize| {
+            let b = &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer];
+            u32::from_le_bytes(b.bytes[4 * i..4 * i + 4].try_into().unwrap())
+        };
+        assert_eq!([word(2, 0), word(2, 1)], [8 << 27, 8 << 27 | 8]);
+        assert_eq!([word(3, 0), word(3, 8), word(3, 15)], [0, 2 << 16, 3 << 16 | 3]);
+    }
+
+    #[test]
+    fn cpu_occlusion_loops_keep_valid_bounds_and_test_real_extents() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut shape = Shape::default();
+        for (slot, entry, kind) in [(0, 0, Kind::Structured(20)), (1, 0, Kind::Structured(16)),
+            (0, 1, Kind::Image(ImageUse::of("image_load", 1, 1, false).unwrap()))] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav: false });
+        }
+        for (tag, init) in [(0x69cb5e3703ff89bau64, true), (0x4857068603ffdb44, false)] {
+            let mut code = [0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.to_vec().into();
+            assert_eq!(bounded_case(&code, &shape), Some(BufferCase::DepthPyramid { init }));
+            let mut w = world(&native, &shape, 1);
+            let index = |t: usize, i: usize| w.views[w.tables[t].entries[i].unwrap()].buffer;
+            let (cpu, sizes, src) = (index(0, 0), index(1, 0), index(0, 1));
+            let bytes = |a: [u32; 4]| a.map(u32::to_le_bytes).concat();
+            Arc::make_mut(&mut w.buffers[cpu].bytes)[..8].copy_from_slice(&bytes([13, 36, 0, 0])[..8]);
+            Arc::make_mut(&mut w.buffers[sizes].bytes)[..16].copy_from_slice(&bytes([13, 0, 0, 7]));
+            depth_pyramid(&mut w, init, false).unwrap();
+            assert_eq!(w.buffers[sizes].bytes[..16], bytes([13, 8, if init { 32 } else { 0 }, 7]));
+            let tile = world(&native, &shape, BUFFER_CASE | 1);
+            let d = tile.buffers[src].image.unwrap();
+            assert_eq!(tile.buffers[cpu].bytes[..8], bytes([d.width as _, d.height as _, 0, 0])[..8]);
+            assert_eq!(tile.buffers[sizes].bytes[..8], bytes([16, 8, 0, 0])[..8]);
+            if init { assert_eq!(tile.buffers[sizes].bytes[8..16], bytes([32, 16, 0, 0])[..8]); }
+        }
+    }
+
+    #[test]
+    fn probe_miss_preserves_nonzero_cascade_counts() {
+        let mut grid = [0x55; 2044];
+        for count in [0u32, 1, 4, 16, 256] {
+            grid[0x72c..0x730].copy_from_slice(&count.to_le_bytes());
+            let mut expected = grid;
+            expected[0x72c..0x730].copy_from_slice(&count.max(1).to_le_bytes());
+            probe_miss_cascades(&mut grid);
+            assert_eq!(grid, expected);
+        }
+    }
+
+    #[test]
+    fn voxel_resolve_enables_only_the_high_byte_of_each_hit() {
+        let mut code = [0; 88];
+        code[0x34..0x3c].copy_from_slice(&0xfa00_0140_f408_081du64.to_le_bytes());
+        assert_eq!(diffuse_pass(&code), None);
+        code[0x50..0x58].copy_from_slice(&0xfa00_0000_f428_0910u64.to_le_bytes());
+        let entry = diffuse_pass(&code).unwrap();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let first = w.buffers.len();
+        let mut table = Table { slot: 1, address: 0, entries: vec![None; 11] };
+        for (index, kind) in [(2, Kind::Typed(22)), (10, Kind::Constants)] {
+            table.entries[index] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav: false });
+            w.buffers.push(Buffer { address: 0, bytes: vec![7; 520].into(), label: String::new(), image: None });
+        }
+        w.tables.push(table);
+        diffuse_tile(entry, &mut w).unwrap();
+        let hits = &w.buffers[first].bytes;
+        assert!(hits[..512].chunks_exact(8).all(|record| record == [7, 7, 7, 7, 7, 7, 7, 255]));
+        assert_eq!(&hits[512..], &[7; 8]);
+        assert_eq!(&w.buffers[first + 1].bytes[..8], &8f32.to_le_bytes().repeat(2));
+    }
+
+    #[test]
+    fn prefilter_draws_cover_each_face_once_and_can_replay_one() {
+        let mut shape = Shape::default();
+        let cube = ImageUse::of("image_sample_lz", 3, 1, false).unwrap();
+        for (entry, kind) in [(0, Kind::Structured(340)), (1, Kind::Image(cube))] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: false });
+        }
+        let mut code = [0u8; 24];
+        assert_eq!(&*test_seeds(&code, &shape, &[1, 2]), &[1, 2]);
+        code[16..].copy_from_slice(&0x45b47b8303ff0f04u64.to_le_bytes());
+        let plain = [1, 2];
+        let batch = test_seeds(&code, &shape, &plain);
+        assert_eq!(&batch[..2], &plain);
+        assert_eq!(batch.len(), 8);
+        assert_eq!(&*test_seeds(&code, &shape, &batch), &*batch);
+        for (face, &seed) in batch[2..].iter().enumerate() {
+            assert_eq!(seed, PREFILTER_FACE + 1 + face as u64);
+            assert_eq!(&*test_seeds(&code, &shape, &[seed]), &[seed]);
+        }
+    }
+
+    #[test]
+    fn static_emitter_lists_stop_at_the_last_complete_vector() {
+        for (box_shape, a, b, expected) in [
+            (true, 83u32, 75u32, [83, 75]),
+            (true, 84, 76, [1, 1]),
+            (false, u32::MAX, 0, [u32::MAX, 0]),
+        ] {
+            let mut data = [0u8; 1420];
+            data[0x4c..0x50].copy_from_slice(&a.to_le_bytes());
+            data[0xc8..0xcc].copy_from_slice(&b.to_le_bytes());
+            static_counts(&mut data, box_shape);
+            assert_eq!([0x4c, 0xc8].map(|i| u32::from_le_bytes(data[i..i+4].try_into().unwrap())), expected);
+        }
+    }
+
+    #[test]
+    fn packed_particle_indices_fit_the_last_triangle_and_local_vertices() {
+        let mut bytes = [0xff; 1024];
+        assert!(particle_indices(&mut bytes, 0).is_none());
+        assert!(particle_indices(&mut bytes, 129).is_none());
+        particle_indices(&mut bytes, 128).unwrap();
+        assert_eq!(&bytes[12..16], &(2u32 | (127 << 7)).to_le_bytes());
+        assert_eq!(&bytes[536..546], &[128, 128, 0, 0, 0, 0, 1, 0, 2, 0]);
+        assert!(bytes[548..].iter().all(|&x| x == 0xff));
+    }
+
+    #[test]
+    fn dynamic_particle_cases_keep_heap_indices_and_match_area_to_capacity() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout.push(RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 6, slot: 2 });
+        for (id, mesh, params, ctr, limit) in [
+            (0x86d021ca03fef9ccu64, 1, 3, 4, 5), (0x2b01a64e03ff8be6, 3, 9, 14, 16),
+            (0xbda469b103ffa5a1, 3, 9, 14, 16),
+        ] {
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&id.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav });
+            add(mesh, Kind::Structured(164), false);
+            add(params, Kind::Structured(1420), false);
+            add(ctr, Kind::Structured(4), true);
+            add(limit, Kind::Constants, false);
+            if mesh == 3 {
+                add(1, Kind::Structured(40), false);
+                add(6, Kind::Typed(22), false);
+                add(8, Kind::Structured(12), false);
+                add(13, Kind::Structured(96), true);
+                if id == 0xbda469b103ffa5a1 {
+                    add(0, Kind::Structured(48), false);
+                    add(2, Kind::Structured(4), false);
+                    let mut grid = ImageUse::of("image_load", 2, 1, false).unwrap();
+                    grid.integers = true;
+                    add(12, Kind::Image(grid), false);
+                }
+            } else {
+                add(0, Kind::Structured(40), false);
+            }
+            for (byte, kind) in [(0, Kind::Typed(22)), (4, Kind::Raw)] {
+                let pick = Pick::Table { slot: 1, entry: mesh, byte };
+                shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::ParticleTriangle { count_only: mesh == 1 }));
+            for seed in 1..=4 {
+                let base = world(&native, &shape, seed);
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let at = |entry: u32| w.views[w.tables.iter().find(|t| t.slot == 1).unwrap().entries[entry as usize].unwrap()].buffer;
+                let word = |i: usize, off: usize| u32::from_le_bytes(w.buffers[i].bytes[off..off+4].try_into().unwrap());
+                let picked = |off| w.views[w.heap[word(at(mesh), off) as usize].unwrap()].buffer;
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(&base.buffers[at(mesh)].bytes[..8], &w.buffers[at(mesh)].bytes[..8]);
+                assert_eq!([0, 4, 8].map(|off| word(picked(0), off)), [0, 1, 2]);
+                assert_eq!([0x1bc, 0x1c0].map(|off| word(at(params), off)), [1; 2]);
+                let packed = world(&native, &shape, BUFFER_CASE | (seed + 4));
+                assert_eq!(packed.seed, BUFFER_CASE | (seed + 4));
+                assert_eq!(packed.buffers[at(mesh)].bytes[64], 8);
+                let stream = &packed.buffers[picked(0)].bytes;
+                assert_eq!(&stream[28..38], &[128, 128, 0, 0, 0, 0, 1, 0, 2, 0]);
+                for (i, b) in w.buffers.iter().enumerate() {
+                    if i != at(mesh) && i != picked(0) {
+                        assert_eq!(b.bytes, packed.buffers[i].bytes);
+                    }
+                }
+                assert_eq!([12, 28].map(|off| word(picked(4), off)), [1f32.to_bits(); 2]);
+                assert_eq!(f32::from_bits(word(at(params), 0x234)) * 0.5, seed as f32);
+                assert_eq!(word(at(ctr), 0), 0);
+                if mesh == 3 { assert!(word(at(6), 0) >= seed as u32); }
+                if id == 0xbda469b103ffa5a1 {
+                    assert_eq!(word(at(12), 0), 1 << 20);
+                    assert_eq!(word(at(2), 0), 0);
+                    assert_eq!(word(at(params), 0x4e4), 1);
+                    assert_eq!(w.buffers[at(12)].image.unwrap().format, 20);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subdivision_terminates_and_keeps_parent_writes_out_of_child_reads() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0xe7952a9a03fe7732u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let mut image = ImageUse::of("image_store", 1, 1, false).unwrap();
+        image.integers = true;
+        for (slot, entry, kind) in [(0, 146, Kind::Constants), (1, 0, Kind::Image(image)), (1, 1, Kind::Constants)] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav: entry == 0 });
+        }
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let at = |slot, i: usize| {
+                let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                &w.buffers[w.views[t.entries[i].unwrap()].buffer]
+            };
+            let word = |b: &Buffer, i: usize| u32::from_le_bytes(b.bytes[i*4..i*4+4].try_into().unwrap());
+            let nodes = at(0, 146);
+            assert_eq!([word(nodes, 1), word(nodes, 34)], [1, 5]);
+            let args = at(1, 1);
+            let image = at(1, 0).image.unwrap();
+            let side = word(args, 8);
+            assert!(side > 0 && 2 * side <= image.height);
+            assert_eq!(word(args, 10), side * side);
+            assert_eq!(word(args, 4), 2 * side);
+            assert!(word(args, 4) + side <= image.width);
+        }
+    }
+
+    #[test]
+    fn probe_bins_assign_each_ray_a_separate_counter_and_destination() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x760803c403ff1954u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 13 }, kind: Kind::Structured(116), uav: false });
+        for (entry, kind) in [Kind::Typed(64), Kind::Structured(64), Kind::Typed(22), Kind::Structured(64),
+            Kind::Typed(22), Kind::Typed(77), Kind::Structured(4)].into_iter().enumerate() {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry: entry as u32 }, kind, uav: entry >= 5 });
+        }
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let word = |entry: usize, i: usize| {
+                let buffer = &w.buffers[w.views[table.entries[entry].unwrap()].buffer];
+                u32::from_le_bytes(buffer.bytes[i*4..i*4+4].try_into().unwrap())
+            };
+            assert_eq!(w.groups, [1; 3]);
+            for i in 0..32 {
+                assert_eq!(word(2, 3*i+1), i as u32);
+                assert_eq!(word(2, 3*i+2) >> 31 != 0, i < seed as usize * 8);
+                assert_eq!(word(4, i), i as u32);
+                assert_eq!(word(6, i), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn tile_sort_counts_fit_both_lists_and_radix_bytes_are_distinct() {
+        use super::Kind::{Constants, Raw, Typed};
+        let mut w = World {
+            seed: 4, groups: [2, 1, 1], buffers: vec![], views: vec![], tables: vec![],
+            heap: vec![], roots: vec![], constants: vec![], drawn: None, samplers: vec![],
+        };
+        let mut constants = Table { slot: 0, address: 0, entries: vec![None; 102] };
+        constants.entries[101] = Some(0);
+        w.tables.push(constants);
+        w.tables.push(Table { slot: 1, address: 0, entries: vec![Some(1), Some(2), Some(3)] });
+        for (kind, len) in [(Constants, 0x978), (Raw, 64), (Typed(77), 4096), (Typed(77), 8192)] {
+            w.views.push(View { buffer: w.buffers.len(), kind, uav: !w.views.is_empty() });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0; len].into(), label: String::new(), image: None });
+        }
+        ray_tile_lists(&mut w).unwrap();
+        let word = |i: usize, at: usize| u32::from_le_bytes(w.buffers[i].bytes[at..at + 4].try_into().unwrap());
+        assert_eq!((word(0, 0x970), word(0, 0x974)), (128, 1));
+        assert_eq!((word(1, 0), word(1, 32)), (128, 128));
+        for byte in [2, 3] {
+            let keys: std::collections::HashSet<_> = (0..128).map(|i| w.buffers[3].bytes[16 * i + byte]).collect();
+            assert_eq!(keys.len(), 128);
+        }
+    }
+
+    #[test]
+    fn bvh_builds_reserve_each_vertex_its_own_output_words() {
+        for (tag, stride) in [
+            (0x375b4ab503ff0db5, 0), (0x735cb10b03ff0bd4, 1), (0xed27422303fe539e, 2),
+            (0x11152b5703fe45bd, 1), (0x249a503303fe7b84, 1),
+            (0x0e35973003ffff39, 2), (0xf36cf42a03fe899e, 2),
+        ] {
+            let mut data = [0x55; 352];
+            assert_eq!(bvh_output_stride(tag), Some(stride));
+            bvh_output_records(stride, &mut data);
+            for row in data.chunks_exact(176) {
+                assert_eq!(&row[60..64], &[0x55, 0x55, 0x55, if stride == 0 { 0x55 } else { stride }]);
+                assert_eq!(&row[76..80], &[0, 0, 0, 0x55]);
+            }
+            assert_eq!(bvh_output_stride(tag ^ 1), None);
+        }
+    }
+
+    #[test]
+    fn probe_coordinates_require_exact_bits() {
+        assert!(integer_attributes(0xde1ef9ea03fe8bc2));
+        // EvaluateRayRequests writes a float distance at entry 11.
+        assert!(!integer_attributes(0xc830b81503ffc136));
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let bytes = [17u32, 61, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: bytes.clone().into(), label: "coordinates".to_owned(), image: None }];
+        w.views = vec![View { buffer: 0, kind: Kind::Typed(77), uav: true }];
+        let c = Console { sums: integer_attribute_words(&w).collect(), ..vec![bytes.clone()].into() };
+        let mut other = bytes;
+        other[0] = 16;
+        let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![vec![other.clone()]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn bvh_packed_tangents_require_exact_bits() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let bytes = 0x90090782u32.to_le_bytes().repeat(4);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: bytes.clone().into(), label: "tangent".to_owned(), image: None }];
+        w.views = vec![View { buffer: 0, kind: Kind::Typed(77), uav: true }];
+        let sums = integer_attribute_words(&w).collect::<Vec<_>>();
+        assert_eq!(sums, [(0, 0), (0, 1), (0, 2), (0, 3)]);
+        let c = Console { sums, ..vec![bytes].into() };
+        let other = 0xaff90782u32.to_le_bytes().repeat(4);
+        let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![vec![other.clone()]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn packed_position_bits_are_not_nan_payloads() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        let mut bytes = vec![0u8; 64];
+        bytes[52..56].copy_from_slice(&1u32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&1u32.to_le_bytes());
+        let a = 0xffffff39u32;
+        bytes[48..52].copy_from_slice(&a.to_le_bytes());
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: bytes.clone().into(), label: "position".to_owned(), image: None }];
+        w.views = vec![View { buffer: 0, kind: Kind::Raw, uav: true }];
+        w.tables = vec![Table { slot: 0, address: 0, entries: vec![Some(0); 25] }, Table { slot: 1, address: 0, entries: vec![Some(0); 9] }];
+        let sums = packed_positions(&w, 8).unwrap().collect::<Vec<_>>();
+        assert_eq!(sums, [(0, 12), (0, 13)]);
+        let mut alternate = w.clone();
+        std::sync::Arc::make_mut(&mut alternate.buffers[0].bytes)[55] = 0x50;
+        assert_eq!(packed_positions(&alternate, 8).unwrap().collect::<Vec<_>>(), [(0, 12)]);
+        std::sync::Arc::make_mut(&mut alternate.buffers[0].bytes)[55] = 0x60;
+        assert!(packed_positions(&alternate, 8).is_none());
+        let c = Console { sums, ..vec![bytes.clone()].into() };
+        bytes[48] += 1;
+        let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![vec![bytes.clone()]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn packed_atlas_channels_cannot_use_float_tolerance() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 4].into(), label: "atlas".to_owned(), image: None }];
+        let a = 0x4adfcce0u32;
+        let b = a - (1 << 9);
+        let alternative = vec![Arc::new(b.to_le_bytes().to_vec())];
+        let c = Console { nudged: vec![alternative], packed_output: Some(0), ..vec![a.to_le_bytes().to_vec()].into() };
+        let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![vec![b.to_le_bytes().to_vec()]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
+    #[test]
+    fn packed_edge_replay_requires_all_changed_words_on_both_runs() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 12].into(), label: "shadow".to_owned(), image: None }];
+        let bytes = |v: [u32; 3]| vec![v.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()];
+        let c = Console {
+            sums: vec![(0, 0), (0, 1), (0, 2)],
+            edge_words: vec![(0, 0, 0xb4), (0, 1, 0x1ff)],
+            ..bytes([0, 0x100, 1]).into()
+        };
+        let runs = vec![(w, Ok(c))];
+        let check = |outputs: Vec<_>| {
+            let mut stats = AgreementStats::default();
+            let verdict = judge_runs_with_stats(&runs, |_| Ok(outputs.clone()), |_| Default::default(), Tolerance::default(), &mut stats);
+            (verdict, stats.detail())
+        };
+        let all = bytes([0xb4, 0x1ff, 1]);
+        let (v, detail) = check(vec![all.clone(), all.clone()]);
+        assert!(matches!(v, Verdict::Equal { approximate: 2, .. }), "{v:?}");
+        assert!(detail.contains("triangle_edge=2"));
+        assert!(matches!(check(vec![all]).0, Verdict::Differs { .. }));
+        let mut excluded = runs.clone();
+        excluded[0].1.as_mut().unwrap().raced.push((0, 1));
+        let replay = |x| judge_runs(&excluded, |_| Ok(vec![bytes([0xb4, x, 1]); 2]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(replay(0x1ff), Verdict::Equal { approximate: 1, .. }));
+        assert!(matches!(replay(0x100), Verdict::Differs { .. }));
+        for changed in [[0xb4, 0x100, 1], [0xb4, 0x1fe, 1], [0xb4, 0x1ff, 2]] {
+            assert!(matches!(check(vec![bytes(changed); 2]).0, Verdict::Differs { .. }));
+        }
+    }
+
+    #[test]
+    fn packed_atlas_needs_one_complete_rounding_replay() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 8].into(), label: "atlas".to_owned(), image: None }];
+        let a = 0x4adfcce0u32;
+        let b = a - (1 << 9);
+        let words = |x: u32, y: u32| [x.to_le_bytes(), y.to_le_bytes()].concat();
+        let c = Console { packed_output: Some(0), packed_rtz: Some(Arc::new(words(b, b))), ..vec![words(a, a)].into() };
+        let runs = vec![(w, Ok(c))];
+        let check = |x| judge_runs(&runs, |_| Ok(vec![vec![words(x, b)]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(check(b), Verdict::Narrowed { dwords: 2, .. }));
+        assert!(matches!(check(a), Verdict::Differs { .. }));
+    }
+
+    #[test]
+    fn packed_skin_coordinates_do_not_take_float_tolerance() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 4].into(), label: "nodes".to_owned(), image: None }];
+        let a = 0x28763972u32;
+        let b = 0x288a3972u32;
+        assert!(same(a, b, Tolerance::default()));
+        let c = Console { packed_output: Some(0), ..vec![a.to_le_bytes().to_vec()].into() };
+        let runs = vec![(w, Ok(c))];
+        let result = judge_runs(&runs, |_| Ok(vec![vec![b.to_le_bytes().to_vec()]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(result, Verdict::Differs { .. }));
+    }
+
+    #[test]
+    fn sprite_atlas_pairs_float_and_packed_tiles() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x00e387bf03ff1b2au64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+        add(0, 38, Kind::Structured(16), false);
+        for entry in [1, 2] { add(1, entry, Kind::Typed(22), false); }
+        add(1, 7, Kind::Structured(8), false);
+        add(1, 9, Kind::Structured(164), false);
+        for entry in [12, 13] {
+            add(1, entry, Kind::Image(ImageUse::of("image_store", 1, 15, false).unwrap()), true);
+        }
+        for entry in [14, 17, 20] { add(1, entry, Kind::Constants, false); }
+        assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::LightAtlas { trail: false }));
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let buffer = |entry: usize| &w.buffers[w.views[t.entries[entry].unwrap()].buffer];
+            let word = |entry, byte: usize| u32::from_le_bytes(buffer(entry).bytes[byte..byte+4].try_into().unwrap());
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(word(14, 252), if seed & 1 == 0 { 16 } else { 0 });
+            let count = word(14, 36);
+            assert_eq!(count, if seed <= 2 { 1 } else { 4 });
+            assert_eq!(count << (2 * word(2, 0)), 64);
+            for i in 0..count { assert_eq!(word(9, 164 * i as usize + 84), 0x20000000 | i); }
+            for entry in [12, 13] { assert_eq!(buffer(entry).bytes.len(), 64 * 16); }
+        }
+    }
+
+    #[test]
+    fn entity_edge_and_hdr_use_full_tiles_and_initialized_reductions() {
+        for (tag, case) in [(0x80e0fa0903fe5fdeu64, BufferCase::EntityEdge), (0xa56b22bb03fe5b56, BufferCase::HdrLuminance)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let edge = case == BufferCase::EntityEdge;
+            if edge {
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 23 }, kind: Kind::Structured(2048), uav: false });
+            }
+            for entry in 0..if edge { 3 } else { 6 } {
+                let kind = if edge {
+                    Kind::Image(ImageUse::of("image_load", 1, [3, 15, 3][entry as usize], entry == 0).unwrap())
+                } else {
+                    match entry {
+                        4 => Kind::Structured(4),
+                        5 => Kind::Constants,
+                        _ => Kind::Image(ImageUse::of("image_sample_lz", 1, 1, false).unwrap()),
+                    }
+                };
+                let uav = if edge { entry != 0 } else { entry == 4 };
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(case));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let at = |i: usize| &w.buffers[w.views[table.entries[i].unwrap()].buffer];
+                let groups = if seed == 4 { 2 } else { 1 };
+                assert_eq!(w.groups, [groups, if edge { groups } else { 1 }, 1]);
+                if edge {
+                    assert_eq!(at(0).image.unwrap().format, 27);
+                    let holes = at(0).bytes.chunks_exact(4).filter(|p| p[2] & 16 == 0).count();
+                    assert_eq!(holes, [1, 1, 32, 37][seed as usize - 1]);
+                } else {
+                    assert_eq!(at(0).image.unwrap().width, 16 * groups);
+                    assert_eq!(&at(4).bytes[..16], &[0,0,0,0, 0,0,0,0, 255,255,255,255, 0,0,0,0]);
+                }
+            }
+            shape.entries.pop();
+            assert_eq!(buffer_case(&native.code, &shape), None);
+        }
+    }
+
+    #[test]
+    fn decode_patches_bounds_the_grid_and_initializes_the_previous_frame() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut code = vec![0; 24];
+        code[16..].copy_from_slice(&0xf94b2ea203fe09a5u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for entry in 0..4 {
+            let kind = if entry < 2 { Kind::Image(ImageUse::of("image_load", 1, 1, entry == 0).unwrap()) } else { Kind::Constants };
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: entry == 1 });
+        }
+        assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::DecodePatches));
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE + seed);
+            let table = w.tables.iter().find(|t| t.slot == 0).unwrap();
+            let at = |i: usize| &w.buffers[w.views[table.entries[i].unwrap()].buffer];
+            let param = |i: usize| u32::from_le_bytes(at(2).bytes[i..i + 4].try_into().unwrap());
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(param(8) * param(12), [1, 1, 4, 32][seed as usize - 1]);
+            assert!(at(0).bytes.len() >= 60 * (param(8) * param(12)) as usize);
+            assert_eq!(at(1).bytes.len(), if seed == 4 { 8192 } else { 1024 });
+            assert_eq!(&at(1).bytes[..4], &0.03125f32.to_le_bytes());
+        }
+        shape.entries[1].uav = false;
+        assert_eq!(buffer_case(&native.code, &shape), None);
+    }
+
+    #[test]
+    fn river_patches_select_the_last_lane_and_cross_output_rows() {
+        for (tag, lanes) in [(0xa4dc62c703ff4983u64, 32u32), (0xe419912203ff9b5e, 64)] {
+            let mut native = table_program(&[], &[], &[]);
+            native.layout[0].slot = 2;
+            let mut code = vec![0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for entry in 0..8 {
+                let kind = if entry < 6 { Kind::Image(ImageUse::of("image_load", 1, 1, entry < 3).unwrap()) } else { Kind::Constants };
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: (3..6).contains(&entry) });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::RiverPatches { lanes }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE + seed);
+                let table = w.tables.iter().find(|t| t.slot == 0).unwrap();
+                let at = |i: usize| &w.buffers[w.views[table.entries[i].unwrap()].buffer];
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(at(5).image.as_ref().unwrap().width, lanes * 8);
+                assert_eq!(at(3).bytes.len(), 96 * 16);
+                assert_eq!(at(4).bytes.len(), 96 * 4);
+                if seed == 2 {
+                    assert_eq!(at(0).bytes.as_slice(), &31u32.to_le_bytes());
+                    assert_eq!(at(1).bytes.last(), Some(&128));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn far_scatter_keeps_a_near_and_a_processed_particle() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0; 24];
+        code[16..].copy_from_slice(&0xbf8a1d6f03fe9f80u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for (entry, kind) in [(0, Kind::Structured(4)), (3, Kind::Structured(164)), (5, Kind::Constants)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: entry == 3 });
+        }
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE + seed);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let at = |i: usize| &w.buffers[w.views[table.entries[i].unwrap()].buffer].bytes;
+            assert_eq!(at(0)[..4], 6u32.to_le_bytes());
+            assert_eq!(at(5)[192..204], [0; 12]);
+            for (i, expected) in [499f32, 500., 525., 550., 625., 900.].into_iter().enumerate() {
+                let record = &at(3)[164*i..164*(i+1)];
+                let dist = record[16..28].chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap()).powi(2)).sum::<f32>().sqrt();
+                assert!((dist - expected).abs() < 0.001);
+                assert_eq!(record[66], if i == 5 { 255 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_box_jobs_preserve_the_random_stream_for_later_fields_and_buffers() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0; 768];
+        code[16..24].copy_from_slice(&0x511214e403ffa9f3u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let boxes = Place::Table { slot: 0, entry: 0 };
+        let params = Place::Table { slot: 0, entry: 4 };
+        shape.entries.push(Entry { place: boxes, kind: Kind::Structured(16), uav: false });
+        shape.entries.push(Entry { place: params, kind: Kind::Constants, uav: false });
+        shape.scalar_reach.push((boxes, 2048));
+        for byte in [0, 4, 8, 12] {
+            shape.words.push((Word::Field { place: boxes, byte }, Class::Float));
+        }
+        shape.words.push((Word::View { place: params, byte: 0 }, Class::Count));
+        let full = world(&native, &shape, 1);
+        let fixed = make_world(&native, &shape, 1, true);
+        assert_eq!(full.buffers[0].bytes.len(), 2048 * 16);
+        assert_eq!(fixed.buffers[0].bytes.as_slice(), &full.buffers[0].bytes[..1024 * 16]);
+        assert_eq!(fixed.buffers[1].bytes, full.buffers[1].bytes);
+    }
+
+    #[test]
+    fn wind_passes_pair_cell_indices_with_the_same_voxel_mask() {
+        for (tag, cell) in [(0xe02e73a603ff3d63u64, false), (0xfd59bbe003ffc7cf, true)] {
+            let mut native = table_program(&[], &[], &[]);
+            native.layout[0].slot = 2;
+            let mut code = vec![0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 7 }, kind: Kind::Raw, uav: false });
+            let mut inputs = vec![Kind::Structured(312), Kind::Structured(100)];
+            if cell { inputs.push(Kind::Structured(4)); }
+            let out = inputs.len();
+            inputs.push(Kind::Image(ImageUse::of("image_load", 2, 1, true).unwrap()));
+            for (i, kind) in inputs.into_iter().enumerate() {
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry: i as u32 }, kind, uav: i == out });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::WindBoundary { cell }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE + seed);
+                assert_eq!(w.groups, [1; 3]);
+                let data = |slot, i: usize| {
+                    let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    &w.buffers[w.views[t.entries[i].unwrap()].buffer].bytes
+                };
+                assert_eq!(data(1, out).as_slice(), &[0; 256]);
+                if cell {
+                    assert!(data(1, 2)[..256].chunks_exact(4).all(|v| v == 1u32.to_le_bytes()));
+                }
+                let record = data(1, 1);
+                assert_eq!(record[96], seed as u8 - 1);
+                if seed <= 2 {
+                    assert_eq!(&record[84..88], &[255; 4]);
+                } else {
+                    assert_eq!(&record[84..88], &[0; 4]);
+                    assert_eq!(&data(0, 7)[..8], &[if seed == 3 { 0x55 } else { 0xaa }; 8]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn autofocus_uses_one_writer_and_pairs_history_with_a_fixed_target() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0; 24];
+        code[16..].copy_from_slice(&0x71dca0b203feddf2u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let depth = Kind::Image(ImageUse::of("image_load", 1, 3, false).unwrap());
+        for (entry, kind) in [depth, Kind::Structured(16), Kind::Structured(48), Kind::Structured(48), Kind::Constants].into_iter().enumerate() {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry: entry as u32 }, kind, uav: (1..=3).contains(&entry) });
+        }
+        assert_eq!(test_seeds(&native.code, &shape, &[1, 2, 3, 4]).len(), 8);
+        assert_eq!(world(&native, &shape, 1).groups, [1; 3]);
+        for (i, distance) in [2f32, 16., f32::NAN, 4.].into_iter().enumerate() {
+            let w = world(&native, &shape, BUFFER_CASE + i as u64 + 1);
+            assert_eq!(w.groups, [1; 3]);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let read = |slot: usize, byte: usize| {
+                let b = &w.buffers[w.views[table.entries[slot].unwrap()].buffer].bytes;
+                u32::from_le_bytes(b[byte..byte+4].try_into().unwrap())
+            };
+            assert_eq!([read(0, 0), read(0, 4)], [6f32.to_bits(), 10f32.to_bits()]);
+            assert_eq!(read(1, 0), distance.to_bits());
+            assert_eq!(read(4, 220), u32::from(i == 3));
+        }
+        shape.entries[1].uav = false;
+        assert_eq!(world(&native, &shape, 1).groups, [2, 1, 1]);
+    }
+
+    #[test]
+    fn horizon_lights_pair_depth_controls_and_bound_both_directions() {
+        for (tag, occlusion) in [(0x9ff421c903ff55c4u64, false), (0x34e1a72903fe7b13, true)] {
+            let mut native = table_program(&[], &[], &[]);
+            native.layout[0].slot = 2;
+            let mut code = vec![0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 40 }, kind: Kind::Raw, uav: false });
+            for (entry, kind) in [Kind::Structured(32), Kind::Structured(84), Kind::Structured(16), Kind::Structured(4), Kind::Constants].into_iter().enumerate() {
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry: entry as u32 }, kind, uav: matches!(entry, 2 | 3) });
+            }
+            if occlusion {
+                for byte in [924, 928] {
+                    let pick = Pick::Table { slot: 0, entry: 40, byte };
+                    let kind = Kind::Image(ImageUse::of("image_load", 1, 1, true).unwrap());
+                    shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+                }
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::VehicleLights { occlusion }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                assert_eq!(&w.constants[0].1[..2], &[6, 0]);
+                assert_eq!(w.groups, [1; 3]);
+                let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let read = |entry: usize, byte: usize| {
+                    let b = &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(b[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(read(0, 24) >> 16, if seed & 1 == 0 { 2 } else { 1 });
+                assert_eq!(read(0, 3 * 32 + 28) >> 16, 257);
+                assert_eq!(read(0, 4 * 32 + 28) >> 16, 0);
+                assert_eq!(read(2, 4), 0);
+                if occlusion {
+                    let b = &w.buffers[w.views[w.heap[0].unwrap()].buffer].bytes;
+                    let depths = b.chunks_exact(16).filter(|p| p[..4] == 1f32.to_le_bytes()).count();
+                    assert_eq!(depths, [0, 256, 64, 0][seed as usize - 1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_reordering_preserves_each_record() {
+        let original: Vec<_> = (0..132u8).collect();
+        let moved = [(2, 11), (2, 12), (2, 22), (2, 23)];
+        let mut other = original.clone();
+        other[44..].rotate_left(44);
+        assert!(triangle_appends(&original, &other, &moved, 2));
+        for i in 0..4 { other.swap(44 + i, 88 + i); }
+        assert!(!triangle_appends(&original, &other, &moved, 2));
+        assert!(!triangle_appends(&original, &original[..88], &moved, 2));
+        assert!(!triangle_appends(&original, &original, &[(2, 33)], 2));
+    }
+
+    #[test]
+    fn geometry_patch_has_a_border_and_three_output_planes() {
+        let mut native = table_program(&[], &[], &[]);
+        native.code = vec![0; 24];
+        native.code[16..].copy_from_slice(&0x8bc487e003febfe4u64.to_le_bytes());
+        let mut shape = Shape::default();
+        let mut add = |entry, kind| shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: entry == 4 });
+        add(0, Kind::Typed(22));
+        add(1, Kind::Structured(288));
+        for (entry, op) in [(2, "image_sample_l"), (3, "image_load"), (4, "image_atomic_umax")] {
+            add(entry, Kind::Image(ImageUse::of(op, 1, 1, entry != 2).unwrap()));
+        }
+        for entry in 5..=7 { add(entry, Kind::Constants); }
+        assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::GeometryImage));
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let t = w.tables.iter().find(|t| t.slot == 0).unwrap();
+            let buffer = |i: usize| &w.buffers[w.views[t.entries[i].unwrap()].buffer];
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(buffer(0).bytes[..4], 0x8008u32.to_le_bytes());
+            assert_eq!(buffer(3).bytes.as_slice(), &[0; 64]);
+            assert_eq!(buffer(4).bytes.len(), 3 * 32 * 32 * 4);
+            assert_eq!(buffer(4).image.as_ref().unwrap().width, 96);
+            let position = |x: usize, channel: usize| {
+                let i: usize = (8 * 32 + x) * 16 + 4 * channel;
+                f32::from_le_bytes(buffer(2).bytes[i..i+4].try_into().unwrap())
+            };
+            assert_eq!(position(8, 0), if seed == 2 { 0.5 } else { -0.5 });
+            assert_eq!(position(8, 2), [0.25, 0.5, 0.5, -0.5][seed as usize - 1]);
+            assert_eq!(position(16, 2), [0.25, 0.5, 0.75, 0.75][seed as usize - 1]);
+        }
+        shape.entries.pop();
+        assert_eq!(buffer_case(&native.code, &shape), None);
+    }
+
+    #[test]
+    fn shadow_generation_pairs_the_hair_flag_with_one_light() {
+        let mut shape = Shape::default();
+        let mut add = |slot, entry, kind, uav| {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+        };
+        add(0, 27, Kind::Structured(512), false);
+        add(0, 178, Kind::Constants, false);
+        add(1, 3, Kind::Structured(8), false);
+        add(1, 4, Kind::Structured(288), false);
+        for (entry, dim) in [(5, 1), (6, 2)] {
+            add(1, entry, Kind::Image(ImageUse::of("image_load", dim, 1, true).unwrap()), false);
+        }
+        add(1, 7, Kind::Typed(22), true);
+        add(1, 8, Kind::Structured(12), true);
+        for entry in 12..=14 {
+            add(1, entry, Kind::Image(ImageUse::of("image_store", 1, 1, false).unwrap()), true);
+        }
+        for (seed, tag, hair) in [
+            (1, 0x466a2a6f03fe4920u64, true), (2, 0x9d05305c03fe9958, true),
+            (3, 0x1acaf06203ff0181, false), (4, 0x8a82f1e103fefbba, false),
+        ] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::ShadowGenerate { hair }));
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let read = |slot, entry: usize, byte: usize| {
+                let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                let b = &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes;
+                u32::from_le_bytes(b[byte..byte+4].try_into().unwrap())
+            };
+            let light = SHADOW_TILES[seed as usize - 1].1;
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(read(1, 5, 0), u32::from(hair) << 6);
+            assert_eq!((read(1, 6, 0), read(1, 6, 4)), (0, 1 << light));
+            assert_eq!(read(0, 27, 512 * light + 84) & 511, 0);
+            assert_eq!(read(1, 7, 0), 0);
+            assert_eq!(read(1, 14, 0), 0x5a5a5a5a);
+        }
+    }
+
+    #[test]
+    fn shadow_lists_reserve_nonoverlapping_ranges_across_groups() {
+        for tag in [RT_LISTS, RASTER_LISTS] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for (slot, entry, kind, uav) in [
+                (0, 60, Kind::Typed(77), true), (1, 0, Kind::Structured(288), false),
+                (1, 1, Kind::Structured(8), true), (1, 2, Kind::Structured(100), true),
+                (1, 3, Kind::Constants, false),
+            ] {
+                shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            }
+            let w = world(&native, &shape, BUFFER_CASE | 4);
+            assert_eq!(w.groups, [2, 1, 1]);
+            let buffer = |slot, entry: usize| {
+                let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes
+            };
+            let read = |entry, byte: usize| u32::from_le_bytes(buffer(1, entry)[byte..byte+4].try_into().unwrap());
+            assert_eq!(read(3, 0) >> 22, if tag == RT_LISTS { 3 } else { 0 });
+            assert_eq!(read(3, 4), 1101);
+            assert_eq!(buffer(0, 60).len(), 28 * 1101 * 16);
+            for c in 0..25 {
+                assert_eq!(read(1, c*8), (3+c as u32)*1101);
+                assert_eq!(read(2, c*4), 0);
+                assert_eq!(read(2, 100+c*4), 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn guide_pose_links_each_instances_joint_and_position_arrays() {
+        for (tag, slot) in [(0x14993f7f03fea929u64, 1), (0xfcb0632d03ff4908, 1), (0xd86196c203fe79c8, 2)] {
+            let mut native = table_program(&[], &[], &[]);
+            native.layout[0].slot = slot;
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for (entry, kind) in [(1, Kind::Structured(48)), (21, Kind::Structured(336)), (36, Kind::Raw)] {
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: entry == 36 });
+            }
+            for (byte, kind) in [(224, Kind::Typed(22)), (288, Kind::Constants)] {
+                let pick = Pick::Every { slot: 0, entry: 21, stride: 336, byte, float: false };
+                shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::GuidePose { slot }));
+            for (i, count) in [1, 32, 64, 65].into_iter().enumerate() {
+                let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
+                assert_eq!(w.constants.iter().find(|c| c.0 == slot).unwrap().1[3], 0);
+                assert_eq!(w.groups, [if count == 65 { 2 } else { 1 }, 1, 1]);
+                let table = w.tables.iter().find(|t| t.slot == 0).unwrap();
+                let data = |view: usize| &w.buffers[w.views[view].buffer].bytes;
+                let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at+4].try_into().unwrap()) as usize;
+                let record = data(table.entries[21].unwrap());
+                let heap = |at| data(w.heap[word(record, at)].unwrap());
+                let guides = heap(288);
+                assert_eq!(word(heap(224), 0), 7);
+                assert_eq!(word(record, 324), 16 * (i+1));
+                assert_eq!((word(guides, 88), word(guides, 92)), (count, 1 << i));
+                let weights = word(guides, 20) + (count-1)*8;
+                assert_eq!(guides[weights..weights+8].iter().map(|&b| b as u32).sum::<u32>(), 255);
+                assert!(word(guides, 68) + count * (1 << i) * 8 <= guides.len());
+            }
+        }
+    }
+
+    #[test]
+    fn depth_resolve_records_straddle_the_word_boundary() {
+        let native = table_program(&[], &[], &[]);
+        let mut shape = Shape::default();
+        let kind = Kind::Image(ImageUse::of("image_load", 1, 3, false).unwrap());
+        shape.entries.push(Entry { place: Place::Table { slot: 1, entry: 0 }, kind, uav: false });
+        shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 21 }, kind: Kind::Structured(336), uav: false });
+        let mut w = world(&native, &shape, 1);
+        w.constants = vec![(2, vec![0])];
+        for (seed, index) in [(1, 1), (2, 31), (3, 32), (4, 255)] {
+            depth_pixels(&mut w, true, seed).unwrap();
+            let at = |slot, entry: usize| {
+                let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes
+            };
+            let tag = w.constants[0].1[0];
+            let mut valid = 0;
+            for texel in at(1, 0).chunks_exact(8) {
+                let bits = u64::from_le_bytes(texel.try_into().unwrap());
+                let record = (bits >> 27 & 0x1fff) as usize;
+                if bits & 1 == 1 && u32::from(at(0, 21)[336*record + 142]) == tag {
+                    assert_eq!(record, index);
+                    valid += 1;
+                }
+            }
+            assert_eq!(valid, 16);
+        }
+    }
+
+    #[test]
+    fn hair_gbuffer_selects_quad_positions_and_bounds_point_uvs() {
+        let shape = pixel_shape(&pixel_program(Pixel::Right));
+        let mut code = [0u8; 24];
+        for tag in [0x950d6fd903fe536du64, 0x955ba1d203ff479e] {
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(&test_seeds(&code, &shape, &[1, 2])[..], &[1, 2, HAIR_GBUFFER + 1, HAIR_GBUFFER + 2]);
+            assert_eq!(&test_seeds(&code, &shape, &[1])[..], &[1]);
+            assert!(!hair_gbuffer(&code, &Shape::default()));
+        }
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.constants = vec![(2, vec![9; 4])];
+        w.tables = vec![Table { slot: 0, address: 0, entries: vec![None; 82] }];
+        let start = w.buffers.len();
+        for (entry, kind, len) in [(57, Kind::Raw, 12 * 32), (81, Kind::Structured(336), 336)] {
+            w.tables[0].entries[entry] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav: false });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; len].into(), label: String::new(), image: None });
+        }
+        for (i, mask) in [1, 2, 4, 15].into_iter().enumerate() {
+            hair_pixels(&mut w, i as u32 + 1).unwrap();
+            assert_eq!(w.constants[0].1, [9, 9, 9, 0]);
+            let record = &w.buffers[start + 1].bytes;
+            assert_eq!(record[0x8f], mask);
+            assert_eq!(record[0x100..0x104], [0; 4]);
+            for p in w.buffers[start].bytes.chunks_exact(12) {
+                assert_eq!(p[..8], [0xaa; 8]);
+                for uv in p[8..].chunks_exact(2) {
+                    let v = interp::f16_to_f64(u16::from_le_bytes(uv.try_into().unwrap()));
+                    assert!(v > 0.0 && v < 1.0);
+                }
+            }
+        }
+        assert!(hair_pixels(&mut w, 5).is_none());
+    }
+
+    #[test]
+    fn weather_volume_includes_the_strict_upper_boundary() {
+        let native = table_program(&[], &[], &[]);
+        let mut shape = Shape::default();
+        let image = Kind::Image(ImageUse::of("image_load", 1, 1, false).unwrap());
+        for (entry, kind) in [(0, Kind::Structured(288)), (2, image), (3, Kind::Constants)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: false });
+        }
+        let mut w = world(&native, &shape, 1);
+        depth_pixels(&mut w, false, 4).unwrap();
+        let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+        let read = |entry: usize, i: usize| {
+            let b = &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes;
+            f32::from_le_bytes(b[4*i..4*i+4].try_into().unwrap())
+        };
+        assert_eq!(read(2, 4), 9.0/16.0);
+        let y = 1.0 - 1.0 / read(0, 18);
+        let scale = read(0, 2) / (1.0 + read(0, 3) - read(2, 4));
+        assert_eq!(y * scale, read(3, 9));
+    }
+
+    #[test]
+    fn region_ids_match_the_blue_and_alpha_bytes_on_alternating_pixels() {
+        for (tag, ellipsoid) in [(0xf03e372003ffd74fu64, false), (0x3210ab4803feebc4, true)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let pixel = PixelDraw {
+                item: vec![(true, false); 16],
+                attributes: vec![(0, 1), (1, 2), (2, 3)],
+                ..Default::default()
+            };
+            let mut shape = Shape::default();
+            shape.draw = Some(Draw { item_dwords: 16, pixel: Some(pixel), ..Default::default() });
+            let kind = Kind::Image(ImageUse::of("image_load", 1, 12, false).unwrap());
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 58 }, kind, uav: false });
+            if ellipsoid {
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry: 0 }, kind: Kind::Structured(132), uav: false });
+            }
+            assert_eq!(&*test_seeds(&native.code, &shape, &[1, 2]), &[1, 2, REGION_MASK + 1, REGION_MASK + 2]);
+            for (i, id) in [1, 256, 0x5aa5, 0xffff].into_iter().enumerate() {
+                let seed = REGION_MASK + 1 + i as u64;
+                assert_eq!(&*test_seeds(&native.code, &shape, &[seed]), &[seed]);
+                let w = world(&native, &shape, seed);
+                let at = |slot, entry: usize| {
+                    let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes
+                };
+                let word = |b: &[u8], n: usize| u32::from_le_bytes(b[n..n+4].try_into().unwrap());
+                let vertices = &w.buffers[w.drawn.unwrap().vertices].bytes;
+                assert_eq!(word(vertices, 48 + 4 * usize::from(ellipsoid)), id);
+                if ellipsoid {
+                    assert_eq!(word(vertices, 48), i as u32 + 1);
+                    assert_eq!(word(at(1, 0), 132*(i+1)+120), 4f32.to_bits());
+                }
+                let mut kept = 0;
+                for texel in at(0, 58).chunks_exact(16) {
+                    let byte = |offset| (f32::from_bits(word(texel, offset)) * 255.0) as u32;
+                    if byte(8) | (byte(12) << 8) == id { kept += 1; }
+                }
+                assert_eq!(kept, if i == 0 { 64 } else { 32 });
+            }
+        }
+    }
+
+    #[test]
+    fn scope_tiles_bind_unsigned_bins_and_cover_clipped_groups() {
+        for (tag, chroma) in [(0x0da7a0bb03ffb1b9u64, false), (0x0f567de303fe3d30, true), (WAVEFORM, false)] {
+            let mut native = table_program(&[], &[], &[]);
+            native.layout[0].slot = 2;
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 4 }, kind: Kind::Structured(16), uav: false });
+            let end = if chroma { 3 } else { 6 };
+            for entry in 0..=end {
+                let kind = match entry {
+                    0 => Kind::Image(ImageUse::of("image_load", 1, 7, false).unwrap()),
+                    1 => Kind::Structured(4),
+                    n if n == end => Kind::Constants,
+                    _ => Kind::Typed(22),
+                };
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: entry > 0 && entry < end });
+            }
+            scope_views(&native.code, &mut shape);
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::Scope { chroma, waveform: tag == WAVEFORM }));
+            assert_eq!(test_seeds(&native.code, &shape, &[1, 2, 3, 4]).contains(&10), tag == WAVEFORM);
+            assert_eq!(test_seeds(&native.code, &shape, &[1]).as_ref(), &[1]);
+            for (i, pixels) in [1, 35, 544, 1024].into_iter().enumerate() {
+                let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let view = |entry: usize| &w.views[table.entries[entry].unwrap()];
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(w.buffers[view(0).buffer].bytes.len(), pixels * 16);
+                assert_eq!(view(1).kind, Kind::Structured(4));
+                if tag == WAVEFORM {
+                    let image = w.buffers[view(0).buffer].image.unwrap();
+                    assert_eq!((image.width, image.height), (1, pixels as u32));
+                    assert_eq!(w.buffers[view(6).buffer].bytes[100..104], 1024u32.to_le_bytes());
+                }
+                for entry in 2..end as usize {
+                    let v = view(entry);
+                    assert_eq!(v.kind, Kind::Typed(20));
+                    let bytes = &w.buffers[v.buffer].bytes;
+                    assert_eq!(bytes.len(), if chroma { 256 * 4 } else { 1024 * 4 });
+                    assert!(bytes.iter().all(|&b| b == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_jobs_keep_record_bounds_and_counter_limits() {
+        for (tag, case, slot, entries) in [
+            (0x0888a01303ffb754u64, BufferCase::Blendshapes, 0, vec![
+                (Kind::Raw, false), (Kind::Raw, true), (Kind::Constants, false),
+            ]),
+            (0x19eb25f503ff9fb2, BufferCase::FlareBins, 1, vec![
+                (Kind::Structured(48), true), (Kind::Structured(4), true),
+                (Kind::Typed(22), true), (Kind::Structured(4), true), (Kind::Constants, false),
+            ]),
+            (0xa0986e7b03fe3746, BufferCase::RemoveTrail, 1, vec![
+                (Kind::Raw, true), (Kind::Structured(4), true), (Kind::Raw, true),
+                (Kind::Structured(200), true), (Kind::Constants, false),
+            ]),
+        ] {
+            let mut native = table_program(&[], &[], &[]);
+            native.layout[0].slot = 2;
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for (entry, (kind, uav)) in entries.into_iter().enumerate() {
+                shape.entries.push(Entry { place: Place::Table { slot, entry: entry as u32 }, kind, uav });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(case));
+            for i in 0..4 {
+                let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
+                let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                let at = |e: usize| &w.buffers[w.views[table.entries[e].unwrap()].buffer].bytes;
+                let word = |e, b: usize| u32::from_le_bytes(at(e)[b..b+4].try_into().unwrap());
+                match case {
+                    BufferCase::Blendshapes => {
+                        let last = [1, 31, 255, 256][i];
+                        assert_eq!(w.groups[0], if last == 256 { 2 } else { 1 });
+                        assert_eq!(word(2, 0), last as u32 + 1);
+                        assert_eq!(word(0, 16 * last + 28), 0xb6000000);
+                        assert_eq!(word(0, 16 * last + 20), 32 << 16);
+                    }
+                    BufferCase::FlareBins => {
+                        assert_eq!(word(2, 4), 4);
+                        for lane in 0..4 {
+                            let cell = (word(0, lane * 48) >> 6) + 2 * (word(0, lane * 48 + 4) >> 6);
+                            assert_eq!(word(1, 4 * cell as usize), [0, 1, 63, 64][lane]);
+                        }
+                    }
+                    BufferCase::RemoveTrail => {
+                        let base = 200 * [1, 63, 64, 1023][i];
+                        assert_eq!(at(3).len(), 1024 * 200);
+                        assert_eq!((word(3, 24), word(3, base + 24)), (8, 7));
+                        assert_eq!((word(1, 0), word(1, 4)), (0, u32::MAX));
+                        assert_eq!(word(3, base + 16), if i == 0 { u32::MAX } else { 256 * i as u32 + 20 });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trail_index_jobs_cross_the_mask_and_wave_boundaries() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0xd519553803ff9d90u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for (entry, kind) in [(0, Kind::Typed(22)), (4, Kind::Structured(200)), (5, Kind::Structured(32))] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: entry != 0 });
+        }
+        for (i, (old, count)) in [(0, 1), (31, 16), (32, 64), (63, 65)].into_iter().enumerate() {
+            let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let at = |e: usize| &w.buffers[w.views[table.entries[e].unwrap()].buffer].bytes;
+            let word = |e, byte: usize| u32::from_le_bytes(at(e)[byte..byte+4].try_into().unwrap());
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(at(4).len(), 1024 * 200);
+            assert_eq!(word(0, 0), old | ((65 + i as u32) << 16));
+            assert_eq!(word(4, (i+1)*127*200 + 20), count - 1);
+            assert_eq!(word(5, count as usize*32 + 4), (count << 16) | old);
+        }
+    }
+
+    #[test]
+    fn weather_tiles_keep_existing_mask_bits_and_move_the_positive_sample() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x1a5d5ca803fe8d74u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for (entry, op) in [(2, "image_load"), (3, "image_atomic_or")] {
+            let kind = Kind::Image(ImageUse::of(op, 1, 1, false).unwrap());
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: entry == 3 });
+        }
+        for (i, pixel) in [0, 32, 2048, 2080].into_iter().enumerate() {
+            let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let at = |e: usize| &w.buffers[w.views[table.entries[e].unwrap()].buffer].bytes;
+            assert_eq!(w.groups, [2, 2, 1]);
+            assert_eq!(at(2).chunks_exact(4).position(|v| v == 1f32.to_le_bytes()), Some(pixel));
+            assert_eq!(at(3).as_slice(), 0x100u32.to_le_bytes().repeat(4));
+        }
+    }
+
+    #[test]
+    fn above_water_tiles_cover_full_and_clipped_edges_in_both_orders() {
+        for (tag, bounded) in [(0x01648d0903fee734u64, true), (0x8831c0c303fea72b, false)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav });
+            add(1, Kind::Image(ImageUse::of("image_load", 1, 1, true).unwrap()), false);
+            add(2, Kind::Typed(22), true);
+            for i in [3, 4] {
+                add(i, Kind::Image(ImageUse::of("image_store", 1, 1, false).unwrap()), true);
+            }
+            assert_eq!(&*test_seeds(&native.code, &shape, &[1]), &[1]);
+            assert_eq!(test_seeds(&native.code, &shape, &[1, 2, 3, 4]).len(), 8);
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let at = |i: usize| &w.buffers[w.views[table.entries[i].unwrap()].buffer];
+                let word = |i, j: usize| u32::from_le_bytes(at(i).bytes[j*4..j*4+4].try_into().unwrap());
+                assert_eq!(w.groups, [2, 1, 1]);
+                let first = (seed as u32 & 1) * 0x10001;
+                assert_eq!([word(2, 0), word(2, 1)], [first, 0x10001 - first]);
+                let (width, height) = if bounded { (29, 23) } else { (32, 32) };
+                assert_eq!(at(1).bytes.len(), width * height * 4);
+                assert_eq!(word(1, 1), [0x10001, 0xffff0000, 0, 0x10000][seed as usize - 1]);
+                for i in [3, 4] {
+                    assert_eq!(at(i).bytes.len(), width * 2 * 4);
+                    assert!(at(i).bytes.iter().all(|&b| b == 255));
+                }
+            }
+            shape.entries.remove(1);
+            assert!(buffer_case(&native.code, &shape).is_none());
+        }
+    }
+
+    #[test]
+    fn foam_argument_counts_straddle_both_limits_with_one_writer() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x93124e8803fe3dbfu64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for (entry, kind) in [(0, Kind::Typed(77)), (1, Kind::Raw)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: true });
+        }
+        for (i, count) in [0, 1024, 2048, 2049].into_iter().enumerate() {
+            let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let args = &w.buffers[w.views[table.entries[0].unwrap()].buffer];
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(u32::from_le_bytes(args.bytes[..4].try_into().unwrap()), count);
+        }
+    }
+
+    #[test]
+    fn shallow_water_dispatches_each_tile_once_and_places_a_dry_edge_on_the_seam() {
+        for (tag, output, params) in [(0xd7909f1403ff75e1u64, 3, 5), (0x0d25af6503ffe3a3, 3, 4), (0xeb7978ef03ff3996, 4, 5), (0x8226710203ff9f61, 3, 4)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav });
+            add(0, Kind::Structured(16), false);
+            add(1, Kind::Image(ImageUse::of("image_load", 1, 1, false).unwrap()), false);
+            add(2, Kind::Image(ImageUse::of("image_load", 1, 15, false).unwrap()), false);
+            add(output, Kind::Image(ImageUse::of("image_store", 1, 15, false).unwrap()), true);
+            add(params, Kind::Constants, false);
+            let w = world(&native, &shape, BUFFER_CASE | 2);
+            let at = |entry: usize| &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+            assert_eq!(w.groups, [4, 1, 1]);
+            assert_eq!(at(0).len(), 64);
+            let word = |entry, offset: usize| u32::from_le_bytes(at(entry)[offset..offset+4].try_into().unwrap());
+            let mut tiles = (0..4).map(|i| (word(0, i*16), word(0, i*16+4))).collect::<Vec<_>>();
+            tiles.sort_unstable();
+            assert_eq!(tiles, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+            assert_eq!(word(2, 15*16), 0);
+            assert_eq!(word(2, 16*16), 1f32.to_bits());
+            assert_eq!(word(params as usize, 16), 32);
+            assert_eq!(at(output as usize).len(), 32 * 32 * 16);
+            let ordinary = world(&native, &shape, 2);
+            assert_ne!(at(2), &ordinary.buffers[ordinary.views[ordinary.tables[0].entries[2].unwrap()].buffer].bytes);
+        }
+    }
+
+    #[test]
+    fn particle_collision_crosses_unit_depth_and_bounds_the_active_records() {
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.tables = vec![Table { slot: 1, address: 0, entries: vec![None; 13] }];
+        w.constants = vec![(2, vec![9; 4])];
+        let image = Kind::Image(ImageUse::of("image_load", 1, 1, false).unwrap());
+        for (entry, kind) in [
+            (0, Kind::Structured(12)), (1, Kind::Typed(22)), (2, Kind::Structured(288)),
+            (3, Kind::Structured(12)), (4, Kind::Structured(1420)), (5, image), (6, image),
+            (10, Kind::Structured(96)), (11, Kind::Structured(4)), (12, Kind::Constants),
+        ] {
+            let uav = matches!(entry, 10 | 11);
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav });
+            w.tables[0].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 1420].into(), label: String::new(), image: None });
+        }
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x2d66361e03ff1331u64.to_le_bytes());
+        let case = buffer_case(&code, &shape).unwrap();
+        for seed in 1..=4 {
+            place_buffer_case(&mut w, case, seed).unwrap();
+            let read = |entry: usize, byte: usize| {
+                let bytes = &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+                u32::from_le_bytes(bytes[byte..byte+4].try_into().unwrap())
+            };
+            assert_eq!(read(1, 0), seed);
+            assert_eq!(read(4, 0x384), 1);
+            assert_eq!(read(5, 0), 0);
+            assert_eq!(read(6, 0), 0);
+            for i in 0..seed as usize {
+                assert!(f32::from_bits(read(0, i * 12 + 8)) < 1.0);
+                assert!(f32::from_bits(read(10, i * 96 + 8)) > 1.0);
+            }
+            assert_eq!(read(10, seed as usize * 96), 0xaaaaaaaa);
+        }
+        shape.entries.pop();
+        assert!(buffer_case(&code, &shape).is_none());
+    }
+
+    #[test]
+    fn hair_visibility_projects_two_streams_and_initializes_the_width_texture() {
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.tables = (0..2).map(|slot| Table { slot, address: 0, entries: vec![None; 30] }).collect();
+        w.constants = vec![(2, vec![9; 4])];
+        let image = Kind::Image(ImageUse::of("image_load", 1, 1, false).unwrap());
+        for (slot, entry, kind) in [
+            (0, 13, Kind::Structured(2048)), (0, 15, Kind::Raw), (0, 18, Kind::Structured(176)),
+            (0, 21, Kind::Structured(336)), (0, 29, image), (1, 0, image),
+            (1, 1, Kind::Constants), (1, 2, Kind::Constants),
+        ] {
+            let uav = slot == 1 && entry == 0;
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            w.tables[slot as usize].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 2048].into(), label: String::new(), image: None });
+        }
+        let width = w.views[w.tables[0].entries[29].unwrap()].buffer;
+        for tag in [0x61b1cb5f03ffdd46u64, 0x6c76255303fe039e] {
+            let mut code = [0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let case = buffer_case(&code, &shape).unwrap();
+            for seed in 1..=4 {
+                let format = [14, 1, 22, 14][seed as usize - 1];
+                w.buffers[width].image = Some(interp::ImageDescriptor { format, ..Default::default() });
+                place_buffer_case(&mut w, case, seed).unwrap();
+                let read = |slot: usize, entry: usize, byte: usize| {
+                    let bytes = &w.buffers[w.views[w.tables[slot].entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(bytes[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(w.constants[0].1[0], u32::from(seed > 2));
+                assert_eq!(w.constants[0].1[3], 0);
+                assert_eq!(read(0, 29, 0), if format == 22 { 1f32.to_bits() } else { u32::MAX });
+                assert_eq!(read(0, 15, 20), if seed % 2 == 0 { 65535 } else { 0 });
+                assert_eq!(read(1, 0, 0), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn meshlet_batch_keeps_split_keys_in_range_and_the_descriptor_bits_intact() {
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.tables = vec![Table { slot: 0, address: 0, entries: vec![None; 7] }];
+        for (entry, kind, uav) in [(0, Kind::Typed(22), false), (1, Kind::Structured(288), false),
+            (2, Kind::Structured(16), false), (4, Kind::Typed(77), true),
+            (5, Kind::Raw, true), (6, Kind::Constants, false)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav });
+            w.tables[0].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xff; 1024].into(), label: String::new(), image: None });
+        }
+        w.heap = vec![None, None, w.tables[0].entries[6]];
+        let index = |entry: usize| w.views[w.tables[0].entries[entry].unwrap()].buffer;
+        let (keys, records, counters) = (index(0), index(2), index(5));
+        for tag in [0x4f61d5b603ff9fbbu64, 0x3313f2ae03ffbdf5] {
+            let mut code = [0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let case = bounded_case(&code, &shape).unwrap();
+            w.constants = vec![(1, vec![1, 64])];
+            w.groups = [2, 1, 1];
+            let data = Arc::make_mut(&mut w.buffers[records].bytes);
+            data[20..28].fill(0xff);
+            data[36..40].copy_from_slice(&((3u32 << 22) | 7).to_le_bytes());
+            data[40..44].fill(0);
+            place_buffer_case(&mut w, case, 0).unwrap();
+            let read = |at: usize| u32::from_le_bytes(w.buffers[records].bytes[at..at+4].try_into().unwrap());
+            assert_eq!(read(20), (15 << 22) | 0x3f_ffff);
+            assert_eq!(read(24), 0xff_ffff);
+            assert_eq!(read(36), (3 << 22) | 7);
+            for seed in 1..=4 {
+                place_buffer_case(&mut w, case, seed).unwrap();
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(&w.buffers[keys].bytes[4..8], &(if seed == 1 { u32::MAX } else { 1 }).to_le_bytes());
+                assert_eq!(&w.buffers[counters].bytes[4..8], &[0; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn radial_wake_selects_one_record_and_bounds_the_cube() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x9cd72e3303fe2797u64.to_le_bytes());
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.constants = vec![(2, vec![0])];
+        w.tables = (0..2).map(|slot| Table { slot, address: 0, entries: vec![None; 3] }).collect();
+        let image = Kind::Image(ImageUse::of("image_load", 2, 1, true).unwrap());
+        for (slot, entry, kind, uav) in [(0, 0, Kind::Structured(680), false),
+            (1, 0, Kind::Structured(312), false), (1, 1, Kind::Structured(796), false), (1, 2, image, true)] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            w.tables[slot as usize].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 1024].into(), label: String::new(), image: None });
+        }
+        let case = buffer_case(&code, &shape).unwrap();
+        for seed in 1..=4 {
+            place_buffer_case(&mut w, case, seed).unwrap();
+            let read = |entry: usize, at: usize| {
+                let bytes = &w.buffers[w.views[w.tables[1].entries[entry].unwrap()].buffer].bytes;
+                u32::from_le_bytes(bytes[at..at+4].try_into().unwrap())
+            };
+            assert_eq!(w.constants[0].1[0], 1);
+            assert_eq!(read(0, 168), 1f32.to_bits());
+            for axis in 0..3 {
+                assert_eq!(read(1, axis * 16), 1f32.to_bits());
+                assert_eq!(read(1, 60 + 4 * axis), (seed as f32).to_bits());
+            }
+            assert_eq!(read(1, 76), 4);
+            assert_eq!(read(1, 796), 0xaaaa_aaaa);
+            assert_eq!(read(2, 0), 0);
+        }
+        shape.entries[3].uav = false;
+        assert_eq!(buffer_case(&code, &shape), None);
+    }
+
+    #[test]
+    fn water_generate_enables_candidates_and_clears_only_the_first_range() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let mut shape = Shape::default();
+        w.constants = vec![(2, vec![3])];
+        w.tables = vec![Table { slot: 1, address: 0, entries: vec![] }];
+        for (i, kind) in [Kind::Structured(16), Kind::Structured(48), Kind::Structured(8),
+                          Kind::Structured(4), Kind::Constants].into_iter().enumerate() {
+            let uav = (1..=3).contains(&i);
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry: i as _ }, kind, uav });
+            w.tables[0].entries.push(Some(w.views.len()));
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 2048].into(), label: String::new(), image: None });
+        }
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0xe66aa6e203fe3160u64.to_le_bytes());
+        let case = buffer_case(&code, &shape).unwrap();
+        place_buffer_case(&mut w, case, 1).unwrap();
+        let read = |entry: usize, byte: usize| {
+            let bytes = &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+            u32::from_le_bytes(bytes[byte..byte+4].try_into().unwrap())
+        };
+        assert_eq!(w.constants[0].1[0], 0);
+        assert_eq!((read(2, 0), read(2, 4), read(3, 0)), (0, 0, 0));
+        assert_eq!(read(2, 8), 0xaaaaaaaa);
+        assert_eq!(read(4, 0), 32);
+        for i in 0..4 {
+            assert_eq!(read(4, 32 + 4*i), 15);
+            assert_eq!(read(4, 48 + 4*i), 1f32.to_bits());
+        }
+        let pool = w.views[w.tables[0].entries[1].unwrap()].buffer;
+        let mut c = Console::from(w.buffers.iter().map(|b| b.bytes.as_ref().clone()).collect::<Vec<_>>());
+        let mut gpu = c.buffers.iter().map(|b| b.as_ref().clone()).collect::<Vec<_>>();
+        for i in [8, 12 * 31 + 8] {
+            Arc::make_mut(&mut c.buffers[pool])[4 * i..4 * i + 4].copy_from_slice(&28543u32.to_le_bytes());
+            gpu[pool][4 * i..4 * i + 4].copy_from_slice(&29631u32.to_le_bytes());
+        }
+        c.sums.extend(water_seed_words(&w).unwrap());
+        let verdict = judge_runs(&vec![(w.clone(), Ok(c))], |_| Ok(vec![gpu.clone()]), |_| Default::default(), Default::default());
+        assert!(matches!(verdict, Verdict::Differs { total: 2, .. }), "{verdict:?}");
+        w.buffers[pool].bytes = vec![0; 32 * 48 - 1].into();
+        assert!(water_generate(&mut w).is_none());
+    }
+
+    #[test]
+    fn water_emission_opens_the_ramps_and_initializes_the_append_list() {
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.constants = vec![(2, vec![3])];
+        w.tables = (0..2).map(|slot| Table { slot, address: 0, entries: vec![None; 197] }).collect();
+        let image = Kind::Image(ImageUse::of("image_sample_lz", 1, 1, false).unwrap());
+        for (slot, entry, kind) in [
+            (0, 55, Kind::Structured(2048)), (0, 116, image), (0, 194, Kind::Constants), (0, 196, Kind::Constants),
+            (1, 0, Kind::Structured(1420)), (1, 1, image), (1, 2, image), (1, 3, image),
+            (1, 4, Kind::Structured(48)), (1, 5, Kind::Structured(8)), (1, 6, Kind::Structured(4)),
+            (1, 7, Kind::Constants), (1, 8, Kind::Constants),
+        ] {
+            let uav = slot == 1 && (4..=6).contains(&entry);
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            w.tables[slot as usize].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 2048].into(), label: String::new(), image: None });
+        }
+        for tag in [0xf236748003fee96cu64, 0xeb4d9bdf03ffe128] {
+            let mut code = [0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let case = buffer_case(&code, &shape).unwrap();
+            for seed in 1..=4 {
+                place_buffer_case(&mut w, case, seed).unwrap();
+                let read = |slot: usize, entry: usize, at: usize| {
+                    let bytes = &w.buffers[w.views[w.tables[slot].entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(bytes[at..at+4].try_into().unwrap())
+                };
+                assert_eq!(w.constants[0].1[0], 0);
+                assert_eq!(read(0, 55, 0x35c), 128f32.to_bits());
+                assert_eq!(read(0, 194, 0x1a8), (1f32 / 64.).to_bits());
+                assert_eq!(read(1, 2, 0), 0x3c00_3c00);
+                assert_eq!(read(1, 4, 0), 0xaaaa_aaaa);
+                assert_eq!((read(1, 5, 0), read(1, 5, 4), read(1, 6, 0)), (u32::MAX, 0, 0));
+                assert_eq!(read(1, 8, 0), (seed as f32 * 0.05).to_bits());
+                assert_eq!(read(1, 8, 52), (-2f32).to_bits());
+            }
+            let mut missing = shape.clone();
+            missing.entries.remove(0);
+            assert_eq!(buffer_case(&code, &missing), None);
+        }
+    }
+
+    #[test]
+    fn vegetation_bounds_and_counters_cover_partial_and_full_lists() {
+        for (tag, obb) in [(0x654a0b5503fed316u64, false), (0x48b5dde903fe1b28, true)] {
+            let mut code = [0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let mut shape = Shape::default();
+            let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+            w.constants = vec![(1, vec![97])];
+            w.tables = vec![Table { slot: 0, address: 0, entries: vec![None; 6] }];
+            let strides = if obb { [80, 16, 48, 8, 4, 0] } else { [16, 24, 48, 8, 4, 0] };
+            for (i, stride) in strides.into_iter().enumerate() {
+                let kind = if i == 5 { Kind::Constants } else { Kind::Structured(stride) };
+                let uav = (2..=4).contains(&i);
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry: i as _ }, kind, uav });
+                w.tables[0].entries[i] = Some(w.views.len());
+                w.views.push(View { buffer: w.buffers.len(), kind, uav });
+                w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 128].into(), label: String::new(), image: None });
+            }
+            let case = buffer_case(&code, &shape).unwrap();
+            for (seed, count, start) in [(1, 1, 0), (2, 4, 3), (3, 8, 0), (4, 4, 2048)] {
+                place_buffer_case(&mut w, case, seed).unwrap();
+                let read = |entry: usize, at: usize| {
+                    let bytes = &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(bytes[at..at+4].try_into().unwrap())
+                };
+                assert_eq!((read(3, 0), read(3, 4)), (u32::MAX, 0));
+                assert_eq!((read(5, 12), read(4, 0)), (count, start));
+                assert_eq!(read(2, 0), 0xaaaa_aaaa);
+                if seed == 3 {
+                    for lane in 0..8 {
+                        assert_eq!(read(usize::from(obb), 16 * lane), if lane % 2 == 1 { 65535 } else { 0 });
+                    }
+                }
+            }
+            shape.entries[0].kind = Kind::Raw;
+            assert_eq!(buffer_case(&code, &shape), None);
+        }
+    }
+
+    #[test]
+    fn underwater_triangles_use_direct_and_indexed_vertices() {
+        for (tag, meshlets) in [(0x938c0b5803ff877eu64, true), (0xadd3261903ff8f09, false)] {
+            let mut code = [0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let mut shape = Shape::default();
+            let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+            w.constants = vec![(1, vec![0; 2])];
+            w.tables = vec![Table { slot: 0, address: 0, entries: vec![None; 7] }];
+            let indices = if meshlets { (2, Kind::Raw, false) } else { (0, Kind::Typed(22), false) };
+            for (entry, kind, uav) in [indices, (1, Kind::Raw, false), (3, Kind::Structured(44), true),
+                (4, Kind::Raw, true), (5, Kind::Constants, false), (6, Kind::Constants, false)] {
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav });
+                w.tables[0].entries[entry as usize] = Some(w.views.len());
+                w.views.push(View { buffer: w.buffers.len(), kind, uav });
+                w.buffers.push(Buffer { address: 0, bytes: vec![0xff; 256].into(), label: String::new(), image: None });
+            }
+            let case = buffer_case(&code, &shape).unwrap();
+            for seed in 1..=4 {
+                place_buffer_case(&mut w, case, seed).unwrap();
+                let read = |entry: usize, at: usize| {
+                    let bytes = &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(bytes[at..at+4].try_into().unwrap())
+                };
+                assert_eq!(w.constants[0].1[0], (seed + 1) / 2);
+                assert_eq!((read(4, 0), read(4, 4)), (0, 0));
+                assert_eq!(read(6, 120), (seed + 1) % 2);
+                if seed % 2 == 0 {
+                    if meshlets {
+                        assert_eq!(read(2, 28 + 2 * seed as usize), 1 << 16);
+                    } else {
+                        assert_eq!(read(0, 20), 5);
+                    }
+                }
+            }
+            shape.entries.remove(0);
+            assert_eq!(buffer_case(&code, &shape), None);
+        }
+    }
+
+    #[test]
+    fn water_jobs_place_the_count_in_the_column_loaded_by_each_pass() {
+        for (tag, job, header) in [
+            (0xf627cb2403fead8eu64, WaterJob::Glue, 5),
+            (0xd771fa3203ffd9b5, WaterJob::Glue, 5),
+            (0xc70a764203ff77c8, WaterJob::Primary, 6),
+            (0xeb021ad703febdcc, WaterJob::Secondary, 7),
+            (0x77ca2e5103fe0b8e, WaterJob::Finest, 7),
+        ] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            let glue = job == WaterJob::Glue;
+            add(if glue { 0 } else { 1 }, header, Kind::Raw, true);
+            let image = Kind::Image(ImageUse::of("image_load", 1, 15, true).unwrap());
+            if glue {
+                add(0, 6, Kind::Structured(8), true);
+                add(0, 8, image, true);
+                for entry in [9, 10, 12] { add(0, entry, Kind::Constants, false); }
+            } else {
+                add(0, 146, Kind::Constants, false);
+                add(1, if job == WaterJob::Primary { 4 } else { 3 }, image, false);
+                for entry in 11..=14 { add(1, entry, Kind::Constants, false); }
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::WaterJobs(job)));
+            if matches!(job, WaterJob::Glue | WaterJob::Secondary) {
+                let mut w = world(&native, &shape, 1);
+                let t = w.tables.iter().find(|t| t.slot == u8::from(!glue)).unwrap();
+                let index = |entry: usize| w.views[t.entries[entry].unwrap()].buffer;
+                let base = index(if glue { 12 } else { 14 });
+                let data = index(header as usize);
+                Arc::make_mut(&mut w.buffers[base].bytes)[12..16].fill(0);
+                let offset = if glue { 260 } else { 276 };
+                let bytes = Arc::make_mut(&mut w.buffers[data].bytes);
+                bytes[offset..offset+4].fill(255);
+                bytes[304+offset..308+offset].copy_from_slice(&3u32.to_le_bytes());
+                w.groups = [2, 1, 1];
+                job.place(&mut w, 0).unwrap();
+                let b = &w.buffers[data].bytes;
+                assert_eq!(b[offset..offset+4], (if glue { 256u32 } else { 4 }).to_le_bytes());
+                assert_eq!(b[304+offset..308+offset], 3u32.to_le_bytes());
+            }
+            if !glue {
+                let w = world(&native, &shape, 1);
+                let t = w.tables.iter().find(|t| t.slot == 0).unwrap();
+                let b = &w.buffers[w.views[t.entries[146].unwrap()].buffer].bytes;
+                for (i, next) in [1u32, 2, 3, 5].into_iter().enumerate() {
+                    let at = i * 128 + 8;
+                    assert_eq!(b[at..at+4], next.to_le_bytes());
+                }
+            }
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let read = |slot, entry: usize, byte: usize| {
+                    let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    let buf = &w.buffers[w.views[table.entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(buf[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(w.groups, [1; 3]);
+                if glue {
+                    assert_eq!(read(0, 12, 12), 0);
+                    assert_eq!(read(0, 5, 260), 1);
+                } else {
+                    assert_eq!(read(0, 146, 4), 5);
+                    assert_eq!(read(0, 146, 8), 5);
+                    assert_eq!(read(1, 14, 12), 0);
+                    assert_eq!(read(1, 12, 8), seed as u32);
+                    if job == WaterJob::Secondary {
+                        assert_eq!(read(1, 7, 276), seed as u32);
+                    } else {
+                        assert_eq!(read(1, 11, 288), 8);
+                    }
+                }
+            }
+            shape.entries[0].uav = false;
+            assert_eq!(buffer_case(&native.code, &shape), None);
+        }
+    }
+
+    #[test]
+    fn hair_resolve_tile_pairs_empty_and_visible_pixels() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x5bd6c3aa03febbf0u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let mut add = |entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav });
+        add(1, Kind::Structured(4), false);
+        add(14, Kind::Constants, false);
+        for entry in 2..=12 {
+            add(entry, Kind::Image(ImageUse::of("image_load", 1, 15, true).unwrap()), entry >= 4);
+        }
+        assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::HairResolve));
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let buf = |entry: usize| &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes;
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(buf(1)[12..16], 1u32.to_le_bytes());
+            assert_eq!(buf(1)[44..48], [0; 4]);
+            assert_eq!(buf(14)[8..12], 1u32.to_le_bytes());
+            assert!(buf(2).iter().all(|&x| x == 0));
+            assert_eq!(buf(3).len(), 8 * 8 * 16);
+            for (i, pixel) in buf(3).chunks_exact(16).enumerate() {
+                assert_eq!(pixel[7] == 128, (i as u64 + seed) % 3 != 0);
+            }
+        }
+        shape.entries.last_mut().unwrap().uav = false;
+        assert_eq!(buffer_case(&native.code, &shape), None);
+    }
+
+    #[test]
+    fn cascade_tile_uses_first_list_and_partial_viewport() {
+        for tag in [0xf1777a5b03ff859du64, 0x7faa860803ff3304, 0xd52ce27803fead6b] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            add(0, 60, Kind::Typed(77), true);
+            add(1, 1, Kind::Structured(8), false);
+            add(1, 4, Kind::Structured(288), false);
+            add(1, 6, Kind::Constants, false);
+            let Some(BufferCase::CascadeTile { inputs }) = buffer_case(&native.code, &shape) else { panic!() };
+            for (i, input) in inputs.into_iter().enumerate() {
+                let w = world(&native, &shape, BUFFER_CASE | (i as u64 + 1));
+                let read = |slot, entry: usize, byte: usize| {
+                    let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    let buf = &w.buffers[w.views[table.entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(buf[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(read(1, 6, 0), 0);
+                assert_eq!(read(1, 1, 0), 0);
+                assert_eq!(read(0, 60, 0), [0, 1, 0x4001, 0xffff][(input as usize - 1) % 4] << 16);
+                assert_eq!(read(1, 4, 68), 4f32.to_bits());
+                assert_eq!(read(1, 4, 80), 0.25f32.to_bits());
+            }
+            shape.entries[0].uav = false;
+            assert_eq!(buffer_case(&native.code, &shape), None);
+        }
+    }
+
+    #[test]
+    fn fire_volume_jobs_cover_a_full_cube_with_aligned_packed_stores() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&FIRE_VOLUMES.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for (entry, stride) in [(2, 72), (5, 48), (8, 12), (10, 60), (13, 2048), (17, 136), (18, 176), (25, 48), (26, 92)] {
+            let place = Place::Table { slot: 0, entry };
+            shape.entries.push(Entry { place, kind: Kind::Structured(stride), uav: false });
+            shape.scalar_reach.push((place, 65536));
+        }
+        for entry in [22, 34] {
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind: Kind::Raw, uav: entry == 34 });
+        }
+        assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::FireVolumes));
+        for seed in [1, BUFFER_CASE | 1, BUFFER_CASE | 4] {
+            let w = world(&native, &shape, seed);
+            assert_eq!(w.groups, [8, 1, 1]);
+            assert_eq!(w.constants[0].1[2], 0);
+            let buf = |entry: usize| &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+            assert_eq!(buf(18).len(), 176 * ELEMENTS as usize);
+            let offset = if seed == 1 { 0 } else { 16 * (seed & 7) as usize };
+            assert_eq!(&buf(18)[4..8], &(offset as u32 + 1).to_le_bytes());
+            assert!(buf(34)[offset..offset + 512 * 4].iter().all(|&b| b == 0xa5));
+            let start = u32::from_le_bytes(buf(10)[4..8].try_into().unwrap()) as usize;
+            assert_eq!(&buf(22)[start..], &[0, 0, 1, 0, 255, 255, 0, 0]);
+        }
+        shape.entries.last_mut().unwrap().uav = false;
+        assert_eq!(bounded_case(&native.code, &shape), None);
+    }
+
+    #[test]
+    fn fire_reduction_selects_a_linked_volume_at_both_tile_edges() {
+        for (tag, reverse) in [(0xfcf3a64103ff856cu64, true), (0xea6af8b803ff17a6, false)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            for (entry, stride) in [(11, 48), (16, 12), (19, 60), (43, 48), (108, 12)] {
+                add(0, entry, Kind::Structured(stride), entry == 108);
+            }
+            add(0, 38, Kind::Raw, false);
+            add(1, 0, Kind::Image(ImageUse::of("image_load", 1, 15, true).unwrap()), false);
+            add(1, 1, Kind::Structured(4), true);
+            add(1, 2, Kind::Constants, false);
+            for (byte, kind) in [(0, Kind::Typed(22)), (4, Kind::Raw)] {
+                let pick = Pick::Table { slot: 0, entry: 108, byte };
+                shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::FireReduce { reverse }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let read = |slot, entry: usize, byte: usize| {
+                    let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    let buf = &w.buffers[w.views[table.entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(buf[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(w.groups, [6, 1, 1]);
+                assert_eq!(read(1, 1, if reverse { 0 } else { 20 }), 0x10002);
+                assert_eq!(read(0, 43, 20), if seed >= 3 { 1 << 16 } else { 0 });
+                assert_eq!(read(0, 16, 12), 0);
+                assert_eq!(read(0, 38, 20), if seed == 4 { 0x20001 } else { 0xffff });
+                for i in 0..19*13 {
+                    let visible = seed == 2 || (seed >= 3 && matches!(i, 140 | 246));
+                    assert_eq!(read(1, 0, i*16 + 4), u32::from(visible));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decal_tiles_address_the_triangle_and_one_or_two_decals() {
+        for (tag, resolve) in [
+            (0x722f7e8603fea5fcu64, false), (0x4dd1f12c03ff3f89, false),
+            (0x8bf1b4c903fff73f, true), (0x7663f1a903ff8b6e, true),
+        ] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            for (entry, stride) in [(17, 420), (30, 8), (40, 1472), (43, 48), (108, 12)] {
+                add(0, entry, Kind::Structured(stride), entry == 108);
+            }
+            add(0, 59, Kind::Image(ImageUse::of("image_load", 1, 1, true).unwrap()), false);
+            let (params, tiles, masks, vis) = if resolve { (13, 5, 4, 3) } else { (4, 3, 2, 1) };
+            add(1, vis, Kind::Image(ImageUse::of("image_load", 1, 15, true).unwrap()), false);
+            add(1, masks, Kind::Structured(16), true);
+            add(1, tiles, Kind::Structured(4), true);
+            add(1, params, Kind::Constants, false);
+            if resolve {
+                for (entry, stride) in [(1, 416), (12, 60), (23, 2048), (24, 32)] {
+                    add(0, entry, Kind::Structured(stride), false);
+                }
+                let image = Kind::Image(ImageUse::of("image_load", 1, 15, false).unwrap());
+                add(0, 74, image, false);
+                add(1, 2, Kind::Structured(288), false);
+                for entry in 6..12 { add(1, entry, image, true); }
+                let pick = Pick::Table { slot: 0, entry: 24, byte: 0 };
+                shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind: image, uav: false });
+            }
+            for (byte, kind) in [(0, Kind::Typed(22)), (4, Kind::Raw)] {
+                let pick = Pick::Table { slot: 0, entry: 108, byte };
+                shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::DecalTile { resolve }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let word = |slot, entry: usize, byte: usize| {
+                    let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    let b = &w.buffers[w.views[table.entries[entry].unwrap()].buffer];
+                    u32::from_le_bytes(b.bytes[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(word(1, tiles as usize, 0), 0);
+                assert_eq!(word(1, vis as usize, 20), u32::from(resolve || seed != 1));
+                assert_eq!(word(0, 40, 456), 2);
+                assert_eq!(f32::from_bits(word(0, 17, 24)), if seed + u64::from(resolve) == 3 { -1. } else { 1. });
+                if resolve {
+                    assert_eq!(word(1, 4, 8), if seed == 4 { 2 } else { 0 });
+                    assert_eq!(word(0, 17, 0xb0), 0x3c00);
+                    assert_eq!(word(1, 11, 0), 0.25f32.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_denoisers_get_distinct_tiles_and_both_filter_paths() {
+        for (tag, packed) in [(0x09efe03403ff73d9u64, false), (0x1979253603fe9dc2, true)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            let image = |uint| Kind::Image(ImageUse::of("image_load", 1, 1, uint).unwrap());
+            add(0, 24, Kind::Structured(2048), false);
+            add(0, 110, image(false), false);
+            add(0, 146, image(false), false);
+            add(0, 178, Kind::Constants, false);
+            add(1, 0, Kind::Structured(288), false);
+            for i in 1..=7 { add(1, i, image(true), false); }
+            add(1, 8, Kind::Structured(12), true);
+            add(1, 9, image(false), true);
+            add(1, 10, Kind::Constants, false);
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::ShadowDenoise { packed }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let word = |slot, entry: usize, byte: usize| {
+                    let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                    let b = &w.buffers[w.views[table.entries[entry].unwrap()].buffer];
+                    u32::from_le_bytes(b.bytes[byte..byte+4].try_into().unwrap())
+                };
+                assert_eq!(w.groups, [1; 3]);
+                assert_eq!(word(0, 178, 0x88), u32::from(packed));
+                assert_eq!(word(1, 8, 12), 1);
+                assert_eq!([word(1, 6, 0), word(1, 6, 4)], [256, 257]);
+                assert_eq!(word(1, 5, 0), [0, 1, 7, 12][seed as usize - 1]);
+                assert_eq!(word(1, 9, 0), 1f32.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn histogram_means_read_a_valid_range_and_the_full_population() {
+        for (tag, weighted) in [(0xcd584aac03fe17afu64, false), (0xd033acec03fe55b0, true)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for entry in [0, 2, 3, 4, 5, 1] {
+                let kind = match entry {
+                    5 => Kind::Constants,
+                    1 | 3 => Kind::Typed(22),
+                    2 => Kind::Typed(77),
+                    _ => Kind::Image(ImageUse::of("image_load", 1, 7, false).unwrap()),
+                };
+                if entry == 1 {
+                    if !weighted { break; }
+                    assert_eq!(buffer_case(&native.code, &shape), None);
+                }
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: (1..=4).contains(&entry) });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::HistogramMean { weighted }));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                assert_eq!(w.groups, [1; 3]);
+                let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let get = |i: usize| &w.buffers[w.views[t.entries[i].unwrap()].buffer];
+                let word = |i, n: usize| u32::from_le_bytes(get(i).bytes[n * 4..n * 4 + 4].try_into().unwrap());
+                let (lo, hi) = (f32::from_bits(word(0, 1)), f32::from_bits(word(0, 2)));
+                assert!(lo > 0.0 && hi > lo);
+                assert_eq!(get(4).bytes.len(), 16);
+                let mut total = 0;
+                for i in 0..256 {
+                    let count = word(3, i);
+                    assert!(count > 0);
+                    if weighted { assert!((1..=count * 16384).contains(&word(1, i))); }
+                    total += count;
+                }
+                assert_eq!(f32::from_bits(word(5, 14)), total as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn luminance_tiles_cover_seven_bins_and_cross_the_strip_boundary() {
+        for (tag, weighted) in [(0x8c3f04ba03ff1ba5u64, true), (0x0f0375f203ffe999, false)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 4 }, kind: Kind::Structured(16), uav: false });
+            for entry in 0..=6 {
+                if !weighted && matches!(entry, 3 | 4) { continue; }
+                let kind = match entry {
+                    6 => Kind::Constants,
+                    4 | 5 => Kind::Structured(4),
+                    _ => Kind::Image(ImageUse::of("image_load", 1, 7, false).unwrap()),
+                };
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: matches!(entry, 4 | 5) });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::Luminance { weighted }));
+            assert_eq!(test_seeds(&native.code, &shape, &[1, 2, 3, 4]).len(), if weighted { 12 } else { 8 });
+            if weighted {
+                let w = world(&native, &shape, BUFFER_CASE | 7);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let image = |i: usize| w.buffers[w.views[table.entries[i].unwrap()].buffer].image.unwrap();
+                assert_eq!(w.groups, [2, 1, 1]);
+                assert_eq!((image(1).width, image(1).height), (24, 13));
+                assert_eq!((image(3).width, image(3).height), (49, 27));
+            }
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let get = |i: usize| &w.buffers[w.views[table.entries[i].unwrap()].buffer];
+                assert_eq!(w.groups, [1; 3]);
+                let image = get(1).image.unwrap();
+                assert_eq!((image.width, image.height), (16, 8 * seed as u32));
+                assert_eq!(get(1).bytes.len(), 16 * 16 * 8 * seed as usize);
+                let word = |i, j: usize| f32::from_le_bytes(get(i).bytes[4*j..4*j+4].try_into().unwrap());
+                assert_eq!((word(0, 1), word(0, 2)), (1.0, 256.0));
+                assert_eq!(word(6, 15), image.height as f32);
+                for i in 0..7 {
+                    assert_eq!(word(1, 4*i), (1 << (1 + (i + 1) % 7)) as f32);
+                }
+                assert!(get(5).bytes[..1024].iter().all(|&b| b == 0));
+                if weighted { assert!(get(4).bytes[..1024].iter().all(|&b| b == 0)); }
+            }
+        }
+    }
+
+    #[test]
+    fn graph_tiles_fit_the_half_buffers_and_start_in_block_zero() {
+        for (tag, formats, op) in [
+            (0xf5bf5d2b03fe7351u64, [69, 69, 69], GraphOp::Product),
+            (0x69cbb5a803fe97e2, [69, 69, 11], GraphOp::Vector),
+            (0xa8737b6503ff9172, [11, 11, 69], GraphOp::Broadcast),
+        ] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for entry in 0..4 {
+                let kind = if entry == 3 { Kind::Constants } else { Kind::Typed(formats[entry as usize]) };
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: entry != 3 });
+            }
+            assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::Matrix(op)));
+            let broadcast = op == GraphOp::Broadcast;
+            let seeds = test_seeds(&native.code, &shape, &[1, 2, 3, 4]);
+            assert_eq!(seeds.len(), if op == GraphOp::Vector { 12 } else { 8 });
+            if op == GraphOp::Vector {
+                for seed in 5..=8 {
+                    assert!(seeds.contains(&(BUFFER_CASE | seed)));
+                    let w = world(&native, &shape, BUFFER_CASE | seed);
+                    let bytes = |i: usize| &w.buffers[w.views[w.tables[0].entries[i].unwrap()].buffer].bytes;
+                    let args = |i: usize| u32::from_le_bytes(bytes(3)[i*4..i*4+4].try_into().unwrap());
+                    assert_eq!([args(4), args(5), args(6), args(7)], [1, 256 + 4 * (seed as u32 - 4), 8, 1]);
+                    assert!((0..3).all(|i| bytes(i).len() >= 2 * (args(5) * args(6)) as usize));
+                }
+            }
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let bytes = |i: usize| &w.buffers[w.views[w.tables[0].entries[i].unwrap()].buffer].bytes;
+                let args = |i: usize| u32::from_le_bytes(bytes(3)[i*4..i*4+4].try_into().unwrap());
+                let side = seed as u32 * 8;
+                assert_eq!(w.groups, [1, 1, 1]);
+                assert_eq!([args(0), args(1), args(2), args(7)], [0; 4]);
+                assert_eq!([args(3), args(4), args(5), args(6)],
+                    if broadcast { [side, 4, 1, 0] } else { [0, side, side, side] });
+                for (i, format) in formats.iter().enumerate() {
+                    let count = if broadcast { [side, 4 * side, 16 * side][i] }
+                        else if *format == 11 { side } else { side * side };
+                    assert!(bytes(i).len() >= 2 * count as usize);
+                    assert_ne!(bytes(i)[0..2], bytes(i)[2..4]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heap_lists_address_free_footers_and_live_headers() {
+        for (id, trail) in [(0x56fc029903ffa96cu64, false), (0xa2d5514803ff49a3, true)] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&id.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let params = if trail { 6 } else { 5 };
+            for entry in 0..=params {
+                let kind = match entry {
+                    0 | 1 => Kind::Structured(4),
+                    4 if trail => Kind::Structured(200),
+                    _ if entry == params => Kind::Constants,
+                    _ => Kind::Raw,
+                };
+                shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: entry != params });
+            }
+            let seeds = test_seeds(&native.code, &shape, &[1, 2, 3, 4]);
+            assert_eq!(seeds.len(), 8);
+            for (&seed, units) in seeds.iter().zip([4, 4, 4, 4, 4, 16, 64, 84]) {
+                let w = world(&native, &shape, seed);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let read = |entry: usize, byte: usize| {
+                    let bytes = &w.buffers[w.views[table.entries[entry].unwrap()].buffer].bytes;
+                    u32::from_le_bytes(bytes[byte..byte + 4].try_into().unwrap())
+                };
+                assert_eq!(read(0, 0), 4032);
+                assert_eq!(read(1, 0), 8240);
+                let free = read(2, 4032);
+                assert_eq!(free, if seed <= 4 { 2 } else { units + 4 });
+                assert_eq!(read(2, 4032 - (free as usize + 1) * 16), free);
+                assert_eq!(read(2, 8240), units | 0x8000_0000);
+                assert_eq!(read(2, 8256 + units as usize * 16), read(2, 8240));
+            }
+        }
+    }
+
+    #[test]
+    fn classification_lists_pad_partial_blocks_and_scan_from_the_correct_end() {
+        for (id, counter, reverse) in [
+            (0x86f1115003ffef8au64, 0, true), (0x42ac692f03ff0793, 0, false),
+            (0x58ebeb5603fee326, 1, false), (0xabbede3e03fe2b48, 1, true),
+        ] {
+            let mut native = table_program(&[], &[], &[]);
+            let mut code = vec![0u8; 24];
+            code[16..].copy_from_slice(&id.to_le_bytes());
+            native.code = code.into();
+            let mut shape = Shape::default();
+            for (entry, kind) in [(counter, Kind::Raw), (1 - counter, Kind::Structured(4)), (2, Kind::Constants)] {
+                if entry != 2 || reverse {
+                    shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: entry != 2 });
+                }
+            }
+            let seeds = test_seeds(&native.code, &shape, &[1, 2, 3, 4]);
+            assert_eq!(seeds.len(), 8);
+            for (&seed, count) in seeds.iter().zip([0, 1, 127, 256, 1024, 1024, 1024, 2048]) {
+                let w = world(&native, &shape, seed);
+                assert_eq!(w.groups, [1; 3]);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let buf = |entry: u32| &w.buffers[w.views[table.entries[entry as usize].unwrap()].buffer].bytes;
+                let read = |entry, byte: usize| u32::from_le_bytes(buf(entry)[byte..byte + 4].try_into().unwrap()) as usize;
+                assert_eq!(read(counter, if reverse { 32 } else { 0 }), count);
+                let capacity = buf(1 - counter).len() / 4;
+                assert_eq!(capacity, count.max(1024));
+                if reverse { assert_eq!(read(2, 8) * read(2, 12), capacity); }
+                let item = |i| read(1 - counter, 4 * if reverse { capacity - 1 - i } else { i });
+                assert!((count..capacity).all(|i| item(i) == u32::MAX as usize));
+                if seed == BUFFER_CASE + 2 { assert_eq!(item(65), 65); }
+                if seed == BUFFER_CASE + 4 { assert_eq!(item(1029), 1029); }
+            }
+            shape.entries.remove(0);
+            assert!(bounded_case(&native.code, &shape).is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_decode_counts_texels_instead_of_channels() {
+        let mut native = table_program(&[], &[], &[]);
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x3457b44f03ff11ecu64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let mut input = ImageUse::of("image_load", 1, 1, false).unwrap();
+        input.integers = true;
+        let output = ImageUse::of("image_store", 1, 1, false).unwrap();
+        for (entry, kind) in [(0, Kind::Image(input)), (1, Kind::Image(output)), (2, Kind::Constants)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: entry != 2 });
+        }
+        assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::SparseDecode));
+        assert_eq!(&*test_seeds(&native.code, &shape, &[4]), &[4]);
+        for seed in 1..=4 {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let table = w.tables.iter().find(|t| t.slot == 0).unwrap();
+            let src = &w.buffers[w.views[table.entries[0].unwrap()].buffer];
+            let image = src.image.unwrap();
+            let stride = match image.format { 20 => 4, 75 => 16, _ => panic!("unexpected uint image") };
+            let read = |i: usize| u32::from_le_bytes(src.bytes[i..i + 4].try_into().unwrap());
+            let count = (seed as u32).min(image.width - 1);
+            assert_eq!(read(0), count);
+            for i in 0..count {
+                let x = read((i + 1) as usize * stride);
+                assert_eq!((x >> 22, (x >> 12) & 1023, x & 4095), (i, 3 - i, (i + 1) * 900));
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_instance_inputs_are_limited_to_traced_seeds() {
+        let mut code = [0; 24];
+        let shape = Shape::default();
+        for id in [0xa850f5ab03fffbb0u64, 0x29aed52203ff8ba6, 0x67893dc003feb973] {
+            code[16..].copy_from_slice(&id.to_le_bytes());
+            assert!(fixed_instance_inputs(&code, &shape, 16));
+            assert!(!fixed_instance_inputs(&code, &shape, 17));
+            assert!(!fixed_instance_inputs(&code, &shape, BUFFER_CASE | 1));
+        }
+    }
+
+    #[test]
+    fn instance_batches_keep_records_masks_and_output_counters_separate() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.tables = vec![
+            Table { slot: 0, address: 0, entries: vec![None; 186] },
+            Table { slot: 1, address: 0, entries: vec![None] },
+        ];
+        w.constants = vec![(2, vec![91])];
+        let mut shape = Shape::default();
+        for (slot, entry, kind, uav) in [(0, 86, Kind::Raw, false), (0, 185, Kind::Raw, true), (1, 0, Kind::Structured(4), false)] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            w.tables[slot as usize].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xff; 4096].into(), label: String::new(), image: None });
+        }
+        for (id, mask, start) in [(0x42938f3d03fed5d0u64, u32::MAX, 0), (0xad6b385d03fedb0a, 0, 0), (0xa128652703ff1535, 0, 1)] {
+            let mut code = [0u8; 24];
+            code[16..].copy_from_slice(&id.to_le_bytes());
+            let case = buffer_case(&code, &shape).unwrap();
+            for seed in [1, 4, BUFFER_CASE | 1, BUFFER_CASE | 4] {
+                assert!(fixed_instance_inputs(&code, &shape, seed));
+            }
+            assert!(!fixed_instance_inputs(&code, &shape, 5));
+            assert!(!fixed_instance_inputs(&code, &Shape::default(), 1));
+            place_buffer_case(&mut w, case, 4).unwrap();
+            let buf = |slot: usize, entry: usize| &w.buffers[w.views[w.tables[slot].entries[entry].unwrap()].buffer].bytes;
+            let word = |i: usize| u32::from_le_bytes(buf(0, 86)[i..i + 4].try_into().unwrap());
+            assert_eq!((w.groups, w.constants[0].1[0]), ([1; 3], 0));
+            assert_eq!(&buf(1, 0)[..4], &[0; 4]);
+            assert_eq!((word(60), word(64)), (0, 4));
+            assert_eq!(word(word(48) as usize), mask);
+            assert_eq!(word(word(8) as usize + 120), start);
+            assert_eq!(word(word(44) as usize + 3 * 64), 1f32.to_bits());
+            assert!(buf(0, 185)[..784].iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    fn terrain_random_stream_keeps_both_meshlets_in_bounds() {
+        let mut stream = vec![0xff; 2048];
+        // Three initialized vertices in the first group, 128 in the second.
+        stream[12] = 0x80;
+        let mut first = 224;
+        terrain_stream(&mut stream, &mut first).unwrap();
+        assert_eq!(first, 0);
+        let word = |at: usize| u32::from_le_bytes(stream[at..at+4].try_into().unwrap());
+        assert_eq!(word(0), 2);
+        let base = 12 + 16 * word(0) as usize;
+        for group in 0..2 {
+            let count = word(12 + 16 * group);
+            let offsets = word(16 + 16 * group);
+            let vertices = (count & 127) + 1;
+            assert_eq!(vertices, [3, 128][group]);
+            assert_eq!(count >> 7, 127);
+            assert_eq!(offsets & 65535, 128 * group as u32);
+            assert_eq!(offsets >> 16, 128 * group as u32);
+            for i in 0..128 {
+                let tri = word(base + 4 * ((offsets >> 16) as usize + i));
+                assert_eq!(tri >> 21, 2047);
+                for shift in [0, 7, 14] {
+                    let v = (tri >> shift) & 127;
+                    assert!(v < vertices);
+                    let at = base + word(4) as usize * 4 + 2 * ((offsets & 65535) + v) as usize;
+                    assert_eq!(&stream[at..at+2], &[255, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn floating_vegetation_meshlets_require_the_padded_scene_stride() {
+        for (tag, params, counter) in [(0x03009f1703fe7794u64, 53, 236), (0x7f764dc703ffef5c, 55, 187)] {
+            let mut code = [0; 24];
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let mut shape = Shape::default();
+            for (slot, entry, kind, uav) in [
+                (1, 2, Kind::Raw, false),
+                (0, params, Kind::Structured(2048), false),
+                (0, counter - 1, Kind::Typed(77), true),
+                (0, counter, Kind::Structured(4), true),
+            ] {
+                shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            }
+            assert_eq!(bounded_case(&code, &shape), Some(BufferCase::Terrain {
+                mesh: 2, params: params as usize, counter: counter as usize,
+            }));
+            assert_eq!(test_seeds(&code, &shape, &[1, 2, 3, 4]).len(), 12);
+            shape.entries[1].kind = Kind::Structured(2044);
+            assert_eq!(bounded_case(&code, &shape), None);
+        }
+    }
+
+    #[test]
+    fn terrain_triangle_indexes_initialized_vertices_and_a_live_bin() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x9389ec5f03ffb7c5u64.to_le_bytes());
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.tables = vec![
+            Table { slot: 0, address: 0, entries: vec![None; 237] },
+            Table { slot: 1, address: 0, entries: vec![None; 3] },
+        ];
+        w.constants = vec![(4, vec![u32::MAX; 3])];
+        w.views.clear();
+        w.buffers.clear();
+        for (slot, entry, kind, uav) in [
+            (1, 2, Kind::Raw, false), (0, 48, Kind::Structured(2044), false),
+            (0, 235, Kind::Typed(77), true), (0, 236, Kind::Structured(4), true),
+        ] {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            w.tables[slot as usize].entries[entry as usize] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xff; 2048].into(), label: String::new(), image: None });
+        }
+        let case = buffer_case(&code, &shape).unwrap();
+        assert_eq!(test_seeds(&code, &shape, &[1, 2, 3, 4]).len(), 12);
+        for seed in 1..=8 {
+            place_buffer_case(&mut w, case, seed).unwrap();
+            let stream = &w.buffers[0].bytes;
+            let word = |i: usize| u32::from_le_bytes(stream[i..i + 4].try_into().unwrap());
+            let tri = word(12 + 16 * word(0) as usize);
+            assert_eq!(word(12) & 127, 127);
+            if seed > 4 { assert_eq!(tri >> 14, 127); }
+            for index in [0, 7, 14].map(|shift| (tri >> shift) & 127) {
+                let at = 32 + index as usize * 2;
+                assert_eq!(u16::from_le_bytes(stream[at..at + 2].try_into().unwrap()), index as u16);
+            }
+            assert_eq!(w.constants[0].1[0] & 255, 0);
+            assert_eq!(w.groups, [1; 3]);
+            assert!(w.buffers[3].bytes.iter().all(|&x| x == 0));
+        }
+        // The cascade layout has only one root SRV before its constants.
+        w.constants[0].0 = 3;
+        w.constants[0].1[1] = u32::MAX;
+        place_buffer_case(&mut w, case, 0).unwrap();
+        assert_eq!(w.constants[0].1[1], 0);
+        place_buffer_case(&mut w, case, 1).unwrap();
+        assert_eq!(w.constants[0].1[0], (6 << 14) | (6 << 20) | (6 << 26));
+        shape.entries.pop();
+        assert!(buffer_case(&code, &shape).is_none());
+    }
+
+    #[test]
+    fn varied_lds_probes_distinguish_unwritten_vertices() {
+        let mut a = [0; 48];
+        let mut b = [0; 48];
+        for lds in LDS_FILLS {
+            let how = How { lds, varied_lds: true, ..How::default() };
+            how.initialize_lds(&mut a);
+            how.initialize_lds(&mut b);
+            assert_eq!(a, b);
+            assert_ne!(&a[..16], &a[16..32]);
+            assert_ne!(&a[..16], &a[32..]);
+            assert!(a.chunks_exact(4).all(|d| f32::from_le_bytes(d.try_into().unwrap()).abs() <= 1.));
+            How { lds, ..How::default() }.initialize_lds(&mut a);
+            assert_eq!(a, [lds; 48]);
+        }
+    }
+
+    #[test]
+    fn relocation_moves_nonoverlapping_payloads_across_the_copy_loop_boundary() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0xfe559d9203ffa5c1u64.to_le_bytes());
+        let mut shape = Shape::default();
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        w.tables.clear();
+        w.views.clear();
+        w.buffers.clear();
+        w.tables.push(Table { slot: 1, address: 0, entries: (0..6).map(Some).collect() });
+        let kinds = [Kind::Raw, Kind::Raw, Kind::Structured(200), Kind::Structured(8), Kind::Raw, Kind::Constants];
+        for (buffer, kind) in kinds.into_iter().enumerate() {
+            let uav = buffer != 5;
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry: buffer as _ }, kind, uav });
+            w.views.push(View { buffer, kind, uav });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0; 16384].into(), label: String::new(), image: None });
+        }
+        let case = buffer_case(&code, &shape).unwrap();
+        for seed in 1..=4 {
+            place_buffer_case(&mut w, case, seed).unwrap();
+            assert_eq!(w.groups, [1, 1, 1]);
+            let word = |b: usize, at: usize| u32::from_le_bytes(w.buffers[b].bytes[at..at + 4].try_into().unwrap());
+            let (src, dst) = (word(3, 0) as usize, word(3, 4) as usize);
+            let header = word(5, 20) as usize;
+            let record = word(0, src - header);
+            let bytes = ((record & 0xffffff) << word(5, 12)) as usize;
+            assert_eq!(bytes > 64 * 16, seed == 4);
+            assert!(dst + bytes < src - header);
+            assert_eq!(word(0, src + bytes), record);
+            assert_eq!(word(0, dst - header), record & 0xffffff);
+        }
+    }
+
+    #[test]
+    fn allocation_footer_offsets_point_back_to_the_same_header() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x5bde80a003ff8b9du64.to_le_bytes());
+        let mut shape = Shape::default();
+        for (entry, kind, uav) in [(0, Kind::Raw, true), (1, Kind::Constants, false)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav });
+        }
+        let case = buffer_case(&code, &shape).unwrap();
+        let batch = [1, 2, BUFFER_CASE | 1, BUFFER_CASE | 2];
+        assert_eq!(&*test_seeds(&code, &shape, &[1, 2]), &batch);
+        assert_eq!(&*test_seeds(&code, &shape, &batch), &batch);
+        assert_eq!(&*test_seeds(&code, &shape, &[2]), &[2]);
+        for seed in 1..=4 {
+            let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), seed);
+            w.tables.clear();
+            w.views.clear();
+            w.buffers.clear();
+            w.tables.push(Table { slot: 0, address: 0, entries: vec![Some(0), Some(1)] });
+            for (buffer, kind) in [Kind::Raw, Kind::Constants].into_iter().enumerate() {
+                w.views.push(View { buffer, kind, uav: buffer == 0 });
+                w.buffers.push(Buffer { address: 0, bytes: vec![0; 1024].into(), label: String::new(), image: None });
+            }
+            place_buffer_case(&mut w, case, seed as u32).unwrap();
+            let word = |b: usize, at: usize| u32::from_le_bytes(w.buffers[b].bytes[at..at + 4].try_into().unwrap());
+            let footer = word(1, 28);
+            let record = word(0, footer as usize);
+            assert_eq!(footer - word(1, 20) - ((record & 0xffffff) << word(1, 12)), 256);
+            assert_ne!(record, word(0, 256));
+        }
+    }
+
+    #[test]
+    fn lightning_updates_a_single_cube_record_once() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 1;
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x6e3aed0c03fe77d1u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        shape.entries.push(Entry { place: Place::Table { slot: 1, entry: 0 }, kind: Kind::Structured(12), uav: true });
+        assert!(!ambient_lightning(&native.code, &shape));
+        shape.entries.push(Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Constants, uav: false });
+        shape.reach = vec![(0, 19), (1, 2)];
+        assert_eq!(world(&native, &shape, 1).groups, [1, 1, 1]);
+        shape.entries[0].kind = Kind::Structured(16);
+        assert_eq!(world(&native, &shape, 1).groups, [2, 1, 1]);
+    }
+
+    #[test]
+    fn screen_ray_tiles_require_the_header_and_both_inputs_and_preserve_plain_seeds() {
+        let mut shape = Shape::default();
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x3c43725603fe81ebu64.to_le_bytes());
+        for (slot, entry, kind) in [(0, 129, Kind::Constants), (1, 0, Kind::Typed(22))] {
+            assert_eq!(ray_layout(&code, &shape), None);
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav: false });
+        }
+        assert_eq!(ray_layout(&code, &shape), Some(RayTile::Bin));
+        let mut alpha = code;
+        alpha[16..].copy_from_slice(&ALPHA_SSR_PREPASS.to_le_bytes());
+        let cases = [1, 2, LIGHTING_TILE | 1, LIGHTING_TILE | 2, LIGHTING_TILE | 13];
+        assert_eq!(&*test_seeds(&alpha, &shape, &[1, 2]), &cases);
+        assert_eq!(&*test_seeds(&alpha, &shape, &cases), &cases);
+        assert_eq!(&*test_seeds(&alpha, &shape, &[1]), &[1]);
+        for (tag, extra) in [(OPAQUE_SSR_PREPASS, &[6, 21][..]), (WATER_PREPASS, &[34][..]), (WATER_SSR_PREPASS, &[114][..])] {
+            let mut pass = code;
+            pass[16..].copy_from_slice(&tag.to_le_bytes());
+            let mut expected = cases[..4].to_vec();
+            expected.extend(extra.iter().map(|&n| LIGHTING_TILE | n));
+            assert_eq!(&*test_seeds(&pass, &shape, &[1, 2]), &expected);
+            assert_eq!(&*test_seeds(&pass, &shape, &expected), &expected);
+        }
+        let batch = [1, 2, LIGHTING_TILE | 1, LIGHTING_TILE | 2];
+        assert_eq!(&*test_seeds(&code, &shape, &[1, 2]), &batch);
+        assert_eq!(&*test_seeds(&code, &shape, &batch), &batch);
+        assert_eq!(&*test_seeds(&code, &shape, &[1]), &[1]);
+        code[16] ^= 1;
+        assert_eq!(&*test_seeds(&code, &shape, &[1, 2]), &[1, 2]);
+    }
+
+    #[test]
+    fn voxel_resolve_keeps_all_four_corners_and_hit_weights_on_shadow_view_retry() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0xc18cc70f03ff8df5u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        let image = |dim| ImageUse::of("image_sample_c_lz", dim, 1, false).unwrap();
+        let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+        add(0, 30, Kind::Structured(512), false);
+        add(0, 129, Kind::Constants, false);
+        add(0, 1, Kind::Image(image(1).and(image(5)).unwrap()), false);
+        add(1, 2, Kind::Typed(22), false);
+        add(1, 3, Kind::Typed(22), false);
+        add(1, 7, Kind::Image(ImageUse::of("image_load", 1, 1, true).unwrap()), false);
+        add(1, 10, Kind::Image(ImageUse::of("image_store", 1, 15, false).unwrap()), true);
+        for (i, corner) in [0, 14, 224, 238].into_iter().enumerate() {
+            let seed = LIGHTING_TILE | (i as u64 + 1);
+            let w = world(&native, &shape, seed);
+            let alt = world(&native, &shape, seed | OTHER_SHADOW_VIEW);
+            assert_eq!(alt.seed, seed | OTHER_SHADOW_VIEW);
+            assert_eq!(alt.groups, [8, 1, 1]);
+            let index = |slot: usize, entry: usize| w.views[w.tables[slot].entries[entry].unwrap()].buffer;
+            let shadow = index(0, 1);
+            assert_ne!(w.buffers[shadow].image.unwrap().ty, alt.buffers[shadow].image.unwrap().ty);
+            for entry in [2, 3, 7, 10] {
+                let k = index(1, entry);
+                assert_eq!(w.buffers[k], alt.buffers[k]);
+            }
+            let hits = &alt.buffers[index(1, 3)].bytes;
+            assert_eq!(hits.len(), 256 * 8);
+            assert!(hits.chunks_exact(8).all(|hit| hit[7] == 255));
+            let tags = &alt.buffers[index(1, 7)].bytes;
+            assert_eq!(tags.len(), 256 * 4);
+            for (j, tag) in tags.chunks_exact(4).enumerate() {
+                let live = [corner, corner + 1, corner + 16, corner + 17].contains(&j);
+                assert_eq!(tag, if live { 0x80000000u32 } else { u32::MAX }.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn final_gather_keeps_random_inputs_and_covers_both_tile_lists() {
+        let mut shape = Shape::default();
+        for (entry, kind) in [(1, Kind::Typed(22)), (3, Kind::Structured(288)), (18, Kind::Constants)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: false });
+        }
+        let batch = [1, 2, 3, LIGHTING_TILE | 1, LIGHTING_TILE | 2, LIGHTING_TILE | 3];
+        assert_eq!(&*test_seeds(&[], &shape, &[3]), &[3]);
+        assert_eq!(&*test_seeds(&[], &shape, &[1, 2, 3]), &batch);
+        assert_eq!(&*test_seeds(&[], &shape, &batch), &batch);
+        for (seed, a, b) in [(1, 0x24, 0x30), (2, 0x34, 0x48)] {
+            let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), seed);
+            let first = w.buffers.len();
+            let mut table = Table { slot: 1, address: 0, entries: vec![None; 19] };
+            for (entry, kind) in [(1, Kind::Typed(22)), (3, Kind::Structured(288)), (18, Kind::Constants)] {
+                table.entries[entry] = Some(w.views.len());
+                w.views.push(View { buffer: w.buffers.len(), kind, uav: false });
+                w.buffers.push(Buffer { address: 0, bytes: vec![7; 512].into(), label: String::new(), image: None });
+            }
+            w.tables.push(table);
+            let mut code = [0; 80];
+            assert_eq!(gather_tile(&code, &mut w), None);
+            code[a..a + 8].copy_from_slice(&0xfa00_0240_f408_0e2au64.to_le_bytes());
+            code[b..b + 8].copy_from_slice(&0xfa00_01f4_f424_159cu64.to_le_bytes());
+            gather_tile(&code, &mut w).unwrap();
+            assert_eq!(&w.buffers[first].bytes[..9], &[0, 0, 0, 0, 0, 0, 0, 0, 7]);
+            let pass = &w.buffers[first + 2].bytes;
+            assert_eq!(&w.buffers[first + 1].bytes[68..76], &pass[16..24]);
+            assert_eq!(&pass[504..508], &((seed & 1) as u32).to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn fire_tiles_are_added_once_and_single_seeds_replay_alone() {
+        let shape = Shape::default();
+        let mut code = [0; 24];
+        assert_eq!(&*test_seeds(&code, &shape, &[1, 2]), &[1, 2]);
+        for id in [0x2cdab3af03ff2591u64, 0x3ae1984f03ffd12a] {
+            code[16..].copy_from_slice(&id.to_le_bytes());
+            let [a, b] = FIRE_TILES;
+            assert_eq!(&*test_seeds(&code, &shape, &[1, 2]), &[1, 2, a, b]);
+            assert_eq!(&*test_seeds(&code, &shape, &[1, a]), &[1, a, b]);
+            assert_eq!(&*test_seeds(&code, &shape, &[a]), &[a]);
+        }
+    }
+
+    #[test]
+    fn fire_nodes_leave_the_texture_index_at_the_front_of_the_raw_view() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let mut table = Table { slot: 0, address: 0, entries: vec![None; 87] };
+        let first = w.buffers.len();
+        for (entry, kind) in [(34, Kind::Structured(12)), (45, Kind::Structured(60)), (86, Kind::Raw)] {
+            table.entries[entry] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav: false });
+            w.buffers.push(Buffer { address: 0, bytes: vec![7; 120].into(), label: String::new(), image: None });
+        }
+        w.tables.push(table);
+        let mut code = vec![0u8; 0x974];
+        assert_eq!(fire_list(&code, &mut w), None);
+        for (at, op) in [(0x710, 0xbe9e_03ffu32), (0x714, 0xffff), (0x81c, 0x9389_ff1c), (0x820, 0x0010_0010),
+                         (0x96c, 0x9388_ff1c), (0x970, 0x0010_0010)] {
+            code[at..at + 4].copy_from_slice(&op.to_le_bytes());
+        }
+        let mut mesh = w.clone();
+        seed_fire_list(&mut mesh, true).unwrap();
+        let header = &mesh.buffers[first + 1].bytes;
+        let raw = &mesh.buffers[first + 2].bytes;
+        assert_eq!(&header[12..16], &120u32.to_le_bytes());
+        assert_eq!(header[52], 6);
+        let start = 120 + (4 << 16);
+        assert_eq!(&header[4..8], &(start as u32).to_le_bytes());
+        assert_eq!(&raw[..120], &[7; 120]);
+        assert!(raw[120..start].iter().all(|&x| x == 0));
+        assert_eq!(&raw[start..], &[0, 0, 1, 0, 255, 255, 0, 0]);
+
+        let mut indirect = w.clone();
+        indirect.seed = MESH_TRIANGLE + 1;
+        indirect.heap = vec![None, Some(indirect.views.len())];
+        indirect.views.push(View { buffer: first + 3, kind: Kind::Raw, uav: false });
+        indirect.buffers.push(Buffer { address: 0, bytes: vec![7; 8].into(), label: String::new(), image: None });
+        Arc::make_mut(&mut indirect.buffers[first + 2].bytes)[..4].copy_from_slice(&1u32.to_le_bytes());
+        seed_fire_list(&mut indirect, true).unwrap();
+        let header = &indirect.buffers[first + 1].bytes;
+        assert_eq!(&header[8..12], &((start + 8) as u32).to_le_bytes());
+        assert_eq!(header[52], 7);
+        assert_eq!(&header[56..60], &1u32.to_le_bytes());
+        assert_eq!(&indirect.buffers[first + 2].bytes[start + 8..], &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&indirect.buffers[first + 3].bytes[..], &[0, 0, 0, 0, 7, 7, 7, 7]);
+
+        fire_list(&code, &mut w).unwrap();
+        assert!(w.buffers[first].bytes.chunks_exact(12).all(|r| r[..4] == [0; 4]));
+        assert_eq!(&w.buffers[first + 1].bytes[4..8], &112u32.to_le_bytes());
+        let raw = &w.buffers[first + 2].bytes;
+        assert_eq!(&raw[..112], &[7; 112]);
+        assert_eq!(&raw[112..], &[0, 0, 1, 0, 255, 255, 0, 0]);
+    }
+
+    #[test]
+    fn alpha_fire_uses_the_flat_list_head_and_its_own_bindings() {
+        let mut code = vec![0u8; 12784];
+        code[16..24].copy_from_slice(&0x5472bc0603fea7c2u64.to_le_bytes());
+        code[12780..].copy_from_slice(&0xc8be0602u32.to_le_bytes());
+        let mut shape = pixel_shape(&pixel_program(Pixel::Right));
+        shape.draw.as_mut().unwrap().pixel.as_mut().unwrap().attributes = vec![(1, 2)];
+        assert_eq!(fire_head(&code, &shape), Some(40));
+        assert_eq!(&*test_seeds(&code, &shape, &[1, 3]), &[1, 3, FIRE_QUAD]);
+        assert_eq!(&*test_seeds(&code, &shape, &[3]), &[3]);
+        code[12780] ^= 1;
+        assert_eq!(fire_head(&code, &shape), None);
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let mut table = Table { slot: 0, address: 0, entries: vec![None; 85] };
+        let first = w.buffers.len();
+        for (entry, kind) in [(32, Kind::Structured(12)), (42, Kind::Structured(60)), (84, Kind::Raw)] {
+            table.entries[entry] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind, uav: false });
+            w.buffers.push(Buffer { address: 0, bytes: vec![7; 120].into(), label: String::new(), image: None });
+        }
+        w.tables.push(table);
+        assert_eq!(seed_fire_list(&mut w, false), None);
+        let mut emissive = w.clone();
+        code[16..24].copy_from_slice(&0x09839cfa03fe293cu64.to_le_bytes());
+        fire_list(&code, &mut emissive).unwrap();
+        let header = &emissive.buffers[first + 1].bytes;
+        assert_eq!(&header[12..16], &120u32.to_le_bytes());
+        assert_eq!(header[52] & 1, 0);
+        assert_eq!(&emissive.buffers[first + 2].bytes[120 + (4 << 16)..], &[0, 0, 1, 0, 255, 255, 0, 0]);
+        place_fire_list(&mut w, false, [32, 42, 84]).unwrap();
+        assert_eq!(&w.buffers[first + 1].bytes[4..8], &112u32.to_le_bytes());
+        assert_eq!(&w.buffers[first + 2].bytes[112..], &[0, 0, 1, 0, 255, 255, 0, 0]);
+    }
+
+    #[test]
+    fn a_zero_index_follows_a_strided_read_merged_with_fixed_reads_of_the_same_table() {
+        let native = table_program(&[], &[(0, ResourceType::Srv, 4)], &[0]);
+        let fixed = Pick::Table { slot: 1, entry: 0, byte: 4 };
+        let every = Pick::Every { slot: 1, entry: 0, stride: 4, byte: 0, float: false };
+        let mut shape = Shape::default();
+        let place = Place::Table { slot: 1, entry: 0 };
+        shape.entries.push(Entry { place, kind: Kind::Structured(4), uav: false });
+        shape.entries.push(Entry { place: Place::Heap { pick: every, offset: 0 }, kind: Kind::Typed(22), uav: false });
+        shape.heap_zero = Some(every);
+        shape.join(every, fixed, |s, e| { s.entries.push(e); Ok(()) }).unwrap();
+        assert_eq!(shape.heap_zero, Some(fixed));
+        assert!(shape.can_bind_zero(fixed));
+        let w = world(&native, &shape, 1);
+        assert_eq!(w.views[w.heap[0].unwrap()].kind, Kind::Typed(22));
+        let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+        assert!(records.iter().all(|&x| x == 0));
+        shape.same.push((Pick::Table { slot: 1, entry: 1, byte: 0 }, fixed));
+        assert!(!shape.can_bind_zero(fixed));
+    }
+
+    #[test]
+    fn material_zero_follows_shared_indices_across_tables() {
+        let fixed = Pick::Table { slot: 1, entry: 7, byte: 0 };
+        let other = Pick::Table { slot: 2, entry: 0, byte: 8 };
+        let shared = Pick::Every { slot: 0, entry: 24, stride: 100, byte: 0, float: false };
+        let independent = Pick::Table { slot: 1, entry: 16, byte: 36 };
+        let texture = ImageUse { dim: 1, floats: true, integers: false, filtered: true, compare: false, atomic: 0, channels: 1, other: None };
+        let image = |pick| Entry { place: Place::Heap { pick, offset: 0 }, kind: Kind::Image(texture), uav: false };
+        let mut shape = Shape::default();
+        shape.entries = vec![image(fixed), image(other), image(independent)];
+        shape.same = vec![(shared, other), (shared, fixed), (shared, other)];
+        let add = |s: &mut Shape, e| {
+            if !s.entries.contains(&e) { s.entries.push(e); }
+            Ok(())
+        };
+        for bad in [
+            Entry { uav: true, ..image(other) },
+            Entry { place: Place::Heap { pick: other, offset: 1 }, ..image(other) },
+            Entry { kind: Kind::Image(ImageUse { dim: 5, ..texture }), ..image(other) },
+            Entry { kind: Kind::Typed(22), ..image(other) },
+        ] {
+            let mut invalid = shape.clone();
+            invalid.entries[1] = bad;
+            assert!(invalid.merge_material_texture(fixed, add).is_err());
+        }
+        shape.merge_material_texture(fixed, add).unwrap();
+        assert!(shape.shared_texture_zero(fixed));
+        assert_eq!(shape.same.len(), 2);
+        assert!(shape.same.contains(&(shared, fixed)));
+        assert!(shape.same.contains(&(other, fixed)));
+        assert_eq!(shape.entries, [image(fixed), image(independent)]);
+    }
+
+    #[test]
+    fn a_shared_material_texture_can_use_zero_only_after_its_indices_merge() {
+        let fixed = Pick::Table { slot: 1, entry: 5, byte: 0 };
+        let index = Pick::Every { slot: 1, entry: 5, stride: 4, byte: 0, float: false };
+        let other = Pick::Every { slot: 0, entry: 1, stride: 416, byte: 388, float: false };
+        let texture = ImageUse { dim: 1, floats: true, integers: false, filtered: true, compare: false, atomic: 0, channels: 1, other: None };
+        let mut shape = Shape::default();
+        shape.entries.push(Entry { place: Place::Heap { pick: index, offset: 0 }, kind: Kind::Image(texture), uav: false });
+        shape.same.push((other, index));
+        assert!(!shape.shared_texture_zero(index));
+        shape.join(index, fixed, |s, e| { s.entries.push(e); Ok(()) }).unwrap();
+        assert!(shape.shared_texture_zero(fixed));
+        shape.entries[0].uav = true;
+        assert!(!shape.shared_texture_zero(fixed));
+        shape.entries[0].uav = false;
+        shape.entries.push(Entry { place: Place::Heap { pick: other, offset: 0 }, kind: Kind::Image(texture), uav: false });
+        assert!(!shape.shared_texture_zero(fixed));
+    }
+
+    #[test]
+    fn repeated_and_fixed_read_only_indices_can_share_zero_with_an_offset() {
+        let native = table_program(&[], &[(0, ResourceType::Srv, 4)], &[0]);
+        let fixed = Pick::Table { slot: 1, entry: 0, byte: 12 };
+        let repeated = Pick::Every { slot: 1, entry: 0, stride: 4, byte: 0, float: false };
+        for pick in [fixed, repeated] {
+            let mut shape = Shape::default();
+            let place = Place::Table { slot: 1, entry: 0 };
+            shape.entries.push(Entry { place, kind: Kind::Structured(4), uav: false });
+            shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind: Kind::Typed(22), uav: false });
+            shape.words.push((Word::View { place, byte: 12 }, Class::Index));
+            assert!(shape.can_bind_zero(pick));
+            shape.heap_zero = Some(pick);
+            let w = world(&native, &shape, 1);
+            assert_eq!(w.views[w.heap[0].unwrap()].kind, Kind::Typed(22));
+            let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+            assert_eq!(&records[12..16], &[0; 4]);
+            if pick == repeated {
+                assert!(records.iter().all(|b| *b == 0));
+            }
+            let other = if pick == fixed { repeated } else { fixed };
+            shape.entries.push(Entry { place: Place::Heap { pick: other, offset: 0 }, kind: Kind::Typed(22), uav: false });
+            assert!(!shape.can_bind_zero(other));
+        }
+    }
+
+    #[test]
+    fn a_zero_index_texture_keeps_other_heap_indices_distinct() {
+        let native = table_program(&[], &[(0, ResourceType::Srv, 8)], &[0]);
+        let field = |byte| Pick::Field { slot: 1, entry: 0, byte, float: false };
+        let place = Place::Table { slot: 1, entry: 0 };
+        let mut shape = Shape::default();
+        shape.entries.push(Entry { place, kind: Kind::Structured(8), uav: false });
+        let texture = ImageUse { dim: 0, floats: true, integers: false, filtered: false, compare: false, atomic: 0, channels: 3, other: None };
+        shape.entries.push(Entry { place: Place::Heap { pick: field(0), offset: 0 }, kind: Kind::Structured(16), uav: false });
+        shape.entries.push(Entry { place: Place::Heap { pick: field(4), offset: 0 }, kind: Kind::Image(texture), uav: false });
+        shape.words.push((Word::Field { place, byte: 4 }, Class::Index));
+        shape.heap_zero = Some(field(4));
+        assert!(shape.can_bind_zero(field(4)));
+        assert!(!shape.can_bind_zero(field(0)));
+        let w = world(&native, &shape, 1);
+        assert!(matches!(w.views[w.heap[0].unwrap()].kind, Kind::Image(_)));
+        let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+        assert!(records.chunks_exact(8).all(|r| r == 1u64.to_le_bytes()));
+        shape.same.push((field(0), field(4)));
+        assert!(!shape.can_bind_zero(field(4)));
+    }
+
+    #[test]
     fn a_view_picked_from_the_heap_by_a_field_of_every_record_lies_at_the_index_the_world_sets() {
         picked_by_a_field(&[]);
     }
@@ -8533,14 +20856,66 @@ pub(crate) mod tests {
         picked_by_a_field(&where_negative(1, 1));
     }
 
+    #[test]
+    fn a_view_picked_by_one_of_two_fields_of_a_lanes_record_lies_at_the_index_the_world_sets() {
+        // v1 = dword 3 of the record where a lane's v1 is negative: a phi of the two fields.
+        let [cmp, branch, _] = where_negative(1, 1);
+        let mut between = vec![cmp, branch + 2];
+        between.extend(mubuf(BUFFER_LOAD_DWORD, 1, 0, 8, true, 12));
+        between.push(S_WAITCNT_VM0);
+        picked_by_a_field(&between);
+    }
+
     /// v1 = dword 2 of the thread's record (table entry 0), then `between`, << 5; the wave
     /// takes lane 0's (`v_readfirstlane_b32 s16, v1`) and stores to the heap view there.
     fn picked_by_a_field(between: &[u32]) {
+        picked_by_a_lane(between, false);
+    }
+
+    #[test]
+    fn a_typed_heap_index_list_can_broadcast_before_the_scalar_shift() {
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, 125));
+        code.extend([s_mov_b32(7, 0x80), S_WAITCNT_LGKM0]);
+        code.extend(mubuf(0x00, 1, 0, 8, true, 0)); // buffer_load_format_x
+        code.extend([S_WAITCNT_VM0, vop1(0x002, 16, vgpr(1)), sop2(0x1E, 16, 16, 133)]);
+        code.extend(s_load_dwordx4_at(12, 6, 16));
+        code.extend([S_WAITCNT_LGKM0, vop1(0x001, 2, 255), 0x1234_5678]);
+        code.extend(buffer_store_dword(2, 12, 0));
+        let mut native = table_program(&code, &[(0, ResourceType::Srv, 0)], &[0]);
+        native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let w = world(&native, &shape, 1);
+        let view = &w.views[w.tables[0].entries[0].unwrap()];
+        assert_eq!(view.kind, Kind::Typed(22));
+        let index = w.heap.iter().position(Option::is_some).unwrap();
+        let records = &w.buffers[view.buffer].bytes;
+        assert!(records.chunks_exact(4).all(|r| r == (index as u32).to_le_bytes()));
+        let console = run_console(&native, &w).unwrap();
+        let stored = &console.buffers[w.views[w.heap[index].unwrap()].buffer];
+        assert_eq!(stored[..4], 0x1234_5678u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_lane_relative_index_array_starts_after_its_header() {
+        assert!(!dwords_overlap(4, 8, 0, 0));
+        assert!(!dwords_overlap(0, 4, 4, 8));
+        assert!(dwords_overlap(4, 8, 0, 8));
+        assert!(dwords_overlap(0, 12, 4, 8));
+        picked_by_a_lane(&[], true);
+    }
+
+    fn picked_by_a_lane(between: &[u32], relative: bool) {
         let mut code = Vec::new();
         code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, 125));
         code.push(s_mov_b32(7, 0x80));
         code.push(S_WAITCNT_LGKM0);
-        code.extend(mubuf(BUFFER_LOAD_DWORD, 1, 0, 8, true, 8));
+        let mut load = mubuf(BUFFER_LOAD_DWORD, 1, 0, 8, !relative, 8);
+        if relative {
+            load[0] |= 1 << 12; // offen
+        }
+        code.extend(load);
         code.push(S_WAITCNT_VM0);
         code.extend(between);
         code.push(vop2(0x1A, 1, 133, 1));
@@ -8553,15 +20928,178 @@ pub(crate) mod tests {
         native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
         native.io = StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] });
         let shape = shape(&native, &translated(&native)).expect("shape");
-        let pick = Pick::Field { slot: 1, entry: 0, byte: 8, float: false };
+        let pick = if relative {
+            Pick::Every { slot: 1, entry: 0, byte: 8, stride: 4, float: false }
+        } else {
+            Pick::Field { slot: 1, entry: 0, byte: 8, float: false }
+        };
         assert!(shape.entries.contains(&Entry { place: Place::Heap { pick, offset: 0 }, kind: Kind::Raw, uav: true }), "{shape:?}");
         let w = world(&native, &shape, 1);
         let index = w.heap.iter().position(Option::is_some).expect("the pick's view") as u32;
         let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
-        assert!(records.chunks(16).all(|r| r[8..12] == index.to_le_bytes()), "every record names the view");
+        if relative {
+            assert!(records[8..].chunks_exact(4).all(|r| r == index.to_le_bytes()));
+            assert!(records[..8].chunks_exact(4).any(|r| r != index.to_le_bytes()));
+        } else {
+            assert!(records.chunks(16).all(|r| r[8..12] == index.to_le_bytes()), "every record names the view");
+        }
         let console = run_console(&native, &w).expect("console");
         let stored = &console.buffers[w.views[w.heap[index as usize].unwrap()].buffer];
         assert_eq!(stored[..4], 0x1234_5678u32.to_le_bytes());
+    }
+
+    #[test]
+    fn an_image_descriptor_the_program_only_measures_is_a_2d_image_at_the_index_the_world_sets() {
+        measured_image(false);
+    }
+
+    #[test]
+    fn a_first_lane_index_can_come_from_a_scalar_move_through_a_phi() {
+        measured_image(true);
+    }
+
+    fn measured_image(through_phi: bool) {
+        // s16 = the constants' dword at byte 4 << 5; the eight dwords of the heap's descriptor
+        // there, s[20:27], nothing reads through: its height less 1 (dword 2's bits 14 to 29)
+        // is stored.
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend(smem(S_LOAD_DWORDX4, 12, 4, 32, SGPR_NULL));
+        code.push(s_mov_b32(7, 0x80));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 17, 8, 4, SGPR_NULL));
+        code.push(S_WAITCNT_LGKM0);
+        if through_phi {
+            code.push(vop1(0x001, 1, 17));
+            code.extend(where_negative(1, 1));
+            code.push(vop1(0x002, 17, vgpr(1)));
+        }
+        code.push(sop2(0x1E, 16, 17, 133));
+        code.extend(smem(S_LOAD_DWORDX8, 20, 6, 0, 16));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend([sop2(0x27, 22, 22, 255), 16 << 16 | 14]);
+        code.push(vop1(0x001, 2, 22));
+        code.extend(buffer_store_dword(2, 12, 0));
+        let mut native = table_program(&code, &[(0, ResourceType::Cbv, 1), (8, ResourceType::Uav, 1)], &[0]);
+        native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
+        let shader = translated(&native);
+        let shape = shape(&native, &shader).expect("shape");
+        let place = Place::Heap { pick: Pick::Table { slot: 1, entry: 0, byte: 4 }, offset: 0 };
+        assert!(shape.entries.iter().any(|e| e.place == place && matches!(e.kind, Kind::Image(ImageUse { dim: 1, .. }))), "{shape:?}");
+        for seed in 1..=4 {
+            let w = world(&native, &shape, seed);
+            let index = w.heap.iter().position(Option::is_some).expect("the pick's view");
+            let constants = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+            assert_eq!(constants[4..8], (index as u32).to_le_bytes());
+            let console = run_console(&native, &w).expect("console");
+            let out = &console.buffers[w.views[w.tables[0].entries[1].unwrap()].buffer];
+            assert_eq!(out[..4], (descriptor(&w, &w.views[w.heap[index].unwrap()])[2] >> 14 & 0xFFFF).to_le_bytes(), "seed {seed}");
+        }
+        #[cfg(windows)]
+        {
+            let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let warp = [shaders::emit::host::adapter(true).expect("WARP")];
+            let seeds: Vec<u64> = (1..=4).collect();
+            let runs = reference_runs(&seeds, |seed| world(&native, &shape, seed), |w| run_console(&native, w));
+            let v = Prepared { native: native.clone(), shader, shape, runs }.verdict(&warp);
+            assert!(matches!(v, Verdict::Equal { written: 1.., .. }), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn picks_of_images_of_other_dimensions_in_the_dwords_an_index_is_read_from_keep_indices_of_their_own() {
+        overlapping_heap_views(false);
+    }
+
+    #[test]
+    fn a_fixed_buffer_and_a_dynamically_indexed_image_keep_separate_descriptors() {
+        overlapping_heap_views(true);
+    }
+
+    fn overlapping_heap_views(buffer: bool) {
+        use crate::interp::tests::{k, op};
+        // s16 = the constants' dword at byte s3 (the first lane's v0) & 0xFFFF << 5, s18 and
+        // s19 those at bytes 64 and 68 << 5; the texel at 0 of the 2D images at s16 and s18
+        // and of a 2D array or raw buffer at s19 stored at bytes 0, 4 and 8 of the raw view.
+        let mut code = vec![s_mov_b32(7, 0x80)];
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.extend(smem(S_LOAD_DWORDX4, 12, 4, 32, SGPR_NULL));
+        code.push(vop1(0x002, 3, vgpr(0)));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 17, 8, 0, 3));
+        code.extend(smem(S_BUFFER_LOAD_DWORD + 1, 18, 8, 64, SGPR_NULL));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend([sop2(0x0E, 17, 17, 255), 0xFFFF, sop2(0x1E, 16, 17, 133), sop2(0x1E, 18, 18, 133), sop2(0x1E, 19, 19, 133)]);
+        for (t, at) in [(20, 16), (28, 18), (36, 19)] {
+            code.extend(smem(if buffer && t == 36 { S_LOAD_DWORDX4 } else { S_LOAD_DWORDX8 }, t, 6, 0, at));
+        }
+        code.push(S_WAITCNT_LGKM0);
+        let o = op(shaders::gfx10::Encoding::Mimg, "image_load");
+        for r in 1..4 {
+            code.push(crate::interp::tests::vop1("v_mov_b32", r, k(0)));
+        }
+        for (vdata, t, dim) in [(4, 20, 1), (5, 28, 1), (6, 36, 5)] {
+            if buffer && t == 36 {
+                code.extend(mubuf(BUFFER_LOAD_DWORD, 6, 1, 36, false, 0));
+                continue;
+            }
+            code.extend([0xF000_0000 | o >> 7 & 1 | (o & 0x7F) << 18 | 1 << 8 | dim << 3 | 1 << 12, 1 | vdata << 8 | t / 4 << 16]);
+        }
+        code.push(S_WAITCNT_VM0);
+        for r in 4..7 {
+            code.extend(buffer_store_dword(r, 12, 4 * (u16::from(r) - 4)));
+        }
+        let mut native = table_program(&code, &[(0, ResourceType::Cbv, 1), (8, ResourceType::Uav, 1)], &[0]);
+        native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
+        native.vgprs = 16;
+        let shader = translated(&native);
+        let shape = shape(&native, &shader).expect("shape");
+        let fixed = Place::Heap { pick: Pick::Table { slot: 1, entry: 0, byte: 68 }, offset: 0 };
+        let dims: Vec<_> = shape.entries.iter().filter_map(|e| match e.kind { Kind::Image(u) => Some((e.place == fixed, u.dim, u.other)), _ => None }).collect();
+        if buffer {
+            assert_eq!(dims, [(false, 1, None)]);
+            assert!(shape.entries.iter().any(|e| e.place == fixed && e.kind == Kind::Raw));
+        } else {
+            assert_eq!(dims, [(false, 1, None), (true, 5, None)], "{shape:?}");
+        }
+        // A world whose index read at an offset worked out lands on the incompatible descriptor: refused.
+        let land = |w: &mut World| {
+            let b = w.views[w.tables[0].entries[0].unwrap()].buffer;
+            let bytes = Arc::make_mut(&mut w.buffers[b].bytes);
+            bytes.copy_within(68..72, 0);
+        };
+        let make = |seed| {
+            let mut w = world(&native, &shape, seed);
+            if seed == 5 {
+                land(&mut w);
+            }
+            w
+        };
+        for seed in 1..=4 {
+            run_console(&native, &make(seed)).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let refused = run_console(&native, &make(5)).expect_err("a 2D read from an incompatible descriptor");
+        if buffer {
+            assert!(refused.contains("image_load through a T# of resource level 0"), "{refused}");
+            let mut w = make(1);
+            let b = w.views[w.tables[0].entries[0].unwrap()].buffer;
+            Arc::make_mut(&mut w.buffers[b].bytes).copy_within(0..4, 68);
+            let refused = run_console(&native, &w).expect_err("a buffer read from an image");
+            assert!(refused.contains("buffer_load_dword through a V# of type"), "{refused}");
+        } else {
+            assert!(refused.contains("dim not its type"), "{refused}");
+        }
+        #[cfg(windows)]
+        {
+            let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let warp = [shaders::emit::host::adapter(true).expect("WARP")];
+            let seeds: Vec<u64> = (1..=5).collect();
+            let runs = reference_runs(&seeds, make, |w| run_console(&native, w));
+            let v = Prepared { native: native.clone(), shader, shape, runs }.verdict(&warp);
+            assert!(matches!(v, Verdict::Equal { seeds: 4, dropped: 1, written: 3.., .. }), "{v:?}");
+        }
     }
 
     #[test]
@@ -8696,6 +21234,46 @@ pub(crate) mod tests {
             let v = Prepared { native: native.clone(), shader, shape, runs }.verdict(&warp);
             assert!(matches!(v, Verdict::Equal { written: 2.., .. }), "{v:?}");
         }
+    }
+
+    #[test]
+    fn only_a_traced_program_can_pin_the_light_structure_selector() {
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 32, 4, 0, SGPR_NULL));
+        code.push(s_mov_b32(7, 0x80));
+        code.push(vop1(0x002, 3, vgpr(0)));
+        code.push(S_WAITCNT_LGKM0);
+        code.push(sop2(S_MUL_I32, 18, 3, 128 + 48));
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 20, 32, 8, 18));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend([sop2(0x27, 21, 20, 255), 24 << 16, sop2(0x1E, 24, 21, 133)]);
+        code.extend(s_load_dwordx4_at(12, 6, 24));
+        code.push(S_WAITCNT_LGKM0);
+        let mut native = table_program(&code, &[(0, ResourceType::Srv, 48)], &[0]);
+        native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
+        let mut shader = translated(&sum_program(false));
+        assert_eq!(shape(&native, &shader), Err("a heap index from data".to_owned()));
+        shader.root_srvs.push(shaders::emit::sites::SLOT_RTAS);
+        let shape = shape(&native, &shader).expect("shape");
+        let selector = Word::Every { slot: 1, entry: 0, stride: 48, byte: 8 };
+        assert_eq!(shape.fixed_scene, [selector]);
+        let mut w = world(&native, &shape, 1);
+        set(&mut w, &[], selector, 17);
+        pin_caps(&shape, &mut w);
+        let records = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+        assert!(records.len() >= 48 && records.chunks_exact(48).all(|r| r[8..12] == [0; 4]));
+        let original = w.tables[0].entries[0].unwrap();
+        let slot = select_heap_scene(&shape, &mut w, 1, 0).unwrap();
+        let alias = w.heap[slot as usize].unwrap();
+        assert_ne!(slot, 0);
+        assert_ne!(alias, original);
+        assert_eq!(w.views[alias], w.views[original]);
+        let slots = heap_layout(&w, 0).unwrap().view_slots;
+        assert_eq!(slots[alias], slot);
+        assert_ne!(slots[original], slot);
+        let records = &w.buffers[w.views[original].buffer].bytes;
+        assert!(records.chunks_exact(48).all(|r| r[8..12] == slot.to_le_bytes()));
     }
 
     #[test]
@@ -8954,6 +21532,493 @@ pub(crate) mod tests {
         }
     }
 
+    /// An index one way takes from a fixed dword and the other from a field of records, its
+    /// low ten bits kept (as the mesh programs' root constant's), picks one view: both hold
+    /// its index.
+    #[test]
+    fn a_view_picked_by_a_fixed_index_dword_or_a_field_of_records_lies_at_one_index() {
+        // s20 = the constants' dword 14 (byte 56), or where s3 & 63 is not 0 dword 2 of
+        // record s3 & 63 (48 bytes) of them; a store through the heap view at s20 & 0x3ff.
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(s_mov_b32(7, 0x80));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend([sop2(0x0E, 3, 3, 128 + 63), sop2(S_MUL_I32, 18, 3, 128 + 48)]);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 20, 8, 56, SGPR_NULL));
+        code.extend([S_WAITCNT_LGKM0, 0xBF06_8003, 0xBF85_0002]);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 20, 8, 8, 18));
+        code.extend([S_WAITCNT_LGKM0, sop2(0x0E, 20, 20, 255), 0x3FF, sop2(0x1E, 20, 20, 133)]);
+        code.extend(s_load_dwordx4_at(12, 6, 20));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(buffer_store_dword(2, 12, 0));
+        let mut native = table_program(&code, &[(0, ResourceType::Cbv, 1)], &[0]);
+        native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let (every, fixed) = (Pick::Every { slot: 1, entry: 0, float: false, stride: 48, byte: 8 }, Pick::Table { slot: 1, entry: 0, byte: 56 });
+        assert_eq!(shape.same, [(every, fixed)]);
+        for seed in 1..=4 {
+            let w = world(&native, &shape, seed);
+            let constants = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+            assert!(constants.chunks_exact(48).all(|r| r[8..12] == constants[56..60]), "seed {seed}");
+            assert!(run_console(&native, &w).is_ok(), "seed {seed}");
+        }
+        #[cfg(windows)]
+        {
+            let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let warp = [shaders::emit::host::adapter(true).expect("WARP")];
+            let seeds: Vec<u64> = (1..=4).collect();
+            let runs = reference_runs(&seeds, |seed| world(&native, &shape, seed), |w| run_console(&native, w));
+            let v = Prepared { native: native.clone(), shader: translated(&native), shape, runs }.verdict(&warp);
+            assert!(matches!(v, Verdict::Equal { written: 1.., .. }), "{v:?}");
+        }
+    }
+
+    /// Indices read from a view picked from the heap, loaded twice, pick views: the world puts
+    /// the one view at its index and the others' in its dwords.
+    #[test]
+    fn a_view_picked_by_an_index_in_a_view_picked_from_the_heap_lies_at_the_index_the_world_sets() {
+        // s[12:15] and s[16:19] = the heap view at the constants' dword 12 (byte 48); s21 = the
+        // one's dword 2 (byte 8), s22 = the other's dword 3; stores through the heap views there.
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, SGPR_NULL));
+        code.push(s_mov_b32(7, 0x80));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 20, 8, 48, SGPR_NULL));
+        code.extend([S_WAITCNT_LGKM0, sop2(0x1E, 20, 20, 133)]);
+        code.extend(s_load_dwordx4_at(12, 6, 20));
+        code.extend(s_load_dwordx4_at(16, 6, 20));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 21, 12, 8, SGPR_NULL));
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 22, 16, 12, SGPR_NULL));
+        code.extend([S_WAITCNT_LGKM0, sop2(0x1E, 21, 21, 133), sop2(0x1E, 22, 22, 133)]);
+        code.extend(s_load_dwordx4_at(24, 6, 21));
+        code.extend(s_load_dwordx4_at(28, 6, 22));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(buffer_store_dword(2, 24, 0));
+        code.extend(buffer_store_dword(2, 28, 0));
+        let mut native = table_program(&code, &[(0, ResourceType::Cbv, 1)], &[0]);
+        native.layout.push(RootParam { root: RootType::ResourceHeap, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 6, slot: 2 });
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] });
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let outer = Pick::Table { slot: 1, entry: 0, byte: 48 };
+        assert_eq!(shape.inner, [(0, outer, 0), (1, outer, 0)]);
+        for (entry, byte) in [(0, 8), (1, 12)] {
+            let inner = Pick::Table { slot: INNER, entry, byte };
+            assert!(shape.entries.iter().any(|e| e.place == Place::Heap { pick: inner, offset: 0 } && e.uav), "{shape:?}");
+        }
+        for seed in 1..=4 {
+            let w = world(&native, &shape, seed);
+            let dword = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            let constants = &w.buffers[w.views[w.tables[0].entries[0].unwrap()].buffer].bytes;
+            let held = w.heap[dword(constants, 48) as usize].expect("the view the constants pick");
+            assert_eq!(w.tables.iter().find(|t| t.slot == INNER).map(|t| t.entries.clone()), Some(vec![Some(held); 2]));
+            for at in [8, 12] {
+                assert!(w.views[w.heap[dword(&w.buffers[w.views[held].buffer].bytes, at) as usize].expect("a view it picks")].uav, "seed {seed}");
+            }
+            assert!(run_console(&native, &w).is_ok(), "seed {seed}");
+        }
+        #[cfg(windows)]
+        {
+            let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let warp = [shaders::emit::host::adapter(true).expect("WARP")];
+            let seeds: Vec<u64> = (1..=4).collect();
+            let runs = reference_runs(&seeds, |seed| world(&native, &shape, seed), |w| run_console(&native, w));
+            let v = Prepared { native: native.clone(), shader: translated(&native), shape, runs }.verdict(&warp);
+            assert!(matches!(v, Verdict::Equal { written: 1.., .. }), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_constant_load_past_eight_kib_has_a_backing_dword() {
+        let mut code = Vec::new();
+        code.extend(smem(S_LOAD_DWORDX4, 8, 4, 0, 125));
+        code.extend(smem(S_LOAD_DWORDX4, 12, 4, 32, 125));
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 20, 12, 0x5a20, 125));
+        code.push(S_WAITCNT_LGKM0);
+        code.push(vop1(0x001, 0, sgpr(20)));
+        code.extend(buffer_store_dword(0, 8, 0));
+        let native = table_program(&code, &[(0, ResourceType::Uav, 1), (8, ResourceType::Cbv, 0)], &[0, 8]);
+        let shape = shape(&native, &translated(&native)).expect("shape");
+        let w = world(&native, &shape, 1);
+        let v = w.tables[0].entries[1].unwrap();
+        assert_eq!(w.buffers[w.views[v].buffer].bytes.len(), 0x5a30);
+        assert!(run_console(&native, &w).is_ok());
+    }
+
+    #[test]
+    fn decoration_tables_require_the_matching_controls_and_record_layout() {
+        for (entry, controls) in [(0, 3), (1, 6)] {
+            let place = Place::Table { slot: 1, entry };
+            let control = Place::Table { slot: 1, entry: controls };
+            let mut shape = Shape::default();
+            shape.scalar_reach.push((place, u32::MAX));
+            shape.words.push((Word::View { place: control, byte: 120 }, Class::Offset));
+            shape.words.push((Word::View { place: control, byte: 124 }, Class::Count));
+            for byte in [4, 80, 96, 100, 116, 136] {
+                shape.words.push((Word::Field { place, byte }, Class::Count));
+            }
+            assert!(decoration_records(&shape, entry));
+            assert!(!decoration_records(&shape, 1 - entry));
+            shape.words.pop();
+            assert!(!decoration_records(&shape, entry));
+        }
+    }
+
+    #[test]
+    fn displacement_table_only_applies_to_known_fixed_draws() {
+        let mut code = [0u8; 24];
+        assert!(!displacement_table(&code, 1));
+        code[16..].copy_from_slice(&0x7c3e283303fe69cfu64.to_le_bytes());
+        assert!(displacement_table(&code, 1));
+        assert!(displacement_table(&code, 4));
+        assert!(!displacement_table(&code, 5));
+        assert!(!displacement_table(&code[..23], 1));
+    }
+
+    #[test]
+    fn compute_prefix_preserves_long_hair_reads_and_directed_inputs() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x9c4adcb503ffd5f4u64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, 12, 0, 21, 336), Some(8192 * 336));
+        assert_eq!(compute_prefix(&code, 1, 1, 1, 4), Some(2048 * 4));
+        assert_eq!(compute_prefix(&code, 13, 0, 21, 336), None);
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 1, 1, 1, 4), None);
+        assert_eq!(compute_prefix(&code, 1, 0, 21, 420), None);
+        code[16..].copy_from_slice(&0xcbae6a4a03fe139fu64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, 12, 1, 6, 1420), Some(256 * 1420));
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 4, 1, 6, 1420), None);
+        assert_eq!(compute_prefix(&code, 1, 0, 6, 1420), None);
+    }
+
+    #[test]
+    fn compute_prefix_keeps_untraced_inputs_and_other_bindings_full_size() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x7663f1a903ff8b6eu64.to_le_bytes());
+        let decal = |seed| compute_prefix(&code, seed, 0, 17, 420);
+        assert_eq!(decal(BUFFER_CASE | 4), Some(256 * 420));
+        assert_eq!(decal(0), None);
+        assert_eq!(decal(5), None);
+        assert_eq!(compute_prefix(&code, 1, 1, 17, 420), None);
+        assert_eq!(compute_prefix(&code, 1, 0, 17, 44), None);
+        code[16..].copy_from_slice(&0x6444243403fe8f76u64.to_le_bytes());
+        let tiles = |seed| compute_prefix(&code, seed, 1, 0, 44);
+        assert_eq!(tiles(12), Some(256 * 44));
+        assert_eq!(tiles(13), None);
+        assert_eq!(tiles(BUFFER_CASE | 1), None);
+        code[16..].copy_from_slice(&0x00e387bf03ff1b2au64.to_le_bytes());
+        let sprite = |seed| compute_prefix(&code, seed, 0, 15, 8);
+        assert_eq!(sprite(8), Some(4096));
+        assert_eq!(sprite(BUFFER_CASE | 4), Some(4096));
+        assert_eq!(sprite(BUFFER_CASE | 5), None);
+        code[16..].copy_from_slice(&0x23fe8b3303fe11f7u64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, 8, 0, 15, 2048), Some(256 * 2048));
+        assert_eq!(compute_prefix(&code, 1, 0, 15, 8), None);
+        assert_eq!(compute_prefix(&code, 9, 0, 15, 2048), None);
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 1, 0, 15, 2048), None);
+    }
+
+    #[test]
+    fn cascade_shadow_prefix_keeps_large_fire_indices() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x928723d303ff693cu64.to_le_bytes());
+        assert_eq!(cascade_shadow_prefix(&code, 4, 0, 13, 48), Some(65536 * 48));
+        assert_eq!(cascade_shadow_prefix(&code, 1, 0, 59, 48), Some(256 * 48));
+        assert_eq!(cascade_shadow_prefix(&code, 5, 0, 13, 48), None);
+        assert_eq!(cascade_shadow_prefix(&code, 4, 1, 13, 48), None);
+        assert_eq!(cascade_shadow_prefix(&code, 4, 0, 13, 12), None);
+        assert_eq!(cascade_shadow_prefix(&[0; 24], 4, 0, 13, 48), None);
+    }
+
+    #[test]
+    fn pedestrian_visible_prefix_only_shrinks_traced_draws() {
+        let mut code = [0; 24];
+        code[16..24].copy_from_slice(&0x1008b4d103fefbf5u64.to_le_bytes());
+        for seed in [1, 4, VISIBLE_QUAD] {
+            assert_eq!(pedestrian_visible_prefix(&code, seed, 0, 34, 420), Some(512 * 420));
+            assert_eq!(pedestrian_visible_prefix(&code, seed, 0, 15, 8), Some(4096));
+        }
+        for seed in [5, VISIBLE_MASK | 1, OTHER_SHADOW_VIEW | 2] {
+            assert_eq!(pedestrian_visible_prefix(&code, seed, 0, 34, 420), None);
+        }
+        assert_eq!(pedestrian_visible_prefix(&code, 1, 1, 34, 420), None);
+        assert_eq!(pedestrian_visible_prefix(&code, 1, 0, 34, 416), None);
+        assert_eq!(pedestrian_visible_prefix(&[0; 24], 1, 0, 34, 420), None);
+    }
+
+    #[test]
+    fn pedestrian_decal_prefix_preserves_unmeasured_inputs_and_layouts() {
+        let mut code = [0; 24];
+        for tag in [0xe01db6a003ff9b53u64, 0x2f142bb203ff1947, 0x72e8399603fead2f, 0x1b8ba97903ffab46] {
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            for seed in 1..=4 {
+                assert_eq!(pedestrian_decal_prefix(&code, seed, 0, 37, 420), Some(512 * 420));
+                assert_eq!(pedestrian_decal_prefix(&code, seed, 0, 87, 1472), Some(256 * 1472));
+                assert_eq!(pedestrian_decal_prefix(&code, seed, 1, 3, 128), Some(256 * 128));
+            }
+            assert_eq!(pedestrian_decal_prefix(&code, 5, 0, 37, 420), None);
+            assert_eq!(pedestrian_decal_prefix(&code, 1, 1, 37, 420), None);
+            assert_eq!(pedestrian_decal_prefix(&code, 1, 0, 37, 416), None);
+        }
+        assert_eq!(pedestrian_decal_prefix(&[0; 24], 1, 0, 37, 420), None);
+    }
+
+    #[test]
+    fn livery_prefix_respects_the_view_and_draw() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x0163d3f503fe9101u64.to_le_bytes());
+        for seed in 1..=4 {
+            assert_eq!(livery_prefix(&code, seed, 0, 80, 1580), Some(404480));
+            assert_eq!(livery_prefix(&code, seed, 1, 5, 64), Some(16384));
+            assert_eq!(livery_prefix(&code, seed, 0, 30, 12), Some(4104));
+        }
+        for seed in [0, 5, 1 | OTHER_SHADOW_VIEW, VISIBLE_QUAD] {
+            assert_eq!(livery_prefix(&code, seed, 0, 80, 1580), None);
+        }
+        assert_eq!(livery_prefix(&code, 1, 0, 5, 64), None);
+        assert_eq!(livery_prefix(&code, 1, 1, 5, 48), None);
+        assert_eq!(livery_prefix(&[0; 24], 1, 0, 80, 1580), None);
+    }
+
+    #[test]
+    fn particle_prefix_requires_traced_inputs_and_exact_views() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x52dae6c603feddaau64.to_le_bytes());
+        for seed in [1, 12, 6 | OTHER_SHADOW_VIEW, 12 | OTHER_SHADOW_VIEW] {
+            assert_eq!(particle_draw_prefix(&code, seed, 0, 60, 512), Some(256 * 512));
+            assert_eq!(particle_draw_prefix(&code, seed, 0, 15, 8), Some(4096));
+        }
+        for seed in [0, 13, VISIBLE_QUAD, 13 | OTHER_SHADOW_VIEW] {
+            assert!(!particle_draw(&code, seed));
+        }
+        assert_eq!(particle_draw_prefix(&code, 1, 1, 60, 512), None);
+        assert_eq!(particle_draw_prefix(&code, 1, 0, 60, 8), None);
+        assert_eq!(particle_draw_prefix(&code, 1, 0, 61, 512), None);
+        assert!(!particle_draw(&[0; 24], 1));
+        assert!(!particle_draw(&[], 1));
+        code[16..].copy_from_slice(&0x7deb8e9c03ff4d0cu64.to_le_bytes());
+        assert!(particle_draw(&code, 24 | OTHER_SHADOW_VIEW));
+        assert!(!particle_draw(&code, 25));
+        assert!(!particle_draw(&code, 51));
+        code[16..].copy_from_slice(&0x158c01a203fe9147u64.to_le_bytes());
+        assert!(particle_draw(&code, 51));
+        assert!(particle_draw(&code, 62 | OTHER_SHADOW_VIEW));
+        assert!(!particle_draw(&code, 52));
+    }
+
+    #[test]
+    fn pedestrian_prefix_includes_visible_inputs_and_preserves_unknown_views() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x2bdc54c803ffabeau64.to_le_bytes());
+        for seed in [1, 4, VISIBLE_QUAD, 2 | OTHER_SHADOW_VIEW, VISIBLE_QUAD | OTHER_SHADOW_VIEW] {
+            assert_eq!(pedestrian_prefix(&code, seed, 0, 1, 416), Some(256 * 416));
+        }
+        assert_eq!(pedestrian_prefix(&code, 5, 0, 1, 416), None);
+        assert_eq!(pedestrian_prefix(&code, 1, 1, 1, 416), None);
+        assert_eq!(pedestrian_prefix(&code, 1, 0, 1, 136), None);
+        assert_eq!(pedestrian_prefix(&[0; 24], 1, 0, 1, 416), None);
+    }
+
+    #[test]
+    fn alpha_draw_keeps_deep_records_and_limits_only_known_layouts() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x0d9dd13a03ffff79u64.to_le_bytes());
+        for seed in [1, 4, VISIBLE_QUAD] {
+            assert_eq!(alpha_draw_prefix(&code, seed, 0, 21, 48), Some(69632 * 48));
+            assert_eq!(alpha_draw_prefix(&code, seed, 0, 11, 72), Some(256 * 72));
+        }
+        assert_eq!(alpha_draw_prefix(&code, 5, 0, 11, 72), None);
+        assert_eq!(alpha_draw_prefix(&code, 1, 1, 11, 72), None);
+        assert_eq!(alpha_draw_prefix(&code, 1, 0, 11, 48), None);
+        assert_eq!(alpha_draw_prefix(&[0; 24], 1, 0, 11, 72), None);
+    }
+
+    #[test]
+    fn mirror_decal_keeps_deep_reads_and_unknown_draws_at_full_size() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0xd0e2122d03fe0f0fu64.to_le_bytes());
+        assert_eq!(mirror_decal_prefix(&code, 1, 0, 37, 420), Some(512 * 420));
+        assert_eq!(mirror_decal_prefix(&code, 4, 0, 87, 1472), Some(256 * 1472));
+        assert_eq!(mirror_decal_prefix(&code, 1, 0, 56, 32), None);
+        assert_eq!(mirror_decal_prefix(&code, 5, 0, 37, 420), None);
+        assert_eq!(mirror_decal_prefix(&code, 1, 1, 37, 420), None);
+        assert_eq!(mirror_decal_prefix(&code, 1, 0, 37, 32), None);
+        assert_eq!(mirror_decal_prefix(&[0; 24], 1, 0, 37, 420), None);
+    }
+
+    #[test]
+    fn voxel_visibility_limits_only_the_traced_draws_and_views() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x9147e18303ff8b46u64.to_le_bytes());
+        assert_eq!(voxel_visibility_prefix(&code, 1, 0, 15, 76), Some(1024 * 76));
+        assert_eq!(voxel_visibility_prefix(&code, 4, 0, 15, 76), Some(1024 * 76));
+        assert_eq!(voxel_visibility_prefix(&code, 5, 0, 15, 76), None);
+        assert_eq!(voxel_visibility_prefix(&code, 1, 1, 15, 76), None);
+        assert_eq!(voxel_visibility_prefix(&code, 1, 0, 15, 64), None);
+        code[16] ^= 1;
+        assert_eq!(voxel_visibility_prefix(&code, 1, 0, 15, 76), None);
+    }
+
+    #[test]
+    fn deferred_tables_require_a_traced_layout_and_draw() {
+        let mut shape = Shape::default();
+        for (entry, stride) in [(25, 76), (50, 2044), (55, 2048), (71, 84), (89, 48)] {
+            assert_eq!(deferred_tables(&shape, 1, 25, 76), None);
+            let place = Place::Table { slot: 0, entry };
+            shape.entries.push(Entry { place, kind: Kind::Structured(stride), uav: false });
+            shape.scalar_reach.push((place, 65536));
+        }
+        assert_eq!(deferred_tables(&shape, 1, 25, 76), Some(512 * 76));
+        assert_eq!(deferred_tables(&shape, 4, 55, 2048), Some(ELEMENTS as usize * 2048));
+        assert_eq!(deferred_tables(&shape, VISIBLE_QUAD, 55, 2048), None);
+        assert_eq!(deferred_tables(&shape, 1, 25, 84), None);
+        shape.entries[3].uav = true;
+        assert_eq!(deferred_tables(&shape, 1, 25, 76), None);
+    }
+
+    #[test]
+    fn mirror_tables_require_the_complete_layout_and_traced_seed() {
+        let mut shape = Shape::default();
+        for (entry, stride) in [(0, 136), (1, 416), (14, 32), (48, 2044), (53, 2048), (60, 512), (63, 16), (89, 48)] {
+            assert!(!mirror_tables(&shape, 1));
+            let place = Place::Table { slot: 0, entry };
+            shape.entries.push(Entry { place, kind: Kind::Structured(stride), uav: false });
+            shape.scalar_reach.push((place, 65536));
+        }
+        for seed in [1, 4, 6, 1 | OTHER_SHADOW_VIEW, 4 | OTHER_SHADOW_VIEW, VISIBLE_QUAD, VISIBLE_QUAD | OTHER_SHADOW_VIEW, VISIBLE_MASK | 8] {
+            assert!(mirror_tables(&shape, seed));
+        }
+        for seed in [0, 5, 7, 9, VISIBLE_MASK | 6, VISIBLE_MASK | 10] {
+            assert!(!mirror_tables(&shape, seed));
+        }
+        shape.entries[1].uav = true;
+        assert!(mirror_tables(&shape, 1));
+        let place = Place::Table { slot: 0, entry: 15 };
+        shape.entries.push(Entry { place, kind: Kind::Structured(8), uav: false });
+        shape.scalar_reach.push((place, 65536));
+        assert!(!mirror_tables(&shape, 1));
+        shape.entries[6].uav = true;
+        assert!(mirror_tables(&shape, 1));
+        shape.entries[7].uav = true;
+        assert!(!mirror_tables(&shape, 1));
+    }
+
+    #[test]
+    fn glint_tables_match_both_slots_and_reject_unmeasured_arrays() {
+        let mut shape = Shape::default();
+        for (slot, entry, stride) in [(0, 10, 8), (0, 22, 2044), (0, 24, 2048), (0, 27, 512), (1, 3, 8), (1, 4, 8)] {
+            let place = Place::Table { slot, entry };
+            shape.entries.push(Entry { place, kind: Kind::Structured(stride), uav: false });
+            shape.scalar_reach.push((place, 65536));
+            assert_eq!(glint_table(&shape, 1, 3, 8), if entry == 3 { Some(4096) } else { None });
+        }
+        shape.entries.last_mut().unwrap().uav = true;
+        assert_eq!(glint_table(&shape, 0, 3, 8), None);
+        assert_eq!(glint_table(&shape, 0, 27, 512), Some(256 * 512));
+        shape.entries[0].uav = true;
+        assert_eq!(glint_table(&shape, 0, 27, 512), None);
+    }
+
+    #[test]
+    fn pixel_tables_require_two_large_indices_and_only_known_views() {
+        let mut shape = Shape::default();
+        for (entry, stride) in [(14, 32), (55, 2048), (89, 48), (15, 8)] {
+            let place = Place::Table { slot: 0, entry };
+            shape.entries.push(Entry { place, kind: Kind::Structured(stride), uav: false });
+            shape.scalar_reach.push((place, 65536));
+            let limit = pixel_tables(&shape, 14, 32);
+            assert_eq!(limit, if entry == 89 { Some(16384) } else { None });
+        }
+        shape.entries.last_mut().unwrap().uav = true;
+        assert_eq!(pixel_tables(&shape, 55, 2048), Some(256 * 2048));
+        assert_eq!(pixel_tables(&shape, 15, 8), None);
+    }
+
+    #[test]
+    fn pixel_pair_requires_both_read_only_views_and_no_other_large_array() {
+        let view = |entry, stride| Entry {
+            place: Place::Table { slot: 0, entry },
+            kind: Kind::Structured(stride),
+            uav: false,
+        };
+        for (a, b) in [(22, 24), (48, 53), (50, 55)] {
+            let mut shape = Shape::default();
+            shape.entries.push(view(a, 2044));
+            assert!(!pixel_pair(&shape, a, 2044));
+            shape.entries.push(view(b, 2048));
+            assert!(pixel_pair(&shape, a, 2044));
+            assert!(pixel_pair(&shape, b, 2048));
+            assert!(!pixel_pair(&shape, a, 2048));
+            shape.entries[1].uav = true;
+            assert!(!pixel_pair(&shape, a, 2044));
+            shape.entries[1].uav = false;
+            let other = view(14, 32);
+            shape.entries.push(other);
+            assert!(pixel_pair(&shape, b, 2048));
+            shape.scalar_reach.push((other.place, u32::MAX));
+            assert!(!pixel_pair(&shape, b, 2048));
+        }
+    }
+
+    #[test]
+    fn mesh_view_prefix_checks_program_table_and_replay() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0x100033b303fe837cu64.to_le_bytes());
+        assert_eq!(mesh_view_prefix(&code, 1, 1, 1, 4), Some(4096));
+        assert_eq!(mesh_view_prefix(&code, MESH_TRIANGLE, 1, 7, 4), Some(4096));
+        assert_eq!(mesh_view_prefix(&code, 5, 1, 1, 4), None);
+        assert_eq!(mesh_view_prefix(&code, 1, 0, 1, 4), None);
+        assert_eq!(mesh_view_prefix(&code, 1, 1, 1, 128), None);
+        code[16..].copy_from_slice(&0x4501a3aa03fe25a3u64.to_le_bytes());
+        assert_eq!(mesh_view_prefix(&code, 1, 0, 21, 48), Some(65536 * 48));
+    }
+
+    #[test]
+    fn mesh_prefix_requires_a_traced_stage_seed_entry_and_stride() {
+        for entry in [19, 46, 48] {
+            assert_eq!(mesh_prefix(HwStage::Ms, 1, entry, 96), Some(49152));
+            assert_eq!(mesh_prefix(HwStage::Ms, 1, entry, 8), None);
+        }
+        for entry in [3, 72, 73] {
+            assert_eq!(mesh_prefix(HwStage::Ms, 4, entry, 8), Some(4096));
+            assert_eq!(mesh_prefix(HwStage::Ms, 4, entry, 96), None);
+        }
+        assert_eq!(mesh_prefix(HwStage::Ms, 2, 83, 144), Some(147456));
+        assert_eq!(mesh_prefix(HwStage::Ms, 3, 77, 1580), Some(808960));
+        assert_eq!(mesh_prefix(HwStage::Ms, 3, 77, 144), None);
+        assert_eq!(mesh_prefix(HwStage::Ms, MESH_TRIANGLE, 46, 96), Some(49152));
+        assert_eq!(mesh_prefix(HwStage::Ms, MESH_TRIANGLE + 1, 46, 96), None);
+        assert_eq!(mesh_prefix(HwStage::Ms, 5, 46, 96), None);
+        assert_eq!(mesh_prefix(HwStage::Ms, 2, 47, 96), None);
+        assert_eq!(mesh_prefix(HwStage::Ps, 2, 46, 96), None);
+    }
+
+    #[test]
+    fn draw_prefix_only_bounds_measured_draws_and_tables() {
+        let miss = Some(SCREEN_PROBE_MISS);
+        assert_eq!(draw_prefix(miss, 4, 28, 2044), Some(2044 * 256));
+        assert_eq!(draw_prefix(miss, 1, 31, 2048), Some(2048 * 256));
+        assert_eq!(draw_prefix(miss, 3, 34, 512), Some(512 * 256));
+        assert_eq!(draw_prefix(miss, 5, 34, 512), None);
+        assert_eq!(draw_prefix(miss, 4, 34, 2048), None);
+        let prepass = Some(0x7bf0424503fe8b51);
+        assert_eq!(draw_prefix(prepass, VISIBLE_QUAD, 21, 48), Some(3 << 20));
+        assert_eq!(draw_prefix(prepass, 3, 21, 48), Some(12288));
+        assert_eq!(draw_prefix(prepass, 5, 21, 48), None);
+        assert_eq!(draw_prefix(prepass, 3, 21, 12), None);
+        let fire = Some(0xe7918f4a03febd68);
+        assert_eq!(draw_prefix(fire, 27, 34, 12), Some(4104));
+        assert_eq!(draw_prefix(fire, 26, 34, 12), None);
+        assert_eq!(draw_prefix(fire, 1, 21, 48), None);
+        assert_eq!(draw_prefix(None, 1, 34, 12), None);
+        let vfx = Some(0x08d712d603ffc540);
+        assert_eq!(draw_prefix(vfx, 4, 25, 76), Some(19456));
+        assert_eq!(draw_prefix(vfx, 1, 71, 84), Some(21504));
+        assert_eq!(draw_prefix(vfx, 1, 14, 32), None);
+        assert_eq!(draw_prefix(vfx, 5, 25, 76), None);
+    }
+
     #[test]
     fn a_strided_view_read_by_scalar_loads_has_records_for_every_byte_they_reach() {
         // s2 = constants dword 0; s20 = the structured view's dword at s2 * 48.
@@ -9094,6 +22159,16 @@ pub(crate) mod tests {
             fn on<'a>(hosts: &'a [shaders::emit::host::Host], s: &'a HostShader) -> impl Fn(&World) -> Result<Vec<Vec<Vec<u8>>>, String> + 'a {
                 move |w| hosts.iter().map(|h| host::run(h, s, w)).collect()
             }
+            if heap {
+                // Removing a binding must read the same null as a fresh heap.
+                for h in hosts {
+                    let pipeline = host::pipeline(h, &shader, None).unwrap();
+                    let mut w = make(1);
+                    host::run_with(h, &shader, &pipeline, &w).unwrap();
+                    assert!(w.heap[0].take().is_some());
+                    assert_eq!(host::run_with(h, &shader, &pipeline, &w).unwrap(), host::run(h, &shader, &w).unwrap());
+                }
+            }
             let seeds = [1, 2, 3];
             let v = judge(&seeds, make, |w| Ok(by_hand(w, false).into()), on(hosts, &shader), Tolerance::default());
             assert_eq!(v, Verdict::Equal { seeds: 3, dropped: 0, approximate: 0, noisy: 0, raced: 0, written: 3, console: 3 });
@@ -9128,7 +22203,7 @@ pub(crate) mod tests {
         let (shader, planted) = (translated(&mirror), translated(&same));
         let shape = shape(&mirror, &shader).unwrap();
         let d = shape.draw.clone().expect("a draw");
-        assert_eq!(d.stream, [(12, 0), (12, 1), (12, 2), (12, 3), (32, 0), (32, 1), (32, 2), (32, 3)].map(|(t, ch)| (t, ch, Part::Whole)));
+        assert_eq!(d.stream, [(12, 0), (12, 1), (12, 2), (12, 3), (32, 0), (32, 1), (32, 2), (32, 3)].map(|(t, ch)| Some((t, ch, Part::Whole))));
         let make = |seed| world(&mirror, &shape, seed);
         let reference = |w: &World| run_geometry(&mirror, &d, w);
         let on = |s: &HostShader| {
@@ -9153,7 +22228,9 @@ pub(crate) mod tests {
 
     /// What [`vertex_program`] is made with: `v_add_f32` in place of the
     /// `v_mul_f32` of parameter 0's x, or `v_fmac_f32` onto a.x there, its
-    /// w a register nothing loads, or no call of the fetch shader.
+    /// w a register nothing loads, no call of the fetch shader, parameter 0
+    /// without its z, or two clip distances besides (the vertex and instance
+    /// ids, `pos1`, signature register 5).
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum Vertex {
         Right,
@@ -9162,6 +22239,8 @@ pub(crate) mod tests {
         Fused,
         Unloaded,
         NoCall,
+        Gap,
+        Distances,
     }
 
     /// A mesh program of 128 threads in waves of 64 (its console container of signatures,
@@ -9223,6 +22302,68 @@ pub(crate) mod tests {
         let mut shape = shape(native, shader).unwrap();
         shape.draw = Some(mesh_draw(bytes, native, shader).unwrap());
         shape
+    }
+
+    #[test]
+    fn a_fixed_array_count_survives_an_overlapping_float_stride() {
+        let native = table_program(&[], &[(0, ResourceType::Srv, 4)], &[0]);
+        let mut shape = Shape::default();
+        let place = Place::Table { slot: 1, entry: 0 };
+        shape.entries.push(Entry { place, kind: Kind::Raw, uav: false });
+        shape.words.push((Word::View { place, byte: 80 }, Class::Count));
+        let read = |shape: &Shape| {
+            let w = world(&native, shape, 1);
+            let b = w.views[w.tables[0].entries[0].unwrap()].buffer;
+            u32::from_le_bytes(w.buffers[b].bytes[80..84].try_into().unwrap())
+        };
+        let count = read(&shape);
+        assert!(count <= 64);
+        shape.words.push((Word::Every { slot: 1, entry: 0, stride: 16, byte: 0 }, Class::Float));
+        assert_eq!(read(&shape), count);
+    }
+
+    #[test]
+    fn normalization_replay_requires_adjacent_normal_half_exports() {
+        assert!(adjacent_halves(0xbdbe0000, 0xbdbde000));
+        assert!(!adjacent_halves(0xbdbe0000, 0xbdbdc000));
+        assert!(!adjacent_halves(0xbdbe0001, 0xbdbde000));
+        assert!(!adjacent_halves(0, Part::Low.of(1)));
+        assert!(!adjacent_halves(Part::Low.of(0x7bff), f32::INFINITY.to_bits()));
+    }
+
+    #[test]
+    fn a_mesh_triangle_uses_three_local_indices_and_bounded_streams() {
+        let program = mesh_program(128, 128, false);
+        let mut shape = mesh_shape(&program);
+        let place = Place::Table { slot: 1, entry: 5 };
+        shape.entries.push(Entry { place, kind: Kind::Raw, uav: false });
+        shape.root_views.push((3, ResourceType::Srv));
+        assert!(mesh_triangle(&shape).is_none());
+        shape.fields.push((Word::View { place, byte: 0 }, 0, 17, Class::Offset));
+        let other = Place::Table { slot: 1, entry: 7 };
+        shape.entries.push(Entry { place: other, kind: Kind::Raw, uav: false });
+        assert_eq!(mesh_triangle(&shape), Some((place, 3)));
+        let w = world(&program.1, &shape, MESH_TRIANGLE);
+        let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+        let indices = &w.buffers[w.views[table.entries[5].unwrap()].buffer].bytes;
+        let word = |b: &[u8], i| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        assert_eq!(word(indices, 0), 1);
+        assert_eq!(word(indices, 12), 2);
+        let triangle = word(indices, 28);
+        assert_eq!([triangle & 127, (triangle >> 7) & 127, (triangle >> 14) & 127], [0, 1, 2]);
+        assert_eq!(indices[32..38], [0, 0, 1, 0, 2, 0]);
+        let root = &w.buffers[w.roots[0].2].bytes;
+        for i in 0..16 {
+            let header = word(root, i * 4);
+            let stride = (header >> 3) & 60;
+            assert_eq!(stride, 16);
+            assert!(((header >> 7) & !3) + 3 * stride <= root.len() as u32);
+        }
+        shape.fields.push((Word::View { place: other, byte: 0 }, 0, 17, Class::Coordinate));
+        assert!(mesh_triangle(&shape).is_none());
+        shape.fields.pop();
+        shape.root_views.push((4, ResourceType::Srv));
+        assert!(mesh_triangle(&shape).is_none());
     }
 
     #[test]
@@ -9334,7 +22475,10 @@ pub(crate) mod tests {
         let x = if variant == Vertex::Planted { "v_add_f32" } else { "v_mul_f32" };
         let mut words = if variant == Vertex::NoCall { Vec::new() } else { vec![sop1("s_swappc_b64", 4, 4)] };
         words.extend([vop2("v_add_f32", 8, 8, 4), vop1("v_cvt_f32_u32", 9, v(0)), vop1("v_cvt_f32_u32", 10, v(3)), vop1("v_mov_b32", 11, 242)]);
-        words.extend(exp(12, 0xF, true, [8, 9, 10, 11]));
+        words.extend(exp(12, 0xF, variant != Vertex::Distances, [8, 9, 10, 11]));
+        if variant == Vertex::Distances {
+            words.extend(exp(13, 0x3, true, [9, 10, 0, 0]));
+        }
         if variant == Vertex::Fused {
             words.extend([vop1("v_mov_b32", 12, v(4)), vop2("v_fmac_f32", 12, v(5), 5)]);
         } else {
@@ -9344,7 +22488,7 @@ pub(crate) mod tests {
         if variant == Vertex::Negative {
             words.extend(where_negative(6, 14));
         }
-        words.extend(exp(32, 0xF, false, [12, 13, 14, if variant == Vertex::Unloaded { 20 } else { 15 }]));
+        words.extend(exp(32, if variant == Vertex::Gap { 0xB } else { 0xF }, false, [12, 13, 14, if variant == Vertex::Unloaded { 20 } else { 15 }]));
         words.extend([vop1("v_mov_b32", 16, 255), 0x7777_3E00]);
         words.extend(exp(33, 0x1, false, [16, 0, 0, 0]));
         // v17 = f16(id) << 16 | f16(0.5); v18's low half = f16(instance).
@@ -9367,7 +22511,10 @@ pub(crate) mod tests {
         let isg1 = container::signature(&[element("A", 0, 9, 0, 2), element("B", 0, 5, 1, 1)], true);
         // Parameter 0's register holds two elements, the second from column 2.
         let s = SigElement { col: 2, ..element("S", 0, 9, 1, 2) };
-        let outputs = [element("SV_Position", 3, 9, 0, 4), element("P", 0, 9, 1, 2), s, element("H", 0, 9, 2, 1), element("Q", 0, 9, 3, 2), element("R", 0, 9, 4, 1)];
+        let mut outputs = vec![element("SV_Position", 3, 9, 0, 4), element("P", 0, 9, 1, 2), s, element("H", 0, 9, 2, 1), element("Q", 0, 9, 3, 2), element("R", 0, 9, 4, 1)];
+        if variant == Vertex::Distances {
+            outputs.push(element("SV_ClipDistance", 6, 9, 5, 2));
+        }
         let mut osg1 = container::signature(&outputs, false);
         // Registers 2 to 4 are 16-bit floats on the console (component type 6).
         for k in 3..6 {
@@ -9392,6 +22539,28 @@ pub(crate) mod tests {
         };
         let shader = translated_in(&shaders::Container::parse(&bytes).expect("container"), &native);
         (bytes, native, shader)
+    }
+
+    #[test]
+    fn only_fetched_vertex_attributes_can_supply_lane_heap_indices() {
+        let program = vertex_program(Vertex::NoCall);
+        let mut shape = vertex_shape(&program);
+        let pick = Pick::Attribute { vgpr: 6 };
+        for (reg, expected) in [(6, Some(vec![pick])), (0, None), (3, None), (7, None)] {
+            let code = [vop2(0x1A, 8, 133, reg), vop1(0x002, 16, vgpr(8)), S_ENDPGM];
+            let bytes: Vec<_> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let ir = shaders::ir::build(&bytes, true, 32).unwrap();
+            let index = &ir.blocks[0].insts[1];
+            assert_eq!(lane_picks(&ir, &resource::Resources::default(), &program.1, &[], index, 5), expected);
+        }
+        shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind: Kind::Raw, uav: false });
+        let w = world(&program.1, &shape, 1);
+        let slot = w.heap.iter().position(Option::is_some).unwrap() as u32;
+        assert_ne!(slot, 0);
+        let drawn = w.drawn.unwrap();
+        let vertices = &w.buffers[drawn.vertices].bytes;
+        assert_eq!(drawn.stride, 12);
+        assert!(vertices.chunks_exact(12).all(|v| v[8..12] == slot.to_le_bytes()));
     }
 
     /// The shape of [`vertex_program`] with its draw.
@@ -9422,6 +22591,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn octa_draws_select_only_the_three_stored_columns() {
+        let (bytes, mut native, shader) = vertex_program(Vertex::Right);
+        let mut shape = Shape::default();
+        shape.draw = Some(vertex_draw(&bytes, &native, &shader).unwrap());
+        shape.reach.push((1, 14));
+        for entry in [11, 13] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind: Kind::Constants, uav: false });
+        }
+        for (tag, entry) in [(0x6607410103ff9b8eu64, 11), (0x67846dbb03ff430e, 11), (0x607c9b0903feefaa, 11), (0xa8f7677a03ffefc7, 13)] {
+            native.code[16..24].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(octa_basis(&native.code, &shape), Some(entry));
+            assert_eq!(&test_seeds(&native.code, &shape, &[3])[..], &[3]);
+            let seeds = test_seeds(&native.code, &shape, &[1, 2]);
+            assert_eq!(seeds.len(), 5);
+            for &seed in seeds.iter() {
+                let w = world(&native, &shape, seed);
+                let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                let data = &w.buffers[w.views[table.entries[entry].unwrap()].buffer].bytes;
+                let index = u32::from_le_bytes(data[52..56].try_into().unwrap());
+                assert!(index < 3);
+                if seed >= OCTA_BASIS { assert_eq!(u64::from(index), seed - OCTA_BASIS); }
+            }
+        }
+    }
+
+    #[test]
+    fn weather_draws_bound_vertex_ids_and_exercise_both_flags() {
+        let (bytes, mut native, shader) = vertex_program(Vertex::Right);
+        let mut shape = Shape::default();
+        shape.draw = Some(vertex_draw(&bytes, &native, &shader).unwrap());
+        native.code[16..24].copy_from_slice(&0xfa65d4a903ff2930u64.to_le_bytes());
+        assert!(!weather_transmission(&native.code, &shape));
+        shape.reach.push((1, 12));
+        for (entry, kind) in [(3, Kind::Structured(68)), (4, Kind::Structured(4)), (6, Kind::Structured(272)), (11, Kind::Constants)] {
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: false });
+        }
+        assert_eq!(&test_seeds(&native.code, &shape, &[1])[..], &[1]);
+        let seeds = test_seeds(&native.code, &shape, &[1, 2]);
+        assert_eq!(seeds.len(), 6);
+        for (i, &seed) in seeds[2..].iter().enumerate() {
+            let w = world(&native, &shape, seed);
+            let d = w.drawn.unwrap();
+            assert_eq!(w.buffers[d.vertices].bytes.len(), 6 * d.stride as usize);
+            assert!(w.buffers[d.stream].bytes.iter().all(|&b| b == 0x42));
+            let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let data = |entry: usize| &w.buffers[w.views[t.entries[entry].unwrap()].buffer].bytes;
+            assert_eq!(&data(4)[..8], &[0, 0, 0, 0, 1, 0, 0, 0]);
+            assert_eq!(data(11)[92] & 4, (i as u8 & 2) << 1);
+            for j in 0..2 {
+                assert_eq!(data(3)[68*j+40..68*j+44], 1f32.to_le_bytes());
+                assert_eq!(data(3)[68*j+60], j as u8);
+                assert_eq!(data(6)[272*j+228] & 2, (i as u8 & 1) << 1);
+            }
+        }
+    }
+
+    #[test]
+    fn vertex_marker_changes_only_the_initial_stream() {
+        let (bytes, native, shader) = vertex_program(Vertex::Right);
+        let mut shape = Shape::default();
+        shape.draw = Some(vertex_draw(&bytes, &native, &shader).unwrap());
+        let ordinary = world(&native, &shape, 1);
+        let marked = world(&native, &shape, VERTEX_MARKER);
+        let stream = marked.drawn.unwrap().stream;
+        for (i, (a, b)) in ordinary.buffers.iter().zip(&marked.buffers).enumerate() {
+            if i == stream {
+                assert!(!a.bytes.is_empty());
+                assert!(a.bytes.iter().all(|&x| x == 0));
+                assert!(b.bytes.iter().all(|&x| x == 0x42));
+            } else {
+                assert_eq!(a.bytes, b.bytes);
+            }
+        }
+    }
+
+    #[test]
     fn a_vertex_programs_draw_streams_the_channels_it_exports_from_where_the_stage_data_puts_them() {
         let (bytes, native, shader) = vertex_program(Vertex::Right);
         let d = vertex_draw(&bytes, &native, &shader).unwrap();
@@ -9430,22 +22675,21 @@ pub(crate) mod tests {
         assert_eq!(v.fetch, Some(4));
         let (bytes, native, shader) = vertex_program(Vertex::NoCall);
         assert_eq!(vertex_draw(&bytes, &native, &shader).unwrap().vertex.unwrap().fetch, None);
-        let (bytes, native, shader) = vertex_program(Vertex::Right);
-        let whole = |t, ch| (t, ch, Part::Whole);
+        let whole = |t, ch| Some((t, ch, Part::Whole));
         let mut stream = vec![whole(12, 0), whole(12, 1), whole(12, 2), whole(12, 3), whole(32, 0), whole(32, 1), whole(32, 2), whole(32, 3)];
         // Register 2 from the low half of parameter 1; registers 3 (two
         // columns) and 4 from the halves of parameter 2's dwords.
-        stream.extend([(33, 0, Part::Low), (34, 0, Part::Low), (34, 0, Part::High), (34, 1, Part::Low)]);
+        stream.extend([(33, 0, Part::Low), (34, 0, Part::Low), (34, 0, Part::High), (34, 1, Part::Low)].map(Some));
         assert_eq!(d.stream, stream);
         assert_eq!(d.stream.len(), VERTEX_DWORDS);
-        assert_eq!(v.streamed, [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (2, 2), (2, 3), (3, 0), (4, 0), (4, 1), (5, 0)]);
-        // A channel the program does not export is not streamed: parameter 0 without its z.
-        let mut narrow = native.clone();
-        let at = (0..narrow.code.len()).step_by(4).find(|&at| narrow.code[at..at + 4] == exp(32, 0xF, false, [0; 4])[0].to_le_bytes()).unwrap();
-        narrow.code[at] &= !0x4;
-        let d = vertex_draw(&bytes, &narrow, &shader).unwrap();
-        assert!(!d.stream.contains(&whole(32, 2)) && d.stream.len() == VERTEX_DWORDS - 1);
-        assert!(!d.vertex.unwrap().streamed.contains(&(2, 2)));
+        assert_eq!(v.streamed, [0, 1, 2, 3, 4, 5]);
+        // An element is streamed whole: parameter 0 without its z (the first column of
+        // element 2), that column with nothing to compare.
+        let (bytes, native, shader) = vertex_program(Vertex::Gap);
+        let d = vertex_draw(&bytes, &native, &shader).unwrap();
+        stream[6] = None;
+        assert_eq!(d.stream, stream);
+        assert_eq!(d.vertex.unwrap().streamed, [0, 1, 2, 3, 4, 5]);
         // The halves as 32-bit floats.
         assert_eq!([Part::Whole, Part::Low, Part::High].map(|p| p.of(0xC000_3E00)), [0xC000_3E00, 1.5f32.to_bits(), (-2f32).to_bits()]);
     }
@@ -9474,7 +22718,7 @@ pub(crate) mod tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let shader = translated_in(&shaders::Container::parse(&bytes).expect("container"), &native);
-        let whole = |t, ch| (t, ch, Part::Whole);
+        let whole = |t, ch| Some((t, ch, Part::Whole));
         let stream = [whole(12, 0), whole(12, 1), whole(12, 2), whole(12, 3), whole(32, 0), whole(32, 1), whole(33, 2), whole(33, 3)];
         assert_eq!(vertex_draw(&bytes, &native, &shader).unwrap().stream, stream);
     }
@@ -9564,16 +22808,16 @@ pub(crate) mod tests {
         let program = two_way_program();
         let shape = vertex_shape(&program);
         let place = Place::Table { slot: 1, entry: 0 };
-        assert_eq!(shape.untyped, [(place, Kind::Structured(4))]);
+        assert!(shape.untyped.is_empty(), "{:?}", shape.untyped);
         assert_eq!(shape.entries.iter().find(|e| e.place == place).expect("entry").kind, Kind::Typed(22));
         let d = shape.draw.as_ref().unwrap();
         for seed in [1, 2, 3, 4] {
-            // The view: typed in the worlds of odd seeds; of dwords either way, read either way.
-            let typed = seed % 2 == 1;
+            // The view: typed R32 in every world, read either way (a structured one of dwords
+            // would be refused where read typed: the host's raw view is not, on AMD).
             for reads_typed in [true, false] {
                 let mut w = world(&program.1, &shape, seed);
                 let view = w.views[w.tables[0].entries[0].expect("view")];
-                assert_eq!(view.kind, if typed { Kind::Typed(22) } else { Kind::Structured(4) }, "seed {seed}");
+                assert_eq!(view.kind, Kind::Typed(22), "seed {seed}");
                 w.constants[0].1[1] = u32::from(reads_typed);
                 // Each vertex's x: the element its id counts.
                 let r = run_vertex(&program.1, d, &w).unwrap();
@@ -9584,20 +22828,41 @@ pub(crate) mod tests {
             }
         }
         // A compute program's too, whose run here reads it both ways in every world: of one
-        // channel, read in each; of four, refused in the typed one (of 16 bytes an element).
-        for (load, seed, refused) in [(0x00, 1, false), (0x00, 2, false), (0x03, 1, true)] {
+        // channel, typed R32 and read in each; of four (of 16 bytes an element), structured
+        // of dwords in the worlds of even seeds, refused in each, where its run reads it typed
+        // (with one channel, and four past a branch the run takes over them: 321cc098 CS_Primary_Schedule's
+        // count, which AMD's typed load of the host's raw view takes from its first element).
+        for (loads, seed, refused) in [(&[0x00][..], 1, None), (&[0x00], 2, None), (&[0x03], 1, Some("typed view of this world at {} read untyped")), (&[0x00, 0x03], 2, Some("untyped view of this world at {} read typed"))] {
             let mut code: Vec<u32> = s_load_dwordx4(8, 4).to_vec();
             code.push(S_WAITCNT_LGKM0);
-            code.extend(mubuf(load, 1, 0, 8, true, 0));
+            for (k, &load) in loads.iter().enumerate() {
+                if k > 0 {
+                    code.push(crate::interp::tests::sopp("s_cbranch_execnz", 2));
+                }
+                code.extend(mubuf(load, 1, 0, 8, true, 0));
+            }
             code.extend(mubuf(0x0C, 5, 0, 8, true, 0));
             code.push(S_WAITCNT_VM0);
             let native = table_program(&code, &[(0, ResourceType::Srv, 4)], &[0]);
             let shape = super::shape(&native, &translated(&native)).unwrap();
-            assert_eq!(shape.untyped, [(place, Kind::Structured(4))]);
+            assert_eq!(shape.untyped, if loads.contains(&0x03) { vec![(place, Kind::Structured(4))] } else { vec![] });
             let w = world(&native, &shape, seed);
             let label = &w.buffers[w.views[w.tables[0].entries[0].expect("view")].buffer].label;
-            let expected = refused.then(|| format!("the typed view of this world at {label} read untyped"));
-            assert_eq!(run_console(&native, &w).err(), expected, "load {load:#x}, seed {seed}");
+            let expected = refused.map(|why| format!("the {}", why.replace("{}", label)));
+            assert_eq!(run_console(&native, &w).err(), expected, "loads {loads:x?}, seed {seed}");
+        }
+        // A table's constants read by a typed load of one channel too: of dwords in every world,
+        // read either way (`137c55c2`, a heap's, refused in every other world).
+        let mut code: Vec<u32> = s_load_dwordx4(8, 4).to_vec();
+        code.push(S_WAITCNT_LGKM0);
+        code.extend(mubuf(0x00, 1, 0, 8, true, 0));
+        code.extend(smem(S_BUFFER_LOAD_DWORD, 12, 8, 0, SGPR_NULL));
+        code.push(S_WAITCNT_VM0);
+        let native = table_program(&code, &[(0, ResourceType::Cbv, 0)], &[0]);
+        let shape = super::shape(&native, &translated(&native)).unwrap();
+        assert!(shape.untyped.is_empty() && shape.entries[0].kind == Kind::Typed(22), "{shape:?}");
+        for seed in [1, 2] {
+            assert_eq!(run_console(&native, &world(&native, &shape, seed)).err(), None, "seed {seed}");
         }
         // A raw view read by a `tbuffer` load (its format the instruction's, which the host's
         // translation converts from raw bytes), and untyped: never typed.
@@ -9663,6 +22928,57 @@ pub(crate) mod tests {
         // The host of the other model the reference gives is neither equal
         // nor unexplained, where each dword is that model's or the console's.
         let other = [f(1.0) + 1, f(3.0), f(5.0), f(f32::NAN)];
+        let sample = |_: &World| Ok(Console {
+            sample_rtz_words: vec![(0, 0, other[0]), (0, 2, other[2])],
+            ..reference(&w).unwrap()
+        });
+        let sampled = |host: [u32; 4]| judge(&[1], |_| w.clone(), sample, |_| Ok(vec![bytes(&host)]), Tolerance::default());
+        assert!(matches!(sampled(other), Verdict::Narrowed { dwords: 2, .. }));
+        assert!(matches!(sampled([other[0], other[1], other[2] + 1, other[3]]), Verdict::Differs { .. }));
+        let mixed = |_: &World| Ok(Console {
+            mixed_fma: vec![(0, 0, other[0]), (0, 2, other[2])],
+            ..reference(&w).unwrap()
+        });
+        let channel = |host: [u32; 4]| judge(&[1], |_| w.clone(), mixed, |_| Ok(vec![bytes(&host)]), Tolerance::default());
+        assert!(matches!(channel(other), Verdict::Unfused { dwords: 2, .. }));
+        for partial in [
+            [other[0], console[1], console[2], console[3]],
+            [other[0], console[1], other[2] + 1, console[3]],
+            [other[0], f(8.0), other[2], console[3]],
+        ] {
+            assert!(matches!(channel(partial), Verdict::Differs { .. }));
+        }
+        // Even an exact split replay must not explain a finite value
+        // turning into a NaN or infinity, or the reverse.
+        for special in [f(f32::NAN), f(f32::INFINITY), f(f32::NEG_INFINITY)] {
+            for (original, actual) in [(console[0], special), (special, console[0])] {
+                let mut input = console;
+                input[0] = original;
+                let mut output = console;
+                output[0] = actual;
+                let replay = |_: &World| Ok(Console {
+                    mixed_fma: vec![(0, 0, actual)],
+                    ..bytes(&input).into()
+                });
+                assert!(matches!(judge(&[1], |_| w.clone(), replay, |_| Ok(vec![bytes(&output)]),
+                    Tolerance::default()), Verdict::Differs { .. }));
+            }
+        }
+        // A stale-neighbor LOD replay has to explain all changed words
+        // together, even if one still matches the original.
+        let fine = |_: &World| Ok(Console {
+            fine_lod_words: vec![(0, 0, other[0]), (0, 2, other[2])],
+            ..reference(&w).unwrap()
+        });
+        let lod = |host: [u32; 4]| judge(&[1], |_| w.clone(), fine, |_| Ok(vec![bytes(&host)]), Tolerance::default());
+        assert!(matches!(lod(other), Verdict::Equal { approximate: 2, .. }));
+        for partial in [
+            [other[0], console[1], console[2], console[3]],
+            [other[0], console[1], other[2] + 1, console[3]],
+            [other[0], f(8.0), other[2], console[3]],
+        ] {
+            assert!(matches!(lod(partial), Verdict::Differs { .. }));
+        }
         let two = |_: &World| Ok(Console { unfused: Some(shared_bytes(&other)), ..reference(&w).unwrap() });
         let verdict = |host: [u32; 4]| judge(&[1], |_| w.clone(), two, |_| Ok(vec![bytes(&host)]), Tolerance::default());
         assert_eq!(verdict(console), equal(0));
@@ -9727,6 +23043,69 @@ pub(crate) mod tests {
             assert_eq!(total, (VERTICES * INSTANCES) as usize, "each vertex's parameter 0 x");
             assert_eq!(mismatches[0].dword, 4);
         }
+    }
+
+    /// A column of an element streamed whole that the program does not export (parameter
+    /// 0's z) is not compared, on WARP and the card, and the columns after it land where the
+    /// reference has them: vkd3d-proton streams an element whole at its first entry's offset,
+    /// which an entry a column put a column late.
+    #[cfg(windows)]
+    #[test]
+    fn a_vertex_programs_column_it_does_not_export_is_streamed_but_not_compared() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, native, shader) = vertex_program(Vertex::Gap);
+        let shape = vertex_shape(&(bytes, native.clone(), shader.clone()));
+        let runs = reference_runs(&[1, 2], |seed| world(&native, &shape, seed), |w| reference(&native, &shape, w, false));
+        let p = Prepared { native, shader, shape, runs };
+        let hosts: Vec<_> = [true, false].into_iter().filter_map(|warp| shaders::emit::host::adapter(warp).ok()).collect();
+        assert!(!hosts.is_empty(), "no SM 6.6 device");
+        for host in hosts {
+            let v = p.verdict(&[host]);
+            let Verdict::Equal { raced, .. } = v else { panic!("{v:?}") };
+            assert_eq!(raced, 2 * (VERTICES * INSTANCES) as usize, "each vertex's parameter 0 z");
+        }
+    }
+
+    /// A vertex program's clip distances are compared on a host whose stream output captures
+    /// them, and on one whose does not (vkd3d-proton) not, counted.
+    #[cfg(windows)]
+    #[test]
+    fn a_vertex_programs_clip_distances_are_judged_where_the_host_streams_them() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, native, shader) = vertex_program(Vertex::Distances);
+        let shape = vertex_shape(&(bytes, native.clone(), shader.clone()));
+        assert_eq!(shape.draw.as_ref().unwrap().stream[VERTEX_DWORDS..], [(13, 0), (13, 1)].map(|(t, ch)| Some((t, ch, Part::Whole))));
+        let runs = reference_runs(&[1, 2], |seed| world(&native, &shape, seed), |w| reference(&native, &shape, w, false));
+        let p = Prepared { native, shader, shape, runs };
+        let hosts: Vec<_> = [true, false].into_iter().filter_map(|warp| shaders::emit::host::adapter(warp).ok()).collect();
+        assert!(!hosts.is_empty(), "no SM 6.6 device");
+        for host in hosts {
+            let streams = host.streams_distances();
+            match p.verdict(&[host]) {
+                Verdict::Equal { .. } if streams => {}
+                Verdict::Unstreamed { dwords, verdict } if !streams => {
+                    assert_eq!(dwords, 2 * 2 * (VERTICES * INSTANCES) as usize, "two a vertex, two seeds");
+                    assert!(matches!(*verdict, Verdict::Equal { .. }), "{verdict:?}");
+                }
+                v => panic!("streams distances {streams}: {v:?}"),
+            }
+        }
+    }
+
+    /// The dwords the host does not stream ([`Console::unstreamed`]) are not compared,
+    /// and the verdict says how many, as the kind it is otherwise.
+    #[test]
+    fn dwords_the_host_does_not_stream_are_counted_not_compared() {
+        let stream = Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 8].into(), label: "stream output".to_owned(), image: None };
+        let w = World { seed: 1, groups: [1, 1, 1], buffers: vec![stream], views: Vec::new(), tables: Vec::new(), heap: Vec::new(), roots: Vec::new(), constants: Vec::new(), samplers: Vec::new(), drawn: None };
+        let bytes = |words: &[u32]| vec![words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()];
+        let console = |_: &World| Ok(Console { unstreamed: vec![(0, 1)], ..bytes(&[1, 2]).into() });
+        let v = judge(&[1], |_| w.clone(), console, |_| Ok(vec![bytes(&[1, 0])]), Tolerance::default());
+        let Verdict::Unstreamed { dwords: 1, verdict } = &v else { panic!("{v:?}") };
+        assert!(matches!(**verdict, Verdict::Equal { .. }), "{verdict:?}");
+        let (kind, detail) = v.said();
+        assert_eq!(kind, "equal");
+        assert!(detail.ends_with("1 dwords of clip and cull distances not judged: the host's stream output does not capture them"), "{detail}");
     }
 
     /// What [`pixel_program`] is made with: `v_add_f32` in place of the
@@ -9822,8 +23201,9 @@ pub(crate) mod tests {
 
     /// A pixel program (the program, its translation) without a render
     /// target: it drops the pixels whose attribute a.x is negative and
-    /// exports nothing (`exp null`), or with `depth` a.x - 0.5 as its depth.
-    fn bare_program(depth: bool) -> (NativeProgram, HostShader) {
+    /// exports nothing (`exp null`), or with `depth` a.x - 0.5 as its depth; with `early`
+    /// the depth test before it runs (DEPTH_BEFORE_SHADER).
+    fn bare_program(depth: bool, early: bool) -> (NativeProgram, HostShader) {
         use shaders::emit::container::{self, SigElement};
         use shaders::gfx10::Encoding;
         use crate::interp::tests::op;
@@ -9850,13 +23230,144 @@ pub(crate) mod tests {
             io: StageIo::Ps {
                 inputs: vec![PsInput { usage: Usage::Generic, row: 0, mask: 0xF, attr: 0, flat: false, fp16: false, pack2: false, row2: 0 }],
                 input_addr: 0x302,
-                db_shader_control: 0,
+                db_shader_control: u32::from(early) << 12,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let shader = translated_in(&shaders::Container::parse(&bytes).expect("container"), &native);
         (native, shader)
+    }
+
+    /// A pixel program that sums across each quad whether its lanes are helper lanes and,
+    /// where some lane of the wave has a sum, skips writing 0.5 to target 0 (writes 0), as
+    /// 909d7b7af414d9e0 PS_DeferredTextured chooses between sums across quads and each
+    /// lane's own values (the program, its translation, its shape).
+    fn helper_branch_program() -> (NativeProgram, HostShader, Shape) {
+        use shaders::gfx10::Encoding;
+        use crate::interp::tests::{op, v, vop1, vop2};
+        // v_mov_b32_dpp: of `src`, with bound_ctrl and every row and bank.
+        let dpp = |dst: u32, src: u32, perm: u32| [vop1("v_mov_b32", dst, 0xFA), src | perm << 8 | 1 << 19 | 0xFF << 24];
+        let mut words = vec![
+            0xBE82_037E, // s_mov_b32 s2, exec_lo
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            // s_andn2_b32 vcc_lo, exec_lo, s2 (the helper lanes)
+            0x8000_0000 | op(Encoding::Sop2, "s_andn2_b32") << 23 | 106 << 16 | 2 << 8 | 126,
+            vop1("v_mov_b32", 6, 242),
+            vop2("v_cndmask_b32", 5, 128, 6),
+        ];
+        // v8: the quad's sum, across x (quad_perm:[1,0,3,2]), then y ([2,3,0,1]).
+        words.extend(dpp(7, 5, 0xB1));
+        words.push(vop2("v_add_f32", 7, v(5), 7));
+        words.extend(dpp(8, 7, 0x4E));
+        words.push(vop2("v_add_f32", 8, v(7), 8));
+        words.push(vop1("v_mov_b32", 9, 128));
+        // v_cmp_ne_u32 vcc, 0, v8; s_cbranch_vccnz past the write of 0.5.
+        words.extend([0x7C00_0000 | op(Encoding::Vopc, "v_cmp_ne_u32") << 17 | 8 << 9 | 128, 0xBF87_0001, vop1("v_mov_b32", 9, 240)]);
+        words.push(0xBEFE_0302); // s_mov_b32 exec_lo, s2
+        target_program(&words, [9; 4])
+    }
+
+    /// A wave32 pixel program of `words` (after `s_mov_b32 m0, s0`) that exports `srcs` to
+    /// target 0 (the program, its translation, its shape).
+    fn target_program(words: &[u32], srcs: [u8; 4]) -> (NativeProgram, HostShader, Shape) {
+        use shaders::emit::container::{self, SigElement};
+        use shaders::native::{PsInput, Usage};
+        let mut words = [&[0xBEFC_0300][..], words].concat(); // s_mov_b32 m0, s0
+        let [e0, e1] = exp(0, 0xF, true, srcs);
+        words.extend([e0 | 1 << 12, e1, S_ENDPGM]);
+        let element = |name: &str, kind, row, cols| SigElement { name: name.into(), index: 0, kind, comp: 9, interp: 0, row: Some(row), col: 0, cols, usage: 0, half: false };
+        let isg1 = container::signature(&[element("A", 0, 0, 2), element("SV_Position", 3, 1, 4)], true);
+        let bytes = container::build(&[(b"ISG1", &isg1), (b"OSG1", &container::signature(&[element("SV_Target", 16, 0, 4)], false))]);
+        let input = PsInput { usage: Usage::Generic, row: 0, mask: 0xF, attr: 0, flat: false, fp16: false, pack2: false, row2: 0 };
+        let io = StageIo::Ps { inputs: vec![input], input_addr: 0x302, db_shader_control: 0, patches: Vec::new() };
+        let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram { stage: HwStage::Ps, wave64: false, vgprs: 32, layout: Vec::new(), used: Vec::new(), io, code };
+        let shader = translated_in(&shaders::Container::parse(&bytes).expect("container"), &native);
+        let mut shape = shape(&native, &shader).unwrap();
+        shape.draw = Some(pixel_draw(&bytes, &native, &shader).unwrap());
+        (native, shader, shape)
+    }
+
+    /// Every wave of a pixel world holds quads of four pixels among quads of one
+    /// ([`whole_quad`]): [`helper_branch_program`]'s waves each skip the write, for the
+    /// whole quads too, which on their own would not.
+    #[test]
+    fn a_pixel_worlds_waves_hold_whole_quads_among_quads_with_helper_lanes() {
+        let (native, _, shape) = helper_branch_program();
+        let d = shape.draw.as_ref().unwrap();
+        assert!((0..SIDE * SIDE).any(whole_quad) && !(0..SIDE * SIDE).all(whole_quad));
+        let w = world(&native, &shape, 1);
+        let c = run_pixel(&native, d, &w).unwrap();
+        assert!(c.buffers[w.drawn.unwrap().stream].iter().all(|&b| b == 0));
+    }
+
+    /// [`helper_branch_program`] on the card is the reference's: the host's wave takes the
+    /// branch as one, not each lane its own way (which writes 0.5 in a whole quad). Not on
+    /// WARP, which runs a triangle's quads in waves of their own, a whole quad alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_branch_on_the_quads_helper_lanes_on_a_host_is_the_references() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(h) = shaders::emit::host::adapter(false) else { return };
+        let (native, shader, shape) = helper_branch_program();
+        let d = shape.draw.as_ref().unwrap();
+        let on = |w: &World| Ok(vec![host::run_with(&h, &shader, &host::pipeline(&h, &shader, Some(d))?, w)?]);
+        let v = judge(&[1, 2], |seed| world(&native, &shape, seed), |w| run_pixel(&native, d, w), on, Tolerance::default());
+        assert!(matches!(v, Verdict::Equal { seeds: 2, dropped: 0, .. }), "{v:?}");
+    }
+
+    /// A wave32 pixel program's lanes see one console wave, their half of a host wave of 64
+    /// (AMD's pixel waves hold two): each lane's number is under 32, and its rank among the
+    /// lanes of EXEC (`v_mbcnt_lo`) below their count (`s_bcnt1`). Each read the low word of
+    /// the host's ballot, and a lane of the upper half found the lower half's lanes, all of
+    /// them below it.
+    #[cfg(windows)]
+    #[test]
+    fn a_wave32_pixel_lane_finds_itself_among_its_waves_lanes_on_the_card() {
+        use crate::interp::tests::{op, vop1};
+        use shaders::gfx10::Encoding;
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(h) = shaders::emit::host::adapter(false) else { return };
+        let vop3 = |name: &str, dst: u32, s0: u32, s1: u32| [0xD400_0000 | op(Encoding::Vop3, name) << 16 | dst, s0 | s1 << 9];
+        let mut words = vec![0xBE82_037E]; // s_mov_b32 s2, exec_lo
+        words.extend(vop3("v_mbcnt_lo_u32_b32", 7, 193, 128)); // v7: the lane
+        words.extend(vop3("v_mbcnt_lo_u32_b32", 5, 2, 128)); // v5: its rank in EXEC
+        words.push(0xBE80_0000 | 4 << 16 | op(Encoding::Sop1, "s_bcnt1_i32_b32") << 8 | 2); // s4: EXEC's count
+        words.push(vop1("v_mov_b32", 9, 4));
+        let (native, shader, shape) = target_program(&words, [5, 9, 7, 7]);
+        let d = shape.draw.as_ref().unwrap();
+        let w = world(&native, &shape, 1);
+        let out = host::run_with(&h, &shader, &host::pipeline(&h, &shader, Some(d)).unwrap(), &w).unwrap();
+        let dwords: Vec<u32> = out[w.drawn.unwrap().stream].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        for (p, &[rank, count, lane, _]) in dwords.as_chunks::<4>().0.iter().take((SIDE * SIDE) as usize).enumerate() {
+            assert!(rank < count && count <= 32 && lane < 32, "pixel {p}: rank {rank} of {count}, lane {lane}");
+        }
+    }
+
+    /// A wave32 pixel program's first-lane read is its console wave's: the first lane of
+    /// EXEC (its rank `v_mbcnt_lo` 0) reads its own position. A host wave of 64 holds two
+    /// console waves, and the upper one's first lane read the lower one's position.
+    #[cfg(windows)]
+    #[test]
+    fn a_wave32_pixel_first_lane_reads_its_own_waves_first_lane_on_the_card() {
+        use crate::interp::tests::{op, vop1, vop2};
+        use shaders::gfx10::Encoding;
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(h) = shaders::emit::host::adapter(false) else { return };
+        let mut words = vec![0xBE82_037E]; // s_mov_b32 s2, exec_lo
+        words.extend([0xD400_0000 | op(Encoding::Vop3, "v_mbcnt_lo_u32_b32") << 16 | 5, 2 | 128 << 9]); // v5: its rank in EXEC
+        // s4, s5: the first lane's position (v2, v3); v9, v10: this lane's distance from it
+        words.extend([vop1("v_readfirstlane_b32", 4, 256 + 2), vop1("v_readfirstlane_b32", 5, 256 + 3)]);
+        words.extend([vop2("v_sub_f32", 9, 4, 2), vop2("v_sub_f32", 10, 5, 3)]);
+        let (native, shader, shape) = target_program(&words, [5, 9, 10, 10]);
+        let d = shape.draw.as_ref().unwrap();
+        let w = world(&native, &shape, 1);
+        let out = host::run_with(&h, &shader, &host::pipeline(&h, &shader, Some(d)).unwrap(), &w).unwrap();
+        let dwords: Vec<u32> = out[w.drawn.unwrap().stream].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        for (p, &[rank, dx, dy, _]) in dwords.as_chunks::<4>().0.iter().take((SIDE * SIDE) as usize).enumerate() {
+            assert!(rank != 0 || dx == 0 && dy == 0, "pixel {p}: the first lane, {} {} from the position it read", f32::from_bits(dx), f32::from_bits(dy));
+        }
     }
 
     /// A pixel program of a 16-bit input that packs two rows (A, xy, and
@@ -9946,6 +23457,55 @@ pub(crate) mod tests {
         shape
     }
 
+    #[test]
+    fn sparse_render_targets_take_their_colors_in_export_order() {
+        use shaders::emit::container::{self, SigElement};
+        use shaders::native::ExportPatch;
+        let warp = [shaders::emit::host::adapter(true).expect("WARP")];
+        // The same two targets with dense patch slots and with explicit slots.
+        for (second, mask) in [(1, 15), (3, 15), (1, 7)] {
+            let (mut native, original) = pixel_program(Pixel::Right);
+            let old = shaders::Container::parse(&original.dxil).unwrap();
+            let isg1 = old.part(shaders::FourCC::ISG1).unwrap().data;
+            let target = |row| SigElement {
+                name: "SV_Target".into(), index: row, kind: 16, comp: 9, interp: 0,
+                row: Some(row), col: 0, cols: 4, usage: 15, half: false,
+            };
+            let osg1 = container::signature(&[target(0), target(3)], false);
+            let bytes = container::build(&[(b"ISG1", isg1), (b"OSG1", &osg1)]);
+            native.code.truncate(native.code.len() - 12);
+            let StageIo::Ps { patches, .. } = &mut native.io else { unreachable!() };
+            for (mrt, regs) in [(0, [10, 11, 10, 11]), (second, [11, 10, 11, 10])] {
+                let mut code = exp(mrt, if mrt == second { mask } else { 15 }, mrt == second, regs);
+                if mrt == second {
+                    code[0] |= 1 << 12;
+                }
+                patches.push(ExportPatch { mrt, offset: native.code.len() as u32 / 4, code: code.to_vec() });
+                native.code.extend(code.into_iter().flat_map(u32::to_le_bytes));
+            }
+            native.code.extend(S_ENDPGM.to_le_bytes());
+            let shader = translated_in(&shaders::Container::parse(&bytes).unwrap(), &native);
+            let program = (native, shader);
+            let shape = pixel_shape(&program);
+            let (native, shader) = program;
+            let runs = reference_runs(&[1, 2], |s| world(&native, &shape, s), |w| run_pixel(&native, shape.draw.as_ref().unwrap(), w));
+            for (w, c) in &runs {
+                let pixels = &c.as_ref().unwrap().buffers[w.drawn.unwrap().stream];
+                assert!(pixels.chunks_exact(32).any(|p| p[..4] != p[12..16]));
+                for p in pixels.chunks_exact(32) {
+                    assert!(p[4..16].chunks_exact(4).eq(p[16..28].chunks_exact(4).rev()));
+                    if mask == 7 {
+                        assert_eq!(p[28..], CLEARED.to_le_bytes());
+                    } else {
+                        assert_eq!(p[28..], p[..4]);
+                    }
+                }
+            }
+            let verdict = Prepared { native, shader, shape, runs }.verdict(&warp);
+            assert!(matches!(verdict, Verdict::Equal { written: 1.., .. }), "{verdict:?}");
+        }
+    }
+
     /// What [`pixel_program`] leaves in target 0 in world `w`, worked out
     /// by hand (its multiply-add fused or not), and how many pixels it kept.
     fn pixels_by_hand(w: &World, fused: bool) -> (Vec<u8>, usize) {
@@ -9971,7 +23531,8 @@ pub(crate) mod tests {
     /// inputs, its attributes and loaded
     /// registers as the stage data has them, and streams its target; the
     /// world draws a triangle for each pixel that holds the pixel's centre
-    /// and no other, the same item at its corners.
+    /// and no other (of a [`whole_quad`], its first pixel's the block's four
+    /// centres, the others' none), the same item at its corners.
     #[test]
     fn a_pixel_programs_draw_is_a_triangle_a_pixel_whose_corners_hold_one_item() {
         use shaders::io::{Barycentric, Input};
@@ -9979,7 +23540,7 @@ pub(crate) mod tests {
         let shape = pixel_shape(&program);
         let d = shape.draw.as_ref().unwrap();
         assert_eq!((d.item_dwords, d.position_row), (12, 2));
-        assert_eq!(d.stream, [(0, 0, Part::Whole), (0, 1, Part::Whole), (0, 2, Part::Whole), (0, 3, Part::Whole)]);
+        assert_eq!(d.stream, [(0, 0, Part::Whole), (0, 1, Part::Whole), (0, 2, Part::Whole), (0, 3, Part::Whole)].map(Some));
         let p = d.pixel.as_ref().unwrap();
         let (float, index) = ((true, false), (false, false));
         assert_eq!(p.item, [float, float, index, index, index, index, index, index, float, float, float, float]);
@@ -10004,12 +23565,16 @@ pub(crate) mod tests {
             let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
             // Clockwise on the screen: every centre inside is to the right of each edge.
             let inside = |p: [f32; 2]| (0..3).all(|k| edge(xy[k], xy[(k + 1) % 3], p) > 0.0);
+            // (in a whole quad's block the first pixel's triangle holds the four centres, the
+            // others' none)
+            let at = at as u32;
             for other in 0..SIDE * SIDE {
                 let centre = [(other % SIDE) as f32 + 0.5, (other / SIDE) as f32 + 0.5];
-                assert_eq!(inside(centre), other as usize == at, "pixel {at}, centre {other}");
+                let holds = if whole_quad(at) { at == block_first(at) && block_first(other) == at } else { other == at };
+                assert_eq!(inside(centre), holds, "pixel {at}, centre {other}");
             }
         }
-        assert!(values.len() > 60, "each pixel its own values");
+        assert!(values.len() > 48, "each quad its own values");
         // A special seed's items too are finite, which the reference interpolates.
         for seed in 1..=4 {
             let w = world(&program.0, &shape, SPECIAL | seed);
@@ -10025,6 +23590,25 @@ pub(crate) mod tests {
         assert_eq!(fed(isg.clone()).iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>(), [(0, Some(0), 2), (0, Some(1), 1), (3, Some(2), 4)]);
         isg.retain(|e| e.kind != 3);
         assert_eq!(fed(isg).iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>(), [(0, Some(0), 2), (0, Some(1), 1), (3, Some(2), 4)]);
+    }
+
+    #[test]
+    fn in_place_pixel_waves_keep_overlapping_helpers_together() {
+        let mut ids = quads();
+        group_pixel_blocks(&mut ids);
+        for size in [8, 16] {
+            let mut seen = vec![None; (SIDE * SIDE) as usize];
+            for (wave, group) in ids.chunks(size).enumerate() {
+                assert!(group.iter().any(|q| q.len() == 1));
+                for &id in group.iter().flatten() {
+                    assert!(seen[id as usize].replace(wave).is_none());
+                }
+            }
+            for id in 0..SIDE * SIDE {
+                assert!(seen[id as usize].is_some());
+                assert_eq!(seen[id as usize], seen[block_first(id) as usize]);
+            }
+        }
     }
 
     /// The reference keeps the pixels the valid mask keeps, each with what
@@ -10053,19 +23637,218 @@ pub(crate) mod tests {
             assert_eq!(c.unfused.map(|u| u[stream].to_vec()), (unfused != fused).then_some(unfused));
         }
         assert!(cleared > all / 8 && cleared < all / 2 && differ > 0, "{cleared} of {all} cleared, {differ} unfused");
-        // A wave (a row of eight quads here) starts with only its triangles'
-        // own pixels in EXEC: its first lane is the row's first pixel's.
+        // A wave (of eight quads here) starts with only its triangles' own
+        // pixels in EXEC: its first lane is its first quad's first pixel's.
         let first = pixel_program(Pixel::First);
         let w = world(&first.0, &shape, 1);
         let mut by_hand = pixels_by_hand(&w, true).0;
-        for (at, texel) in by_hand.chunks_mut(16).enumerate().filter(|(_, t)| t[..4] != CLEARED.to_bits().to_le_bytes()) {
-            texel[8..12].copy_from_slice(&((at as u32 / SIDE) as f32 + 0.5).to_bits().to_le_bytes());
+        for wave in quads().chunks(8) {
+            let y = (wave[0][0] / SIDE) as f32 + 0.5;
+            for &at in wave.iter().flatten() {
+                let texel = &mut by_hand[16 * at as usize..][..16];
+                if texel[..4] != CLEARED.to_bits().to_le_bytes() {
+                    texel[8..12].copy_from_slice(&y.to_bits().to_le_bytes());
+                }
+            }
         }
         assert_eq!(*run_pixel(&first.0, d, &w).unwrap().buffers[w.drawn.unwrap().stream], by_hand);
     }
 
     /// A pixel world's targets start cleared: the pixels a program keeps are written, whatever
     /// it exports (zeros too), and those it drops are not.
+    #[test]
+    fn depth_mask_triangles_address_distinct_bits_per_primitive() {
+        let program = pixel_program(Pixel::Right);
+        let mut shape = pixel_shape(&program);
+        shape.entries.push(Entry { place: Place::Table { slot: 1, entry: 3 }, kind: Kind::Constants, uav: false });
+        shape.reach.push((1, 4));
+        let mut w = world(&program.0, &shape, 2);
+        let mut items = vec![vec![42; 8]; (3 * SIDE * SIDE) as usize];
+        depth_mask_pixels(&mut w, &mut items, 1);
+        let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+        let buffer = w.views[table.entries[3].unwrap()].buffer;
+        assert_eq!(&w.buffers[buffer].bytes[..8], &(SIDE as f32).to_le_bytes().repeat(2));
+        for (at, tri) in items.chunks_exact(3).enumerate() {
+            let at = at as u32;
+            for v in tri {
+                let coord = |i: usize| (f32::from_bits(v[i]) * SIDE as f32) as u32;
+                assert_eq!(coord(4) + SIDE * coord(5), if whole_quad(at) { block_first(at) } else { at });
+                assert_eq!((&v[..4], &v[6..]), (&[42; 4][..], &[42; 2][..]));
+            }
+        }
+    }
+
+    #[test]
+    fn visible_fade_changes_only_the_upper_half_of_the_flat_attribute() {
+        let program = pixel_program(Pixel::Right);
+        let mut shape = pixel_shape(&program);
+        let pixel = shape.draw.as_mut().unwrap().pixel.as_mut().unwrap();
+        let row = pixel.attributes.iter().find(|a| a.0 == 0).unwrap().1;
+        pixel.item[4 * row as usize + 1] = (false, false);
+        let mut native = program.0;
+        for at in [144, 152, 156] {
+            let mut code = vec![0u8; 168];
+            for (offset, op) in [
+                (68, 0xc832_0102u32), (at, 0xcc20_1807), (at + 4, 0x1a02_190c), (164, 0x7c28_0f06),
+            ] {
+                code[offset..offset + 4].copy_from_slice(&op.to_le_bytes());
+            }
+            native.code = code.clone().into();
+            assert_eq!(&*test_seeds(&code, &shape, &[3]), &[3]);
+            assert_eq!(&*test_seeds(&code, &shape, &[1, 3]), &[1, 3, VISIBLE_QUAD]);
+            let mut expected = world(&native, &shape, 3);
+            expected.seed = VISIBLE_QUAD;
+            let draw = expected.drawn.unwrap();
+            let high = 16 * row as usize + 6;
+            for v in Arc::make_mut(&mut expected.buffers[draw.vertices].bytes).chunks_exact_mut(draw.stride as usize) {
+                v[high..high + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            }
+            assert_eq!(world(&native, &shape, VISIBLE_QUAD), expected);
+            code[at + 4] ^= 1;
+            assert!(visibility(&code, &shape).is_none());
+        }
+    }
+
+    #[test]
+    fn voxel_draws_preserve_requested_seeds_and_add_each_axis_once() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0x1ebddb6e03ff73d9u64.to_le_bytes());
+        let shape = pixel_shape(&pixel_program(Pixel::Right));
+        let [x, y, z] = VOXEL_DRAWS;
+        assert_eq!(&*test_seeds(&code, &shape, &[9]), &[9]);
+        assert_eq!(&*test_seeds(&code, &shape, &[1, y, 3]), &[1, y, 3, x, z]);
+        assert!(!voxel_draw(&code, &Shape::default()));
+        code[16] ^= 1;
+        assert!(!voxel_draw(&code, &shape));
+    }
+
+    #[test]
+    fn a_quad_mask_adds_a_visible_draw_without_changing_the_originals() {
+        let program = pixel_program(Pixel::Right);
+        let mut shape = pixel_shape(&program);
+        let mut native = program.0;
+        let mut code = vec![0u8; 144];
+        for (at, op) in [
+            (36, 0xbe86_0309u32), (44, 0xf408_0003), (48, 0xfa00_0000),
+            (88, 0x7d84_0e81), (96, 0xf428_0500), (100, 0xfa00_0010),
+            (116, 0x7d84_0e82), (128, 0x7d84_0e83), (140, 0x7c28_0ef2),
+        ] {
+            code[at..at + 4].copy_from_slice(&op.to_le_bytes());
+        }
+        let place = Place::Table { slot: 1, entry: 0 };
+        shape.entries.push(Entry { place, kind: Kind::Structured(128), uav: false });
+        shape.reach.push((1, 1));
+        let batch = [1, 2, 3, 4, VISIBLE_QUAD];
+        assert_eq!(&*test_seeds(&code, &shape, &[3]), &[3]);
+        assert_eq!(&*test_seeds(&code, &shape, &batch[..4]), &batch);
+        assert_eq!(&*test_seeds(&code, &shape, &batch), &batch);
+        native.code = code.clone().into();
+        let original = world(&native, &shape, 3);
+        let visible = world(&native, &shape, VISIBLE_QUAD);
+        let table = visible.tables.iter().find(|t| t.slot == 1).unwrap();
+        let buffer = visible.views[table.entries[0].unwrap()].buffer;
+        let mut expected = original.buffers[buffer].bytes.to_vec();
+        expected[16..32].copy_from_slice(&1f32.to_le_bytes().repeat(4));
+        assert_eq!(&visible.buffers[buffer].bytes[..], &expected);
+        for seed in [1, 2, 4] {
+            let mut retry = world(&native, &shape, seed);
+            show_quad(&mut retry, 0);
+            assert_eq!(retry, world(&native, &shape, VISIBLE_MASK | seed));
+        }
+        let mut late = code.clone();
+        late.splice(80..80, [0; 960]);
+        late.splice(1068..1068, [0; 64]);
+        assert_eq!(quad_mask(&late, &shape), Some(0));
+        late[116 + 960 + 64 + 1] ^= 2;
+        assert_eq!(quad_mask(&late, &shape), None);
+        let mut no_discard = code.clone();
+        no_discard[140..144].fill(0);
+        assert_eq!(quad_mask(&no_discard, &shape), None);
+        for seed in [7, 8, 9] {
+            let mut retry = world(&native, &shape, seed);
+            show_quad(&mut retry, 0);
+            assert_eq!(retry, world(&native, &shape, VISIBLE_MASK | seed));
+        }
+        assert!(lighting_views(&shape).is_none());
+        for views in [lit_views(0, 60, 48), lit_views(1, 10, 64), lit_views(1, 14, 64)] {
+            let mut lit = shape.clone();
+            for (pick, dim) in views {
+                let sample = if dim == 5 { "image_sample_c_lz" } else { "image_sample_l" };
+                let view = |d| ImageUse::of(sample, d, 1, false).unwrap();
+                let kind = Kind::Image(view(1).and(view(dim)).unwrap());
+                lit.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
+            }
+            assert_eq!(lighting_views(&lit), Some(views));
+            let mut fire = [0; 24];
+            fire[16..].copy_from_slice(&TEXTURED_FIRE.to_le_bytes());
+            let seeds = [1, 2, LIT_QUAD + 6, LIT_QUAD + 3, LIT_QUAD + 13];
+            assert_eq!(&*test_seeds(&fire, &lit, &[1]), &[1]);
+            assert_eq!(&*test_seeds(&fire, &lit, &[1, 2]), &seeds);
+            assert_eq!(&*test_seeds(&fire, &lit, &seeds), &seeds);
+            for seed in LIT_INPUTS {
+                let w = world(&native, &lit, LIT_QUAD + seed);
+                assert_eq!(w.seed, LIT_QUAD + seed);
+                let mut types: Vec<_> = w.buffers.iter().filter_map(|b| b.image.map(|d| d.ty)).collect();
+                types.sort_unstable();
+                assert_eq!(types, [11, 11, 13]);
+                let data = &w.buffers[buffer].bytes;
+                assert_eq!(data[..4], 1f32.to_le_bytes());
+                assert_eq!(data[16..32], 1f32.to_le_bytes().repeat(4));
+            }
+            let mut early = code.clone();
+            early.resize(180, 0);
+            for (from, to) in [(140, 176), (128, 164), (116, 152), (88, 136)] {
+                early.copy_within(from..from + 4, to);
+                early[from..from + 4].fill(0);
+            }
+            assert_eq!(quad_mask(&early, &lit), Some(0));
+            early[136] ^= 1;
+            assert!(quad_mask(&early, &lit).is_none());
+            let mut unmasked = native.clone();
+            unmasked.code = early.into();
+            let draw = world(&unmasked, &lit, LIT_QUAD + 6);
+            assert_eq!(draw.buffers[buffer], world(&unmasked, &lit, 6).buffers[buffer]);
+            let mut shifted = code.clone();
+            shifted[48] = 32;
+            lit.entries.push(Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Structured(128), uav: false });
+            assert_eq!(quad_mask(&shifted, &lit), Some(1));
+            lit.entries.pop();
+            lit.entries.last_mut().unwrap().place = Place::Heap { pick: lit_views(1, 15, 64)[2].0, offset: 0 };
+            assert!(lighting_views(&lit).is_none());
+        }
+        code[48] = 32;
+        assert_eq!(quad_mask(&code, &shape), None);
+        shape.entries.push(Entry { place: Place::Table { slot: 1, entry: 1 }, kind: Kind::Structured(128), uav: false });
+        shape.reach[0] = (1, 2);
+        code.splice(80..80, [0; 256]);
+        assert_eq!(quad_mask(&code, &shape), Some(1));
+        native.code = code.clone().into();
+        let original = world(&native, &shape, 3);
+        let mut expected = original.clone();
+        show_quad(&mut expected, 1);
+        assert_eq!(world(&native, &shape, VISIBLE_QUAD), expected);
+        code[36] = 8;
+        assert_eq!(quad_mask(&code, &shape), None);
+    }
+
+    #[test]
+    fn a_rounding_replay_cannot_erase_a_pixel() {
+        let program = pixel_program(Pixel::Right);
+        let shape = pixel_shape(&program);
+        let w = world(&program.0, &shape, 1);
+        let stream = w.drawn.unwrap().stream;
+        let mut c = run_pixel(&program.0, shape.draw.as_ref().unwrap(), &w).unwrap();
+        let mut missing = c.buffers.clone();
+        missing[stream] = w.buffers[stream].bytes.clone();
+        c.approximate = None;
+        c.nudged.push(missing.clone());
+        let result = judge_streamed(
+            &vec![(w, Ok(c))], |_| Ok(vec![missing.clone()]), |_| Default::default(),
+            Tolerance::default(), shape.draw.as_ref(), &mut AgreementStats::default(),
+        );
+        assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+    }
+
     #[test]
     fn a_pixel_worlds_targets_start_cleared_so_that_only_the_pixels_kept_are_written() {
         use crate::interp::tests::vop1;
@@ -10107,12 +23890,18 @@ pub(crate) mod tests {
         let shape = pixel_shape(&program);
         let d = shape.draw.as_ref().unwrap();
         let mut back = 0;
+        // (a pixel faces as its block's first's triangle where its quad is whole: its own
+        // covers nothing)
+        let faces = |w: &World| {
+            let c = clockwise(w, d);
+            (0..SIDE * SIDE).map(|p| c[if whole_quad(p) { block_first(p) } else { p } as usize]).collect::<Vec<_>>()
+        };
         for seed in 1..=2 {
-            assert!(clockwise(&world(&right.0, &rights, seed), d).iter().all(|&c| c));
+            assert!(faces(&world(&right.0, &rights, seed)).iter().all(|&c| c));
             let w = world(&program.0, &shape, seed);
             let c = run_pixel(&program.0, d, &w).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
             let mut by_hand = pixels_by_hand(&w, true).0;
-            for (p, front) in clockwise(&w, d).into_iter().enumerate() {
+            for (p, front) in faces(&w).into_iter().enumerate() {
                 if !front && by_hand[16 * p..][..4] != CLEARED.to_bits().to_le_bytes() {
                     back += 1;
                     by_hand.copy_within(16 * p + 4..16 * p + 8, 16 * p + 8);
@@ -10204,14 +23993,14 @@ pub(crate) mod tests {
     /// The depth a pixel of [`bare_program`] leaves, worked out by hand: of
     /// a pixel kept, its triangle's, or with `depth` a.x - 0.5 clamped to 0
     /// to 1; 0 at each it drops.
-    fn depths_by_hand(w: &World, d: &Draw, depth: bool) -> Vec<u8> {
+    fn depths_by_hand(w: &World, d: &Draw, depth: bool, early: bool) -> Vec<u8> {
         let drawn = w.drawn.unwrap();
         let items = w.buffers[drawn.vertices].bytes.chunks(drawn.stride as usize).step_by(3);
         items
             .flat_map(|item| {
                 let dword = |k: usize| u32::from_le_bytes(item[4 * k..4 * k + 4].try_into().unwrap());
                 let a = f32::from_bits(dword(0));
-                let z = if a < 0.0 { 0 } else if depth { (a - 0.5).clamp(0.0, 1.0).to_bits() } else { dword(4 * d.position_row as usize + 2) };
+                let z = if a < 0.0 && !early { 0 } else if depth { (a - 0.5).clamp(0.0, 1.0).to_bits() } else { dword(4 * d.position_row as usize + 2) };
                 z.to_le_bytes()
             })
             .collect()
@@ -10270,22 +24059,25 @@ pub(crate) mod tests {
     }
 
     /// alone, a dword a pixel: the reference gives its triangle's where the
-    /// program keeps the pixel, or what the program wrote clamped to 0 to 1.
+    /// program keeps the pixel, or what the program wrote clamped to 0 to 1; tested
+    /// before the program, its triangle's also where the program drops it, as the
+    /// host's ForceEarlyDepthStencil writes it (e06396004d18c51b
+    /// PS_ResolvePortalReflection, which drops every pixel of its worlds).
     #[test]
     fn a_pixel_program_without_a_target_is_drawn_for_its_depth() {
-        for depth in [false, true] {
-            let program = bare_program(depth);
+        for (depth, early) in [(false, false), (true, false), (false, true)] {
+            let program = bare_program(depth, early);
             let shape = pixel_shape(&program);
             let d = shape.draw.as_ref().unwrap();
             let p = d.pixel.as_ref().unwrap();
-            assert_eq!(d.stream, [(8, 0, Part::Whole)]);
-            assert!(p.depth && p.targets.is_empty(), "{p:?}");
+            assert_eq!(d.stream, [Some((8, 0, Part::Whole))]);
+            assert!(p.depth && p.targets.is_empty() && p.early == early, "{p:?}");
             let mut clamped = [0; 2];
             for seed in 1..=4 {
                 let w = world(&program.0, &shape, seed);
-                let by_hand = depths_by_hand(&w, d, depth);
+                let by_hand = depths_by_hand(&w, d, depth, early);
                 let kept = by_hand.chunks(4).filter(|z| *z != [0; 4]).count();
-                assert!(kept > 0 && kept < (SIDE * SIDE) as usize, "{kept}");
+                assert!(kept > 0 && (early || kept < (SIDE * SIDE) as usize), "{kept}");
                 let drawn = w.drawn.unwrap();
                 assert_eq!(*run_pixel(&program.0, d, &w).unwrap().buffers[drawn.stream], by_hand, "seed {seed}");
                 for a in w.buffers[drawn.vertices].bytes.chunks(drawn.stride as usize).step_by(3).map(|i| f32::from_le_bytes(i[..4].try_into().unwrap())) {
@@ -10305,8 +24097,8 @@ pub(crate) mod tests {
         let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let hosts: Vec<_> = [true, false].into_iter().filter_map(|warp| shaders::emit::host::adapter(warp).ok()).collect();
         assert!(!hosts.is_empty(), "no SM 6.6 device");
-        for depth in [false, true] {
-            let program = bare_program(depth);
+        for (depth, early) in [(false, false), (true, false), (false, true)] {
+            let program = bare_program(depth, early);
             let shape = pixel_shape(&program);
             let d = shape.draw.as_ref().unwrap();
             for h in &hosts {

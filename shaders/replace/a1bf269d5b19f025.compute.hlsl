@@ -100,14 +100,42 @@ groupshared uint lds[640];
 uint lds_ld(uint a) { uint i = a >> 2u; return i < 640u ? lds[i] : 0u; }
 void lds_st(uint a, uint v) { uint i = a >> 2u; if (i < 640u) lds[i] = v; }
 
+// Group zero uses LDS words 576..607 for subtotals of eight adjacent
+// bins. Each thread adds the complete blocks and the partial block
+// before it in its 64-bin segment, independent of host wave width.
+// Other groups can reach the scan only on an exceptional count or
+// group index. Keep their original addressing and ordering.
+uint prefix64(uint t, uint g)
+{
+    if (g == 0u)
+    {
+        uint base = t & ~7u;
+        if ((t & 7u) == 0u)
+        {
+            uint total = 0u;
+            [unroll] for (uint k = 0u; k < 8u; ++k) total += lds[base + k];
+            lds[576u + (t >> 3u)] = total;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint sum = 0u;
+        [unroll] for (uint i = 0u; i < 7u; ++i)
+        {
+            if (i < (t & 7u)) sum += lds[base + i];
+            if (i < ((t >> 3u) & 7u)) sum += lds[576u + ((t & ~63u) >> 3u) + i];
+        }
+        return sum;
+    }
+    uint below = 0u;
+    for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
+    return below;
+}
+
 [numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
     uint g = group.x + ud[1].z;                 // s6
     uint t = (g << 8u) + index;                 // v7, 0x24
     uint t4 = t << 2u;                          // v5, 0x40
-
-    lds_st(t4, 0u);                             // 0x54
 
     // 0x60: the count, the dword at byte g * 32 of table 1 +0x0's buffer.
     uint ce = table_entry(ud[1].y, 0u);
@@ -116,6 +144,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint off = g << 5u;
     uint at = off + shift;
     uint n = counts.Load((min(at < shift ? off : at, MAX_BYTE) >> 2u) << 2u);
+    // All lanes read the same count. For 1 <= g < 32 and n <= 2^27,
+    // chunk <= 2^19 and 256 <= t <= 8191, so chunk*t fits in uint
+    // and starts at or beyond n. No iteration can touch either list.
+    if (n == 0u || (g - 1u < 31u && n <= 0x08000000u)) return;
+
+    lds_st(t4, 0u);                             // 0x54
     uint list_a = min(table_entry(ud[1].y, 0x20u), NULL_SLOT);   // 0x44
     uint list_b = min(table_entry(ud[1].y, 0x40u), NULL_SLOT);   // 0x4c
     GroupMemoryBarrierWithGroupSync();          // 0x6c
@@ -147,8 +181,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
     // The scan (0x12c-0x268).
     uint bin = lds_ld(t4);                      // 0x12c
-    uint below = 0u;                            // 0x138-0x1a8
-    for (uint j = t & ~63u; j != t; ++j) below += lds_ld(j << 2u);
+    uint below = prefix64(t, g);                // 0x138-0x1a8
     GroupMemoryBarrierWithGroupSync();
     if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x1c0-0x1d4
     GroupMemoryBarrierWithGroupSync();            // 0x1e4
@@ -198,8 +231,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 
     // The scan again (0x39c-0x4a8).
     bin = lds_ld(t4);                           // 0x39c
-    below = 0u;                                 // 0x3a4-0x414
-    for (uint j2 = t & ~63u; j2 != t; ++j2) below += lds_ld(j2 << 2u);
+    below = prefix64(t, g);                     // 0x3a4-0x414
     GroupMemoryBarrierWithGroupSync();
     if ((t & 63u) == 63u) lds_st(1028u + ((t >> 6u) << 2u), below + bin);   // 0x41c-0x424
     GroupMemoryBarrierWithGroupSync();            // 0x434

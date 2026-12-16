@@ -31,7 +31,7 @@ pub struct Row {
     pub key: String,
     pub stage: String,
     /// `emitted`, `replaced` (the counts are the translation's, the
-    /// pipeline the replacement's) or `failed`.
+    /// pipeline the replacement's), `ir-only` (export stage) or `failed`.
     pub status: &'static str,
     pub translate_us: u64,
     /// With `--pipelines`.

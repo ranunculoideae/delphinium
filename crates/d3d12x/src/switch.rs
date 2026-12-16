@@ -19,7 +19,7 @@ pub fn on(name: &str) -> bool {
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
-fn value_on(name: &str, value: Option<&OsStr>) -> bool {
+pub(crate) fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     match said(value) {
         Said::Unset | Said::Off => false,
         Said::On => true,

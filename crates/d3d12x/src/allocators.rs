@@ -29,14 +29,16 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The kinds of allocator: for direct lists, for the copy queue's, and for
 /// the compute queue's (`crate::queues::COMPUTE_TYPE`). The copy queue is a
 /// compute queue: its lists copy buffers and scatter the fed heap
-/// (`crate::heapfeed::record_scatter`).
+/// (`crate::heapfeed::record_scatter`). DMA is reserved for pure COPY lists.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 pub(crate) const COMPUTE: usize = 2;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+pub(crate) const DMA: usize = 3;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 4] = [
     D3D12_COMMAND_LIST_TYPE_DIRECT,
     crate::queues::COMPUTE_TYPE,
     crate::queues::COMPUTE_TYPE,
+    D3D12_COMMAND_LIST_TYPE_COPY,
 ];
 
 /// One allocator and what it is used for.
@@ -109,7 +111,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 4]> = Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -127,7 +129,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 3],
+    by_kind: [Vec<Arc<Pooled>>; 4],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -182,7 +184,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> =
-        const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
+        const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -249,7 +251,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
                 return Err(windows::core::Error::empty());
             };
             let label = match kind {
-                COPY => "copy command allocator",
+                COPY | DMA => "copy command allocator",
                 COMPUTE => "compute command allocator",
                 _ => "command allocator",
             };

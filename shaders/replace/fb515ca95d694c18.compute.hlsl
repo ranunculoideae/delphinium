@@ -15,8 +15,10 @@
 //   which every candidate of a query has passed, are true; its first-lane reads (v_readfirstlane: on the
 //   console the wave is at one instance) are the lane's own value and the texture is indexed per lane
 //   (NonUniformResourceIndex). It is called for each non-opaque candidate in the query's Proceed loop;
-//   where it decides to commit (the decision all ones) the candidate is committed and the walk ends
-//   (accept-first). Opaque candidates are committed by the query and end it (accept-first);
+//   on acceptance, save the candidate directly and end the walk. Accept-first needs no further
+//   traversal. On Windows AMD, committing the non-opaque hit and then reading the committed
+//   fields changed the shadow value on inputs 1044, 1052, 1055 and 1059. Use the committed
+//   fields only for opaque hits, which the query accepts automatically;
 // - the reads after a site of the committed hit's fields through the node pointers it leaves are the
 //   query's committed fields: instance +52 rt_contribution, +60 (a base for the triangle's address) 0,
 //   triangle +48 rt_geometry << 8, triangle +52/+56 by the pointer's kind rt_primitive. They are set at
@@ -35,8 +37,8 @@
 // - the triangle and instance pointers: 1 on a hit, 0 on a miss (the code tests != 0 and & 4, and
 //   addresses the field loads above with them);
 // - t: the committed t on a hit, else the walk's t max at E;
-// - the barycentrics I and J: CommittedTriangleBarycentrics .x and .y on a hit, else their value at E;
-// - the hit kind (near sites): 0xFE on a front face, 0xFF on a back face (CommittedTriangleFrontFace,
+// - the barycentrics I and J: triangle barycentrics .x and .y on a hit, else their value at E;
+// - the hit kind (near sites): 0xFE on a front face, 0xFF on a back face (triangle front face,
 //   which holds the instance's winding), else its value at E;
 // - the walk's count of passes (count), which the code takes past 0xfffe as shadowed: the candidate
 //   loop's count (the stop, below);
@@ -2563,11 +2565,18 @@ void comp_main()
                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                             {
-                                                rq.CommitNonOpaqueTriangleHit();
+                                            rq_hit = true;
+                                            rq_t = rq.CandidateTriangleRayT();
+                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                            rq_front = rq.CandidateTriangleFrontFace();
+                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                            rt_geometry = rq.CandidateGeometryIndex();
+                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                rq.Abort();
                                                 break;
                                             }
                                         }
-                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                         {
                                             rq_hit = true;
                                             rq_t = rq.CommittedRayT();
@@ -2893,11 +2902,18 @@ void comp_main()
                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                             {
-                                                                rq.CommitNonOpaqueTriangleHit();
+                                                            rq_hit = true;
+                                                            rq_t = rq.CandidateTriangleRayT();
+                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                rq.Abort();
                                                                 break;
                                                             }
                                                         }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
                                                             rq_t = rq.CommittedRayT();
@@ -3293,11 +3309,18 @@ void comp_main()
                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
-                                                            rq.CommitNonOpaqueTriangleHit();
+                                                        rq_hit = true;
+                                                        rq_t = rq.CandidateTriangleRayT();
+                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                            rq.Abort();
                                                             break;
                                                         }
                                                     }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
                                                         rq_t = rq.CommittedRayT();
@@ -4578,11 +4601,18 @@ void comp_main()
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                     {
-                                                        rq.CommitNonOpaqueTriangleHit();
+                                                    rq_hit = true;
+                                                    rq_t = rq.CandidateTriangleRayT();
+                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                        rq.Abort();
                                                         break;
                                                     }
                                                 }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
                                                     rq_t = rq.CommittedRayT();
@@ -4836,11 +4866,18 @@ void comp_main()
                                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
-                                                                        rq.CommitNonOpaqueTriangleHit();
+                                                                    rq_hit = true;
+                                                                    rq_t = rq.CandidateTriangleRayT();
+                                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                        rq.Abort();
                                                                         break;
                                                                     }
                                                                 }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
                                                                     rq_t = rq.CommittedRayT();
@@ -5134,11 +5171,18 @@ void comp_main()
                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
-                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                rq_hit = true;
+                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                    rq.Abort();
                                                                     break;
                                                                 }
                                                             }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
                                                                 rq_t = rq.CommittedRayT();
@@ -7904,11 +7948,18 @@ void comp_main()
                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
-                                                            rq.CommitNonOpaqueTriangleHit();
+                                                        rq_hit = true;
+                                                        rq_t = rq.CandidateTriangleRayT();
+                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                            rq.Abort();
                                                             break;
                                                         }
                                                     }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
                                                         rq_t = rq.CommittedRayT();
@@ -8247,11 +8298,18 @@ void comp_main()
                                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                         {
-                                                                            rq.CommitNonOpaqueTriangleHit();
+                                                                        rq_hit = true;
+                                                                        rq_t = rq.CandidateTriangleRayT();
+                                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                            rq.Abort();
                                                                             break;
                                                                         }
                                                                     }
-                                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;
                                                                         rq_t = rq.CommittedRayT();
@@ -8652,11 +8710,18 @@ void comp_main()
                                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
-                                                                        rq.CommitNonOpaqueTriangleHit();
+                                                                    rq_hit = true;
+                                                                    rq_t = rq.CandidateTriangleRayT();
+                                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                        rq.Abort();
                                                                         break;
                                                                     }
                                                                 }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
                                                                     rq_t = rq.CommittedRayT();
@@ -10088,11 +10153,18 @@ void comp_main()
                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
-                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                rq_hit = true;
+                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                    rq.Abort();
                                                                     break;
                                                                 }
                                                             }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
                                                                 rq_t = rq.CommittedRayT();
@@ -10342,11 +10414,18 @@ void comp_main()
                                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                                 {
-                                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                                rq_hit = true;
+                                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                                    rq.Abort();
                                                                                     break;
                                                                                 }
                                                                             }
-                                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                             {
                                                                                 rq_hit = true;
                                                                                 rq_t = rq.CommittedRayT();
@@ -10625,11 +10704,18 @@ void comp_main()
                                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                             {
-                                                                                rq.CommitNonOpaqueTriangleHit();
+                                                                            rq_hit = true;
+                                                                            rq_t = rq.CandidateTriangleRayT();
+                                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                                rq.Abort();
                                                                                 break;
                                                                             }
                                                                         }
-                                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
                                                                             rq_t = rq.CommittedRayT();
@@ -13713,11 +13799,18 @@ void comp_main()
                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                             {
-                                                rq.CommitNonOpaqueTriangleHit();
+                                            rq_hit = true;
+                                            rq_t = rq.CandidateTriangleRayT();
+                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                            rq_front = rq.CandidateTriangleFrontFace();
+                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                            rt_geometry = rq.CandidateGeometryIndex();
+                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                rq.Abort();
                                                 break;
                                             }
                                         }
-                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                         {
                                             rq_hit = true;
                                             rq_t = rq.CommittedRayT();
@@ -14035,11 +14128,18 @@ void comp_main()
                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                             {
-                                                                rq.CommitNonOpaqueTriangleHit();
+                                                            rq_hit = true;
+                                                            rq_t = rq.CandidateTriangleRayT();
+                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                rq.Abort();
                                                                 break;
                                                             }
                                                         }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
                                                             rq_t = rq.CommittedRayT();
@@ -14422,11 +14522,18 @@ void comp_main()
                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
-                                                            rq.CommitNonOpaqueTriangleHit();
+                                                        rq_hit = true;
+                                                        rq_t = rq.CandidateTriangleRayT();
+                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                            rq.Abort();
                                                             break;
                                                         }
                                                     }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
                                                         rq_t = rq.CommittedRayT();
@@ -15689,11 +15796,18 @@ void comp_main()
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                     {
-                                                        rq.CommitNonOpaqueTriangleHit();
+                                                    rq_hit = true;
+                                                    rq_t = rq.CandidateTriangleRayT();
+                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                        rq.Abort();
                                                         break;
                                                     }
                                                 }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
                                                     rq_t = rq.CommittedRayT();
@@ -15947,11 +16061,18 @@ void comp_main()
                                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
-                                                                        rq.CommitNonOpaqueTriangleHit();
+                                                                    rq_hit = true;
+                                                                    rq_t = rq.CandidateTriangleRayT();
+                                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                        rq.Abort();
                                                                         break;
                                                                     }
                                                                 }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
                                                                     rq_t = rq.CommittedRayT();
@@ -16245,11 +16366,18 @@ void comp_main()
                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
-                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                rq_hit = true;
+                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                    rq.Abort();
                                                                     break;
                                                                 }
                                                             }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
                                                                 rq_t = rq.CommittedRayT();
@@ -19001,11 +19129,18 @@ void comp_main()
                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
-                                                            rq.CommitNonOpaqueTriangleHit();
+                                                        rq_hit = true;
+                                                        rq_t = rq.CandidateTriangleRayT();
+                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                            rq.Abort();
                                                             break;
                                                         }
                                                     }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
                                                         rq_t = rq.CommittedRayT();
@@ -19352,11 +19487,18 @@ void comp_main()
                                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                         {
-                                                                            rq.CommitNonOpaqueTriangleHit();
+                                                                        rq_hit = true;
+                                                                        rq_t = rq.CandidateTriangleRayT();
+                                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                            rq.Abort();
                                                                             break;
                                                                         }
                                                                     }
-                                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;
                                                                         rq_t = rq.CommittedRayT();
@@ -19770,11 +19912,18 @@ void comp_main()
                                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
-                                                                        rq.CommitNonOpaqueTriangleHit();
+                                                                    rq_hit = true;
+                                                                    rq_t = rq.CandidateTriangleRayT();
+                                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                        rq.Abort();
                                                                         break;
                                                                     }
                                                                 }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
                                                                     rq_t = rq.CommittedRayT();
@@ -21214,11 +21363,18 @@ void comp_main()
                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
-                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                rq_hit = true;
+                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                    rq.Abort();
                                                                     break;
                                                                 }
                                                             }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
                                                                 rq_t = rq.CommittedRayT();
@@ -21466,11 +21622,18 @@ void comp_main()
                                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                                 {
-                                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                                rq_hit = true;
+                                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                                    rq.Abort();
                                                                                     break;
                                                                                 }
                                                                             }
-                                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                             {
                                                                                 rq_hit = true;
                                                                                 rq_t = rq.CommittedRayT();
@@ -21743,11 +21906,18 @@ void comp_main()
                                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                             {
-                                                                                rq.CommitNonOpaqueTriangleHit();
+                                                                            rq_hit = true;
+                                                                            rq_t = rq.CandidateTriangleRayT();
+                                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                                rq.Abort();
                                                                                 break;
                                                                             }
                                                                         }
-                                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
                                                                             rq_t = rq.CommittedRayT();
@@ -24695,11 +24865,18 @@ void comp_main()
                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                         {
-                                            rq.CommitNonOpaqueTriangleHit();
+                                        rq_hit = true;
+                                        rq_t = rq.CandidateTriangleRayT();
+                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                        rq_front = rq.CandidateTriangleFrontFace();
+                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                        rt_geometry = rq.CandidateGeometryIndex();
+                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                            rq.Abort();
                                             break;
                                         }
                                     }
-                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                     {
                                         rq_hit = true;
                                         rq_t = rq.CommittedRayT();
@@ -24995,11 +25172,18 @@ void comp_main()
                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
-                                                            rq.CommitNonOpaqueTriangleHit();
+                                                        rq_hit = true;
+                                                        rq_t = rq.CandidateTriangleRayT();
+                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                            rq.Abort();
                                                             break;
                                                         }
                                                     }
-                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
                                                         rq_t = rq.CommittedRayT();
@@ -25359,11 +25543,18 @@ void comp_main()
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                     {
-                                                        rq.CommitNonOpaqueTriangleHit();
+                                                    rq_hit = true;
+                                                    rq_t = rq.CandidateTriangleRayT();
+                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                        rq.Abort();
                                                         break;
                                                     }
                                                 }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
                                                     rq_t = rq.CommittedRayT();
@@ -26621,11 +26812,18 @@ void comp_main()
                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                 {
-                                                    rq.CommitNonOpaqueTriangleHit();
+                                                rq_hit = true;
+                                                rq_t = rq.CandidateTriangleRayT();
+                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                    rq.Abort();
                                                     break;
                                                 }
                                             }
-                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                             {
                                                 rq_hit = true;
                                                 rq_t = rq.CommittedRayT();
@@ -26861,11 +27059,18 @@ void comp_main()
                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
-                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                rq_hit = true;
+                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                    rq.Abort();
                                                                     break;
                                                                 }
                                                             }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
                                                                 rq_t = rq.CommittedRayT();
@@ -27127,11 +27332,18 @@ void comp_main()
                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                             {
-                                                                rq.CommitNonOpaqueTriangleHit();
+                                                            rq_hit = true;
+                                                            rq_t = rq.CandidateTriangleRayT();
+                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                rq.Abort();
                                                                 break;
                                                             }
                                                         }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
                                                             rq_t = rq.CommittedRayT();
@@ -29841,11 +30053,18 @@ void comp_main()
                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                     {
-                                                        rq.CommitNonOpaqueTriangleHit();
+                                                    rq_hit = true;
+                                                    rq_t = rq.CandidateTriangleRayT();
+                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                        rq.Abort();
                                                         break;
                                                     }
                                                 }
-                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
                                                     rq_t = rq.CommittedRayT();
@@ -30183,11 +30402,18 @@ void comp_main()
                                                                     if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
-                                                                        rq.CommitNonOpaqueTriangleHit();
+                                                                    rq_hit = true;
+                                                                    rq_t = rq.CandidateTriangleRayT();
+                                                                    rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                    rq_front = rq.CandidateTriangleFrontFace();
+                                                                    rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                    rt_geometry = rq.CandidateGeometryIndex();
+                                                                    rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                        rq.Abort();
                                                                         break;
                                                                     }
                                                                 }
-                                                                if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
                                                                     rq_t = rq.CommittedRayT();
@@ -30589,11 +30815,18 @@ void comp_main()
                                                                 if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
-                                                                    rq.CommitNonOpaqueTriangleHit();
+                                                                rq_hit = true;
+                                                                rq_t = rq.CandidateTriangleRayT();
+                                                                rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                rq_front = rq.CandidateTriangleFrontFace();
+                                                                rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                rt_geometry = rq.CandidateGeometryIndex();
+                                                                rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                    rq.Abort();
                                                                     break;
                                                                 }
                                                             }
-                                                            if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                            if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
                                                                 rq_t = rq.CommittedRayT();
@@ -31972,11 +32205,18 @@ void comp_main()
                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                             {
-                                                                rq.CommitNonOpaqueTriangleHit();
+                                                            rq_hit = true;
+                                                            rq_t = rq.CandidateTriangleRayT();
+                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                rq.Abort();
                                                                 break;
                                                             }
                                                         }
-                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
                                                             rq_t = rq.CommittedRayT();
@@ -32198,11 +32438,18 @@ void comp_main()
                                                                             if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                             {
-                                                                                rq.CommitNonOpaqueTriangleHit();
+                                                                            rq_hit = true;
+                                                                            rq_t = rq.CandidateTriangleRayT();
+                                                                            rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                            rq_front = rq.CandidateTriangleFrontFace();
+                                                                            rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                            rt_geometry = rq.CandidateGeometryIndex();
+                                                                            rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                                rq.Abort();
                                                                                 break;
                                                                             }
                                                                         }
-                                                                        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                        if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
                                                                             rq_t = rq.CommittedRayT();
@@ -32434,11 +32681,18 @@ void comp_main()
                                                                         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
                                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                         {
-                                                                            rq.CommitNonOpaqueTriangleHit();
+                                                                        rq_hit = true;
+                                                                        rq_t = rq.CandidateTriangleRayT();
+                                                                        rq_bary = rq.CandidateTriangleBarycentrics();
+                                                                        rq_front = rq.CandidateTriangleFrontFace();
+                                                                        rt_contribution = rq.CandidateInstanceContributionToHitGroupIndex();
+                                                                        rt_geometry = rq.CandidateGeometryIndex();
+                                                                        rt_primitive = rq.CandidatePrimitiveIndex();
+                                                                            rq.Abort();
                                                                             break;
                                                                         }
                                                                     }
-                                                                    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                                                                    if (!rq_hit && rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;
                                                                         rq_t = rq.CommittedRayT();

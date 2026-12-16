@@ -33,8 +33,6 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let (title, visuals) = loader::hle::runtime::read_package(exe);
     d3d12x::set_window_host(&crate::window::WINDOW);
-    crate::window::on_alt_enter(loader::hle::settings::alt_enter_switched);
-    loader::hle::settings::on_set_borderless(crate::window::set_borderless);
     loader::hle::modules::lifecycle::on_window_chrome_message(crate::window::alt_enter);
     crate::window::on_presenter_message(Some(loader::hle::modules::lifecycle::presenter_message));
     crate::window::set_window_visuals(
@@ -183,10 +181,14 @@ pub fn run(
     }
     let _pad_release = PadReleaseGuard;
     // The settings file before the hooks that read it.
-    loader::hle::settings::load(loader::hle::runtime::title().settings_file());
-    let res = loader::hle::settings::output(crate::window::display_size());
+    let settings_file = loader::hle::runtime::title().settings_file();
+    loader::hle::settings::load(settings_file.clone());
+    let window_size = loader::hle::settings::window_size(&settings_file);
+    crate::window::set_startup_window(window_size.dimensions());
+    loader::hle::modules::lifecycle::set_window_size(window_size.dimensions());
+    let res = loader::hle::settings::output(crate::window::display_size(), window_size);
     let series_s = matches!(console, Console::SeriesS);
-    if matches!(res, (3440, 1440) | (5120, 1440)) {
+    if u64::from(res.0) * 9 != u64::from(res.1) * 16 {
         let legacy = d3d12x::hud_layout::selected_virtual_size(res)
             .context("HUD dimensions exceed supported texture limits")?;
         crate::hud_virtual::install(image.base(), &hash, &original, res)?;
@@ -745,7 +747,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| loader::hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 16] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 15] = [
         ("controls", "DELPHINIUM_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -799,7 +801,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "DELPHINIUM_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "DELPHINIUM_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "DELPHINIUM_DISPLAY_MODE", |v| (v == "windowed").then_some("windowed")),
         ("panel_corner", "DELPHINIUM_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),

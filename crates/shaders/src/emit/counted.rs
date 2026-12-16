@@ -1,4 +1,4 @@
-//! Loops that count to a literal: a loop whose one back edge is taken on a
+//! Loops with a proven bound. A loop whose one back edge is taken on a
 //! compare of a counter with a constant, where the counter starts at a
 //! constant and is stepped by a constant once a pass, ends after a number
 //! of passes the code states. The lowering leaves the iteration limit
@@ -18,7 +18,8 @@
 //! function of the join wherever its instruction stands in the loop; a
 //! scalar instruction runs in every thread that reaches it
 //! (`structure::Structured::guards`), so every thread makes the same
-//! passes.
+//! passes. A second form counts from zero to a guarded, clamped scalar
+//! instead of a literal. See `clamped`.
 
 use std::collections::HashMap;
 
@@ -175,15 +176,60 @@ impl<'a> Counted<'a> {
         }
     }
 
-    /// The passes the loop at `header` makes each time it is entered, if it
-    /// counts to a literal (the module's comment). `back` tells the
-    /// header's predecessors that are back edges.
-    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
+    /// Polygon distance loops skip zero, then compare ++i with
+    /// min(count, 1024). Prove the guard and the comparison refer to
+    /// the same invariant SSA value. Without the guard a zero count
+    /// would require 2^32 increments. A separate latch can copy the
+    /// incremented value back before falling through to the header.
+    fn clamped(&self, header: usize, at: usize, latch: usize) -> Option<u32> {
+        let h = &self.p.blocks[header];
+        if header == 0 || h.preds.len() != 2 { return None; }
+        let entry = h.preds[1 - at];
+        let pre = &self.p.blocks[entry];
+        let [guard] = *pre.preds.as_slice() else { return None };
+        if entry == 0 || pre.exit != Exit::Jump(header) { return None; }
+        if latch != header {
+            let l = &self.p.blocks[latch];
+            if latch == 0 || l.preds != [header] || l.exit != Exit::Jump(header) { return None; }
+        }
+        let g = &self.p.blocks[guard];
+        let Exit::Branch { taken: exit, not_taken } = g.exit else { return None };
+        if not_taken != entry || exit == entry || exit == latch || exit == header
+            || h.exit != (Exit::Branch { taken: latch, not_taken: exit }) {
+            return None;
+        }
+        let comparison = |b: usize, op| {
+            let branch = self.p.blocks[b].insts.last()?;
+            let [(Reg::Scc, scc)] = branch.reads.as_slice() else { return None };
+            (branch.name() == op).then(|| self.inst(*scc)).flatten()
+        };
+        let (Rel::Eq, false, 0, bound) = compare(comparison(guard, "s_cbranch_scc1")?)? else { return None };
+        let clamp = self.inst(bound)?;
+        if self.made[&bound].0 != guard || clamp.name() != "s_min_u32" { return None; }
+        let Fields::Sop { src, .. } = &clamp.fields else { return None };
+        let [_, k] = src.as_slice() else { return None };
+        let limit = immediate(*k)?;
+        if !(1..=1024).contains(&limit) { return None; }
+
+        let cmp = comparison(header, "s_cbranch_scc0")?;
+        let [(Reg::S(_), next), (Reg::S(_), end)] = cmp.reads.as_slice() else { return None };
+        if cmp.name() != "s_cmp_eq_u32" || *end != bound { return None; }
+        let (counter, 1) = stepped(self.inst(*next)?)? else { return None };
+        let phi = h.phis.iter().find(|f| f.value == counter)?;
+        (phi.args.len() == 2 && self.constant(phi.args[1 - at]) == Some(0)
+            && self.source(phi.args[at]) == *next).then_some(limit)
+    }
+
+    /// The backward branch target and maximum passes per entry.
+    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<(usize, u32)> {
         let h = &self.p.blocks[header];
         let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
         let (at, &latch) = latches.next()?;
         if latches.next().is_some() {
             return None;
+        }
+        if let Some(limit) = self.clamped(header, at, latch) {
+            return Some((latch, limit));
         }
         let l = &self.p.blocks[latch];
         let Exit::Branch { taken, not_taken } = l.exit else { return None };
@@ -225,10 +271,65 @@ impl<'a> Counted<'a> {
         let mut c = start?;
         for n in 1..=FOLLOWED {
             if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
-                return Some(n);
+                return Some((header, n));
             }
             c = c.wrapping_add(step);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{emit::literal_loop_passes, ir};
+
+    fn polygon_loop(split: bool) -> Vec<u32> {
+        let mut words = vec![
+            0x839e_ff00, 1024, // s30 = min(s0, 1024)
+            0xbf06_801e,       // s_cmp_eq_u32 s30, 0
+            0xbf85_0006,       // skip the loop on zero
+            0xbe90_0380,       // s16 = 0
+            0xbf82_0000,       // jump to header
+            0x8101_8110,       // s1 = s16 + 1
+            0xbf06_1e01,       // s_cmp_eq_u32 s1, s30
+            0xbe90_0301,       // s16 = s1
+            0xbf84_fffc,       // repeat while different
+            0xbf81_0000,       // s_endpgm
+        ];
+        if split {
+            // Enter past the copy and branch back to it from the test.
+            words[5] += 1;
+            words[6..9].rotate_right(1);
+        }
+        words
+    }
+
+    fn bounds(words: Vec<u32>) -> Vec<(usize, u32)> {
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        literal_loop_passes(&ir::build(&code, true, 4).unwrap())
+    }
+
+    #[test]
+    fn guarded_clamps_use_the_actual_branch_destination() {
+        for split in [false, true] {
+            assert_eq!(bounds(polygon_loop(split)), [(24, 1024)]);
+        }
+    }
+
+    #[test]
+    fn unproven_counts_keep_the_stage_limit() {
+        for (at, replacement) in [
+            (1, 1025),          // larger than the supported clamp
+            (2, 0xbf06_801d),   // guard on a different register
+            (3, 0xbf84_0006),   // enter on zero
+            (4, 0xbe90_0381),   // start at one
+            (6, 0x8101_8210),   // skip odd endpoints
+            (7, 0xbf06_1d01),   // compare with a different bound
+            (8, 0xbe90_0302),   // carry a different counter
+        ] {
+            let mut code = polygon_loop(false);
+            code[at] = replacement;
+            assert!(bounds(code).is_empty(), "instruction {at}");
+        }
     }
 }

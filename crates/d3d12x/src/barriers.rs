@@ -654,7 +654,7 @@ pub(crate) struct Read {
     /// given what the depth texture holds behind the first kind, the depth
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
-    twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    twins: Vec<TwinEntry>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -773,6 +773,33 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
     }
+}
+
+pub(crate) type TwinEntry = (bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6]);
+
+/// Only batch independent copies into committed colour twins. Bound the
+/// duplicate scan and fall back to serial copies for more complex groups.
+fn batch_inputs<T: Iterator<Item = Option<usize>> + Clone + ExactSizeIterator>(entries: T) -> bool {
+    (2..=16).contains(&entries.len()) && entries.clone().enumerate().all(|(i, key)| {
+        key.is_some() && !entries.clone().take(i).any(|prev| prev == key)
+    })
+}
+
+/// A single-plane array with one mip can use one CopyResource when the
+/// next entries name all its layers in order. Never bridge a different
+/// resource, a missing layer, or a transition in the opposite direction.
+fn complete_layers([mips, layers, planes]: [u32; 3], mut ranges: impl Iterator<Item = Option<[u32; 6]>>) -> usize {
+    if mips != 1 || planes != 1 || layers < 2 {
+        return 1;
+    }
+    for layer in 0..layers {
+        match ranges.next() {
+            Some(Some([index, 0, ..])) if index == layer => {}
+            Some(Some([0, 1, index, 1, 0, 1])) if index == layer => {}
+            _ => return 1,
+        }
+    }
+    layers as usize
 }
 
 /// Only a transition across the UAV boundary with contents to preserve
@@ -1069,8 +1096,23 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     (&read.copies[at], texture.sub, texture.layout[1], says, invalidates, reset)
                 }),
         );
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+        let mut pending = read.twins.as_slice();
+        while let Some((entering, at, twin, sub)) = pending.first() {
+            if *entering {
+                pending = &pending[1..];
+                continue;
+            }
+            let depth = &read.copies[*at];
+            let n = if twin.through.is_none() && twin.plane.is_none() && depth.shape() == twin.colour.shape() {
+                complete_layers(depth.shape(), pending.iter().map(|(enter, i, other, range)| {
+                    (!enter && std::sync::Arc::ptr_eq(other, twin) && std::sync::Arc::ptr_eq(&read.copies[*i], depth))
+                        .then_some(*range)
+                }))
+            } else {
+                1
+            };
+            list.twin_out(depth, twin, if n > 1 { WHOLE } else { *sub }, n as u64);
+            pending = &pending[n..];
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1082,8 +1124,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+        if batch_inputs(read.twins.iter().map(|(enter, _, twin, sub)| {
+            (*enter && *sub == WHOLE && twin.through.is_none() && twin.plane.is_none())
+                .then_some(std::sync::Arc::as_ptr(&twin.colour) as usize)
+        })) {
+            list.twin_inputs(&read.copies, &read.twins);
+        } else {
+            for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+                list.twin_in(&read.copies[*at], twin, *sub);
+            }
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -1705,6 +1754,39 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_batch_distinct_simple_twin_inputs() {
+        assert!(!batch_inputs([].into_iter()));
+        assert!(!batch_inputs([Some(1)].into_iter()));
+        assert!(batch_inputs([Some(1), Some(2)].into_iter()));
+        assert!(batch_inputs((0..9).map(Some)));
+        assert!(batch_inputs((0..16).map(Some)));
+        assert!(!batch_inputs((0..17).map(Some)));
+        for i in 0..9 {
+            assert!(!batch_inputs((0..9).map(|k| (k != i).then_some(k))));
+            assert!(!batch_inputs((0..9).map(|k| Some(if k == i { (k + 1) % 9 } else { k }))));
+        }
+    }
+
+    #[test]
+    fn twin_array_requires_exact_coverage_in_order() {
+        let index = |i| Some([i, 0, 0, 0, 0, 0]);
+        let range = |i| Some([0, 1, i, 1, 0, 1]);
+        let shape = [1, 3, 1];
+        let count = |x: [_; 3]| complete_layers(shape, x.into_iter());
+        assert_eq!(count([index(0), range(1), index(2)]), 3);
+        assert_eq!(complete_layers([1, 6, 1], (0..6).map(range)), 6);
+        assert_eq!(complete_layers(shape, (0..2).map(index)), 1);
+        assert_eq!(count([index(0), None, index(2)]), 1);
+        assert_eq!(count([index(0), index(2), index(1)]), 1);
+        assert_eq!(count([index(0), index(1), index(1)]), 1);
+        assert_eq!(count([Some(WHOLE), index(1), index(2)]), 1);
+        assert_eq!(count([Some([0, 1, 0, 2, 0, 1]), index(1), index(2)]), 1);
+        for other in [[2, 3, 1], [1, 3, 2], [1, 1, 1], [1, 0, 1]] {
+            assert_eq!(complete_layers(other, (0..6).map(index)), 1);
+        }
+    }
 
     #[test]
     fn twins_preserve_contents_only_across_uav_transitions() {

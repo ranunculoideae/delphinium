@@ -141,6 +141,15 @@ pub fn census(container: &[u8]) -> Option<Census> {
     of_bitcode(program.bitcode)
 }
 
+/// True only for emitter bitcode with a single body containing just `ret void`.
+/// A count of one instruction alone could also describe a branch to itself.
+pub fn returns_immediately(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else { return false };
+    let Some(part) = c.part(FourCC::DXIL) else { return false };
+    let Ok(program) = DxilProgram::parse(part.data) else { return false };
+    read(program.bitcode).is_some_and(|r| r.only_return())
+}
+
 /// What a value is, as far as the census needs to know.
 #[derive(Clone, Copy, PartialEq)]
 enum Value {
@@ -161,6 +170,8 @@ const TYPE_BLOCK: u64 = 17;
 #[derive(Default)]
 struct Reader {
     census: Census,
+    bodies: usize,
+    void_return: bool,
     /// Per type: whether it is a function type returning void.
     void_fn: Vec<bool>,
     void: Vec<bool>,
@@ -171,6 +182,10 @@ struct Reader {
 
 /// [`census`] of the bitcode itself.
 pub(super) fn of_bitcode(bytes: &[u8]) -> Option<Census> {
+    Some(read(bytes)?.census)
+}
+
+fn read(bytes: &[u8]) -> Option<Reader> {
     let mut bits = Bits {
         data: bytes,
         pos: 32,
@@ -186,10 +201,14 @@ pub(super) fn of_bitcode(bytes: &[u8]) -> Option<Census> {
         }
         r.block(&mut bits)?;
     }
-    Some(r.census)
+    Some(r)
 }
 
 impl Reader {
+    fn only_return(&self) -> bool {
+        self.bodies == 1 && self.census.blocks == 1 && self.census.instructions == 1 && self.void_return
+    }
+
     /// A block, after its ENTER_SUBBLOCK abbreviation id.
     fn block(&mut self, bits: &mut Bits) -> Option<()> {
         let id = bits.vbr(8)?;
@@ -205,6 +224,7 @@ impl Reader {
         }
         let outer = self.values.len();
         if id == FUNCTION_BLOCK {
+            self.bodies += 1;
             self.block = 0;
         }
         let mut ops = Vec::new();
@@ -345,6 +365,7 @@ impl Reader {
             }
             // RET; BR: [target] or [then, else, condition]
             10 | 11 => {
+                self.void_return |= code == 10 && ops.is_empty();
                 if ops.len() == 3 {
                     self.census.branches += 1;
                 }
@@ -415,6 +436,20 @@ impl Bits<'_> {
 mod tests {
     use super::super::bitcode::{Attr, Bin, Module, Term, pred};
     use super::{Census, of_bitcode};
+
+    #[test]
+    fn a_single_branch_is_not_a_return() {
+        for (term, empty) in [(Term::Ret, true), (Term::Br(0), false)] {
+            let mut m = Module::default();
+            let void = m.void();
+            let fty = m.func_ty(void, vec![]);
+            m.ptr(fty);
+            m.function("main", fty, None, true);
+            let entry = m.new_block();
+            m.terminate(entry, term);
+            assert_eq!(super::read(&m.write()).unwrap().only_return(), empty);
+        }
+    }
 
     /// A module of every kind counted, written as `emit` writes them: each
     /// count is exact, and void calls and stores take no value number.
@@ -504,6 +539,7 @@ mod tests {
         m.call(exit, discard, vec![k82, f]);
         m.terminate(exit, Term::Ret);
 
+        assert!(!super::read(&m.write()).unwrap().only_return());
         let got = of_bitcode(&m.write()).expect("our own bitcode");
         let want = Census {
             // 6 in entry, 10 in the header, 2 in exit

@@ -115,7 +115,7 @@ pub mod render_tests;
 #[cfg(all(any(test, feature = "testing"), windows))]
 mod test_gpu;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, extended_pixel_loop, rules_for, set_nvidia_wine};
 pub mod census;
 pub mod sites;
 /// The container writer, for `shader-diff` (a console container's signatures: its tests' and
@@ -140,7 +140,20 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use container::SigElement;
 pub use sampler::StaticSampler;
-pub use lower::{LOOP_LIMIT, half_outputs, host_uses_wave32, input_half, integer_image_loads, packed_half, set_host_max_wave};
+/// Backward branch offsets (destinations) and upper bounds on trips for
+/// loops exempt from the stage limit. Leave duplicated destinations
+/// ambiguous and keep the limit for them.
+pub fn literal_loop_passes(p: &crate::ir::Program) -> Vec<(usize, u32)> {
+    let (order, rank) = crate::ir::rpo_with_index(&p.blocks);
+    let counted = counted::Counted::new(p);
+    order.into_iter().filter_map(|b| {
+        let (target, passes) = counted.passes(b, |q| rank[q] != usize::MAX && rank[b] <= rank[q])?;
+        let offset = p.blocks[target].offset;
+        (p.blocks.iter().filter(|other| other.offset == offset).count() == 1).then_some((offset, passes))
+    }).collect()
+}
+
+pub use lower::{LOOP_LIMIT, early_depth, half_outputs, host_uses_wave32, input_half, integer_image_loads, packed_half, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_VIEWS, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -599,6 +612,31 @@ fn emit_forms(
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if rule == Some(by_hash::Rule::LanePairs) {
+            // This program has no cross-wave LDS or group barriers. Keep the
+            // original dispatch dimensions, with two uniform iterations per group.
+            if let Some(tile) = by_hash::current_lowering().serial_cascade {
+                let mut half = native.clone();
+                if let crate::native::StageIo::Cs(cs) = &mut half.io
+                    && cs.threads == [8, 16, 1] && cs.lds_bytes() == 0
+                {
+                    cs.threads[1] = 8;
+                    // The first active lane reads a flag shared across the tile.
+                    // Both host waves must agree which lanes took these branches.
+                    let branches: Vec<_> = p.blocks.iter().enumerate().filter_map(|(i, b)| {
+                        let inst = b.insts.last()?;
+                        (tile.branches.contains(&inst.machine.offset)
+                            && inst.name() == "s_cbranch_execz").then_some(i)
+                    }).collect();
+                    if branches.len() == tile.branches.len() {
+                        let trial = lower::with_console_branches(|| {
+                            widen_with(c, &half, p, true, branches, Some((st, io, res)))
+                        });
+                        if done(&trial) {
+                            return trial.map(|(shader, _)| shader);
+                        }
+                    }
+                }
+            }
             let paired = lane_pairs(c, native, p, st, io, res);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);

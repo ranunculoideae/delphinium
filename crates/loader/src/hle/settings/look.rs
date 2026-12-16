@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Display",
         &[
-            ("Output", &["*console", "+display_mode", "frame_rate", "sync_interval"]),
+            ("Output", &["*console", "+window_size", "frame_rate", "sync_interval"]),
             ("Picture", &["gamma"]),
             ("Output", &["+stretch"]),
             ("Menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -612,11 +612,12 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
+                    let custom = super::extra::custom_value(s, i);
                     let values: Vec<String> = o.values.iter().map(|v| v.1.to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| matches!(v.0, "0" | "1"));
                     Line::Row {
                         label: o.label.to_owned(),
-                        value: values[at].clone(),
+                        value: custom.unwrap_or_else(|| values[at].clone()),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
@@ -736,10 +737,10 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
+            let custom = super::extra::custom_value(s, i);
             let mut notes = if matches!(
                 o.key,
-                "display_mode"
-                    | "graphics_preset"
+                "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
@@ -750,13 +751,16 @@ fn view(s: &State) -> View {
             } else {
                 vec!["Takes effect at the next start.".to_owned()]
             };
+            if let Some(ref c) = custom {
+                notes.push(format!("Custom value in settings.ini: {c}."));
+            }
             if super::extra::fixed(i) {
                 notes.push(format!("Fixed by {}: the menu’s choice is not used.", o.first.unwrap_or("")));
             }
             (
                 o.label.to_owned(),
                 o.about.to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (v.1.to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| (v.1.to_owned(), custom.is_none() && j == at)).collect(),
                 notes,
             )
         }

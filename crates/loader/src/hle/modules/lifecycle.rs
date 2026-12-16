@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -151,6 +151,65 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Requested fixed-size client dimensions (`w | (h << 32)`), or `0` for fullscreen/default.
+static WINDOW_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the fixed-size client dimensions for top-level title windows (`None` for fullscreen).
+pub fn set_window_size(size: Option<(u32, u32)>) {
+    let packed = size.map_or(0, |(w, h)| u64::from(w) | (u64::from(h) << 32));
+    WINDOW_SIZE.store(packed, Ordering::Release);
+}
+
+fn configured_window_size() -> Option<(u32, u32)> {
+    let packed = WINDOW_SIZE.load(Ordering::Acquire);
+    (packed != 0).then_some((packed as u32, (packed >> 32) as u32))
+}
+
+fn fixed_window_style(style: u32) -> u32 {
+    (style | wm::WS_CAPTION | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX)
+        & !(wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX | wm::WS_POPUP)
+}
+
+fn configure_window(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, i32, i32, i32, i32) {
+    if parent.is_null()
+        && (style & wm::WS_CHILD) == 0
+        && width >= 320
+        && height >= 200
+        && let Some((cw, ch)) = configured_window_size()
+    {
+        let style = fixed_window_style(style);
+        let mut rect = RECT { left: 0, top: 0, right: cw as i32, bottom: ch as i32 };
+        // SAFETY: plain frame-size query for our style and client dimensions.
+        unsafe { wm::AdjustWindowRectEx(&mut rect, style, 0, ex_style) };
+        let (ow, oh) = (rect.right - rect.left, rect.bottom - rect.top);
+        let mut area = RECT::default();
+        // SAFETY: `area` receives the primary monitor's work area.
+        let known = unsafe {
+            wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0)
+        };
+        let (w, h) = if known != 0 { fit_into(&area, ow, oh) } else { (ow, oh) };
+        let (left, top) = if known != 0 {
+            (
+                area.left + (area.right - area.left - w) / 2,
+                area.top + (area.bottom - area.top - h) / 2,
+            )
+        } else {
+            (x, y)
+        };
+        return (style, left, top, w, h);
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (style, x, y, width, height)
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -165,8 +224,8 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (style, x, y, width, height) = configure_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (fitted / fixed-window adjusted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -191,8 +250,8 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (style, x, y, width, height) = configure_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (fitted / fixed-window adjusted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,

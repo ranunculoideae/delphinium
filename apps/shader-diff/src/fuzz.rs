@@ -32,8 +32,9 @@ pub struct Fuzzed {
 }
 
 /// The worlds `start`, then copies of them, each with one to four dwords drawn anew: one
-/// the reference read in the world it copies, in a buffer but `kept`'s; one of the draw's
-/// inputs ([`inputs`]); or (one in four) a root constant; or (half of them, as cmplog) one
+/// the reference read in the world it copies, in a buffer but `kept`'s (and not on a cube's
+/// face edge); one of the draw's
+/// inputs ([`places`]); or (one in four) a root constant; or (half of them, as cmplog) one
 /// near an operand of a compare it made moved toward the other ([`copy`]); half of them of the
 /// worlds kept, if any. Of [`FUZZ`] copies, made
 /// [`BATCH`] at a time until their wave instructions (a copy's own, or if it stopped the world's it
@@ -64,7 +65,9 @@ pub(crate) fn steered(
         t.compared.retain(|&at, _| by(at));
         Some(t)
     };
-    let mut pool: Vec<_> = start.iter().filter_map(|w| Some((w.clone(), took(w)?))).collect();
+    let mut pool: Vec<_> = start.iter().filter_map(|w| Some((w.clone(), took(w)?, None))).collect();
+    // A retained world's reads and protected buffers never change. Build its
+    // mutation sites once, leaving the choice of compare and value to each copy.
     let mut all = diff::Took::default();
     pool.iter().for_each(|p| all.add(&p.1));
     let steps = pool.iter().map(|p| 4 * p.1.length).max().unwrap_or(0).clamp(COPY_STEPS, crate::interp::STEP_BUDGET);
@@ -83,7 +86,9 @@ pub(crate) fn steered(
                 // Half the time of the worlds kept, as they took what no other did.
                 let from = if pool.len() > first && rng.below(2) == 0 { first } else { 0 };
                 let k = from + rng.below((pool.len() - from) as u32) as usize;
-                (k, copy(&pool[k], &kept(&pool[k].0), shape, &all, &mut rng))
+                let (w, took, sites) = &mut pool[k];
+                let places = sites.get_or_insert_with(|| places(w, took, &kept(w), shape));
+                (k, copy(w, took, places, &all, &mut rng))
             })
             .collect();
         let run = |w: &World| {
@@ -100,7 +105,7 @@ pub(crate) fn steered(
                 all.add(&t);
                 w.seed = 1000 + out.len() as u64;
                 out.push(w.clone());
-                pool.push((w, t));
+                pool.push((w, t, None));
             }
         }
     }
@@ -108,40 +113,57 @@ pub(crate) fn steered(
     Fuzzed { worlds: out, copies, cut }
 }
 
-/// The inputs of world `w`'s draw a copy may draw anew, each a buffer and the bytes of the
-/// dwords that hold one value: every dword of a vertex's item; of a pixel program's, each
-/// dword of a pixel's in its three vertices alike, but its position, which places it, and
-/// its clip and cull distances, which keep it.
-fn inputs(shape: &Shape, w: &World) -> Vec<(usize, Vec<usize>)> {
-    let (Some(d), Some(drawn)) = (&shape.draw, w.drawn) else { return Vec::new() };
-    let (stride, len) = (drawn.stride as usize, w.buffers[drawn.vertices].bytes.len());
-    match &d.pixel {
-        None => (0..len).step_by(4).map(|at| (drawn.vertices, vec![at])).collect(),
-        Some(p) => (0..len)
-            .step_by(3 * stride)
-            .flat_map(|v| {
-                let free = p.item.iter().enumerate().filter(|(i, k)| !k.1 && i / 4 != d.position_row as usize);
-                free.map(move |(i, _)| (drawn.vertices, (0..3).map(|n| v + n * stride + 4 * i).collect()))
-            })
-            .collect(),
+/// A dword, or the same pixel input at all three vertices.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    buffer: usize,
+    at: usize,
+    stride: usize,
+}
+
+impl Place {
+    fn write(self, w: &mut World, value: u32) {
+        let bytes = std::sync::Arc::make_mut(&mut w.buffers[self.buffer].bytes);
+        for i in 0..if self.stride == 0 { 1 } else { 3 } {
+            let at = self.at + i * self.stride;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
     }
 }
 
-/// A copy of world `w` with one to four of the dwords `took` read (none in the buffers
-/// `kept`), of its draw's inputs or of its root constants drawn anew ([`fuzzed`]); `seen`
-/// what the worlds kept so far took.
-fn copy((w, took): &(World, diff::Took), kept: &[usize], shape: &Shape, seen: &diff::Took, rng: &mut diff::Rng) -> World {
-    let mut w = w.clone();
-    let mut places: Vec<(usize, Vec<usize>)> = took
+/// Mutable dwords the parent read, excluding protected buffers and cube edges.
+pub(crate) fn places(w: &World, took: &diff::Took, kept: &[usize], shape: &Shape) -> Vec<Place> {
+    let mut places: Vec<Place> = took
         .read
         .iter()
         .filter_map(|&a| {
             let k = w.buffers.iter().position(|b| (b.address..b.address + b.bytes.len() as u64).contains(&a))?;
             let at = (a - w.buffers[k].address) as usize;
-            (!kept.contains(&k) && at + 4 <= w.buffers[k].bytes.len()).then_some((k, vec![at]))
+            let edge = w.buffers[k].image.is_some_and(|d| d.ty == 11 && (at..at + 4).any(|b| diff::cube_edge(&d, b).1));
+            (!kept.contains(&k) && !edge && at + 4 <= w.buffers[k].bytes.len()).then_some(Place { buffer: k, at, stride: 0 })
         })
         .collect();
-    places.extend(inputs(shape, &w));
+    let (Some(d), Some(draw)) = (&shape.draw, w.drawn) else { return places };
+    let (buffer, stride) = (draw.vertices, draw.stride as usize);
+    let len = w.buffers[buffer].bytes.len();
+    if let Some(p) = &d.pixel {
+        // Change all three vertices alike, preserving position and clip/cull distances.
+        for v in (0..len).step_by(3 * stride) {
+            for (i, item) in p.item.iter().enumerate() {
+                if !item.1 && i / 4 != d.position_row as usize {
+                    places.push(Place { buffer, at: v + 4 * i, stride });
+                }
+            }
+        }
+    } else {
+        places.extend((0..len).step_by(4).map(|at| Place { buffer, at, stride: 0 }));
+    }
+    places
+}
+
+/// Draw one to four dwords anew, guided by compares and coverage so far.
+pub(crate) fn copy(w: &World, took: &diff::Took, places: &[Place], seen: &diff::Took, rng: &mut diff::Rng) -> World {
+    let mut w = w.clone();
     // Half the copies of a world that compared, as cmplog: one of its compares (half the time
     // of those no world kept has seen come out both ways, if any: the one that gates a branch
     // with another may have, in other worlds) made to come out the other way (a gate on a size,
@@ -158,7 +180,7 @@ fn copy((w, took): &(World, diff::Took), kept: &[usize], shape: &Shape, seen: &d
     if !pairs.is_empty() && rng.below(2) == 0 {
         let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         // Each dword: its value and its place, or its root constant.
-        let mut dwords: Vec<(u32, usize, usize)> = places.iter().enumerate().map(|(n, (k, ats))| (word(&w.buffers[*k].bytes, ats[0]), n, usize::MAX)).collect();
+        let mut dwords: Vec<(u32, usize, usize)> = places.iter().enumerate().map(|(n, p)| (word(&w.buffers[p.buffer].bytes, p.at), n, usize::MAX)).collect();
         dwords.extend(w.constants.iter().enumerate().flat_map(|(i, c)| c.1.iter().enumerate().map(move |(j, &v)| (v, i, j))));
         let fields = [(0, !0), (0, 0xFFFF), (16, 0xFFFF), (0, 0xFF), (8, 0xFF), (16, 0xFF), (24, 0xFF)];
         // The dwords with a field that holds `a`, and its shift.
@@ -184,10 +206,7 @@ fn copy((w, took): &(World, diff::Took), kept: &[usize], shape: &Shape, seen: &d
             dwords.get(rng.below(dwords.len().min(4) as u32) as usize).map(|&(v, n, j)| (moved(v), n, j))
         };
         match to {
-            Some((to, n, usize::MAX)) => {
-                let (k, ats) = &places[n];
-                ats.iter().for_each(|&at| std::sync::Arc::make_mut(&mut w.buffers[*k].bytes)[at..at + 4].copy_from_slice(&to.to_le_bytes()));
-            }
+            Some((to, n, usize::MAX)) => places[n].write(&mut w, to),
             Some((to, i, j)) => w.constants[i].1[j] = to,
             None => {}
         }
@@ -205,10 +224,7 @@ fn copy((w, took): &(World, diff::Took), kept: &[usize], shape: &Shape, seen: &d
             let (i, j) = constants[rng.below(constants.len() as u32) as usize];
             w.constants[i].1[j] = x;
         } else if !places.is_empty() {
-            let (b, ats) = &places[rng.below(places.len() as u32) as usize];
-            for &at in ats {
-                std::sync::Arc::make_mut(&mut w.buffers[*b].bytes)[at..at + 4].copy_from_slice(&x.to_le_bytes());
-            }
+            places[rng.below(places.len() as u32) as usize].write(&mut w, x);
         }
     }
     w
@@ -238,8 +254,13 @@ pub fn coverage(native: &shaders::NativeProgram, took: &diff::Took) -> [usize; 6
 /// [`diff::prepare`] in the worlds of `seeds` and those [`fuzzed`] makes of them, what
 /// of the program they take ([`coverage`]), and whether [`FUZZ_TIME`] cut the fuzz short.
 pub fn prepare(container: &[u8], seeds: &[u64]) -> Result<(Prepared, [usize; 6], bool), Verdict> {
-    let Shaped { native, shader, shape } = diff::shaped(container).map_err(Verdict::Skipped)?;
-    let start = seeds.iter().map(|&seed| diff::world(&native, &shape, seed)).collect();
+    prepare_shaped(diff::shaped(container).map_err(Verdict::Skipped)?, seeds)
+}
+
+/// Run the reference after the caller has inspected the translation's wave size.
+pub fn prepare_shaped(program: Shaped, seeds: &[u64]) -> Result<(Prepared, [usize; 6], bool), Verdict> {
+    let Shaped { native, shader, shape } = program;
+    let start = diff::test_seeds(&native.code, &shape, seeds).iter().map(|&seed| diff::world(&native, &shape, seed)).collect();
     let Fuzzed { worlds, cut, .. } = fuzzed(&native, &shape, start, &|_| Vec::new());
     let all: Vec<u64> = (0..worlds.len() as u64).collect();
     let runs = diff::reference_runs(&all, |k| worlds[k as usize].clone(), |w| diff::reference(&native, &shape, w, false));

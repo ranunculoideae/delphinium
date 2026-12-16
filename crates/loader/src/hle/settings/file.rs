@@ -81,11 +81,25 @@ impl File {
         })
     }
 
+    /// The last entry for `key`, if present.
+    pub(super) fn value(&self, key: &str) -> Option<&str> {
+        self.lines
+            .iter()
+            .rev()
+            .filter_map(|l| entry(l))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    }
+
     /// `key = value` in place of the key's last line; a key the file does
     /// not have goes at the end of its section, a section it does not have
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
+        self.set_section(key, value, section(page));
+    }
+
+    pub(super) fn set_section(&mut self, key: &str, value: &str, section_name: &str) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
             .lines
@@ -98,7 +112,7 @@ impl File {
             };
             return;
         }
-        let header = format!("[{}]", section(page));
+        let header = format!("[{section_name}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
@@ -198,7 +212,7 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
-    // The layer's own keys (`super::LAYER_KEYS`), not in the menu.
+    // The layer's own keys (`super::LAYER_KEYS`).
     out.push_str(
         "\n; Layer settings read at startup.\n\
          [layer]\n\
@@ -207,7 +221,12 @@ pub(super) fn default_text() -> String {
          ; pipelines are kept, in place of the `pipelines` folder of the cache. A path with `;` or `#` in it\n\
          ; cannot be written here (the variable takes any).\n\
          ; Values: default, a folder's path. Takes effect at the next start. DELPHINIUM_PIPELINE_CACHE_DIR wins over it.\n\
-         pipeline_cache_dir = default\n",
+         pipeline_cache_dir = default\n\
+         \n\
+         ; Window size. Borderless full screen (`default` or `fullscreen`), or a fixed-size window (`WxH`,\n\
+         ; e.g. `1920x1200`) whose dimensions set the game's native output resolution.\n\
+         ; Values: default, fullscreen, or WxH (even dimensions, 640x360 to 7680x4320). Takes effect at the next start.\n\
+         window_size = default\n",
     );
     out
 }

@@ -39,7 +39,9 @@ pub(crate) fn virtual_size(output: (u32, u32), scale: f32) -> Option<(u32, u32)>
     if base_width > 16384.0 || base_height > 16384.0 {
         return None;
     }
-    Some((base_width.round() as u32, base_height.round() as u32))
+    let w = (((base_width / 2.0).round() as u32) * 2).max(2);
+    let h = (((base_height / 2.0).round() as u32) * 2).max(2);
+    Some((w, h))
 }
 
 /// Read the virtual HUD stage size for this run.
@@ -58,6 +60,8 @@ mod tests {
         assert_eq!(virtual_size((3440, 1440), 0.75), Some((6880, 2880)));
         assert_eq!(virtual_size((5120, 1440), 1.0), Some((7680, 2160)));
         assert_eq!(virtual_size((2560, 1440), 1.0), Some((3840, 2160)));
+        assert_eq!(virtual_size((1920, 1200), 1.0), Some((3456, 2160)));
+        assert_eq!(virtual_size((1280, 800), 1.0), Some((3456, 2160)));
         assert_eq!(virtual_size((0, 1440), 1.0), None);
         assert_eq!(virtual_size((3440, 1440), f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), 0.5), None);

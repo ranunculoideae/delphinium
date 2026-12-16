@@ -131,6 +131,12 @@
     // bits; the walk at 0xd70 adds each light of the OR to the sums (v14, v18) of every lane
     // in EXEC.
     (0xce2378e5e8711aad, Rule::ConsoleBranches),
+    // ptfx_CS_lightAtlas_Trail (64 x 1 x 1). The light mask is ORed across the wave
+    // (0x343c-0x3484). Each trip around 0x34c8-0x5c74 takes the remaining bits from
+    // the first active lane (0x34d0), then clears the lowest bit (0x5c6c). A host
+    // half-wave with no active lane can otherwise keep reading the old v81 and
+    // spin to the loop limit. Keep s67 and the loop decision common to both halves.
+    (0xc06a_a621_12ff_ba4c, Rule::ConsoleBranches),
     // ptfx_CS_lightAtlas_Sprite (64 x 1 x 1). Wave-wide values: the minimum and maximum of the
     // lanes' z-bin bounds (0x36a0, 0x36f8: `WaveActiveMin` / `Max` expanded, into s62 and s10)
     // give the words of the light mask to walk (0x3754-0x3764) and, per word, the bits inside

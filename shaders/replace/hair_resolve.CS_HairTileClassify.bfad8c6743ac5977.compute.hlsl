@@ -68,6 +68,15 @@ void main(uint3 gid : SV_GroupID, uint flat : SV_GroupIndex)
         // for the wave's own is not wrapped in its wave-wide atomic combining, needless for one lane.
         uint base = raw_base(ud[3].w, ud[4].x) + WaveGetLaneIndex() * 4;
         uint tag = (gid.y << 19) | (gid.x << 3);
+        // Both nonempty halves can reserve adjacent records in one class.
+        if (l == r) {
+            uint n;
+            dst.InterlockedAdd(base + (l >> 1) * 4, 2, n);
+            uint i = c.z * (l >> 1) + n + 8;
+            dst.Store(base + min(i, 0x1fffffffu) * 4, tag);
+            dst.Store(base + min(i + 1, 0x1fffffffu) * 4, tag | 4);
+            return;
+        }
         if (l != 0) {
             uint n;
             dst.InterlockedAdd(base + (l >> 1) * 4, 1, n);

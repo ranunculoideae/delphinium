@@ -157,6 +157,30 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+// Wine marks write-watched mappings ineligible for Linux huge pages.
+// The large general-purpose heaps are accessed by every game worker.
+// For their infrequent buffer refreshes use Shadow's unwatched copy path.
+// Never strip an explicit watch or change write-combined heaps.
+fn plain_coherent_heap(size: usize, kind: u32, flags: u64, protect: u32) -> bool {
+    size >= 512 * MIB
+        && kind == (PAGES_2M | MEM_RESERVE | MEM_COMMIT)
+        && flags == 0x183
+        && protect == 0x22004
+}
+
+#[test]
+fn plain_heaps_are_large_general_allocations_only() {
+    let size = 512 * MIB;
+    let kind = PAGES_2M | MEM_RESERVE | MEM_COMMIT;
+    assert!(plain_coherent_heap(size, kind, 0x183, 0x22004));
+    assert!(!plain_coherent_heap(size - 1, kind, 0x183, 0x22004));
+    for k in [kind | MEM_WRITE_WATCH, kind | PAGES_64K_BIT, kind & !MEM_COMMIT] {
+        assert!(!plain_coherent_heap(size, k, 0x183, 0x22004));
+    }
+    assert!(!plain_coherent_heap(size, kind, 0x283, 0x2404));
+    assert!(!plain_coherent_heap(size, kind, 0x183, 0x2004));
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -213,7 +237,11 @@ pub extern "system" fn XMemVirtualAlloc(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`d3d12x`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        if kind & MEM_RESERVE_PLACEHOLDER == 0
+            && !(cfg!(feature = "wine-large-heaps")
+                && plain_coherent_heap(size, asked_kind, flags, asked_protect)
+                && crate::hle::host::function("ntdll.dll", "wine_get_version").is_some())
+        {
             kind |= MEM_WRITE_WATCH;
         }
     }

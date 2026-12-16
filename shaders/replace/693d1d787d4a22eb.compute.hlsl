@@ -94,6 +94,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "shadow_material.hlsli"
 
 static uint _352;
 static bool _99537;
@@ -149,6 +150,8 @@ uint spvPackHalf2x16(float2 value)
 // This program's translation computes the hit point and the texture coordinates with multiply-adds.
 #define SHADOW_ALPHA_MAD 1
 #include "shadow_alpha_test.hlsli"
+
+#include "shadow_quad.hlsli"
 
 void comp_main()
 {
@@ -273,6 +276,8 @@ void comp_main()
             uint _63203;
             bool _99522;
             bool _104328;
+            // Preserve the last VGPR writes across the three disjoint depth paths.
+            uint last24 = 0u, last21 = 0u;
             if (_512)
             {
                 uint _518 = min(asuint(asfloat(table_lists.Load<uint>((_412 >> 2u) * 4 + 0))), NULL_SLOT);
@@ -303,10 +308,11 @@ void comp_main()
                 uint _32017;
                 bool _99524;
                 bool _104291;
+                uint last20 = _562 >> 1u, last35 = 0u, last32 = 0u;
+                uint3 saved0v20 = quad_sources(last20);
                 if (_569)
                 {
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_314 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_324, _325)] = 0.0f.xxxx;
-                    uint _584 = WaveGetLaneIndex() & 31u;
                     uint _102912;
                     uint _102915;
                     uint _102918;
@@ -343,15 +349,9 @@ void comp_main()
                         float _654 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : ((1u == (3u & _618)) || ((2u == (7u & _618)) || (1u == (1u & (_618 >> 6u))))))))) ? _653 : _640;
                         uint _655 = asuint(_654);
                         uint _681;
-                        if ((((_308 >> _584) & 1u) != 0u) && (((((WaveGetLaneIndex() < 32u) ? 128u : 0u) >> _584) & 1u) != 0u))
-                        {
-                            precise float _672 = _614 - heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 1440u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_566, _567), 0u)).x;
-                            _681 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (9.9999997473787516355514526367188e-06f > abs(_672)))))) ? 4294967295u : 0u;
-                        }
-                        else
-                        {
-                            _681 = 0u;
-                        }
+                        // The enclosing scalar branch already tests tile flag 128.
+                        precise float _672 = _614 - heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 1440u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_566, _567), 0u)).x;
+                        _681 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (9.9999997473787516355514526367188e-06f > abs(_672)))))) ? 4294967295u : 0u;
                         uint _689 = asuint(asfloat(table_lists.Load<uint>((_335 >> 2u) * 4 + 0)));
                         bool _691 = (_689 >> 31u) != 0u;
                         uint _695 = min((_691 ? HEAP_VIEW_SLOT : _689), NULL_SLOT);
@@ -811,244 +811,7 @@ void comp_main()
                         precise float _2161 = 255.0f * _2051;
                         uint _2168 = 31u & uint((_2045 == 0.0f) ? 0.0f : _2155);
                         uint _2170 = (uint((_2051 == 0.0f) ? 0.0f : _2161) << 8u) | uint((_2050 == 0.0f) ? 0.0f : _2158);
-                        uint _2239;
-                        if (0u != _2168)
-                        {
-                            uint _104255;
-                            if (1u != _2168)
-                            {
-                                uint _104254;
-                                if (2u != _2168)
-                                {
-                                    uint _104253;
-                                    if (3u != _2168)
-                                    {
-                                        uint _104252;
-                                        if (4u != _2168)
-                                        {
-                                            uint _104251;
-                                            if (5u != _2168)
-                                            {
-                                                uint _104250;
-                                                if (6u != _2168)
-                                                {
-                                                    uint _104249;
-                                                    if (7u != _2168)
-                                                    {
-                                                        uint _104248;
-                                                        if (8u != _2168)
-                                                        {
-                                                            uint _104247;
-                                                            if (9u != _2168)
-                                                            {
-                                                                uint _104246;
-                                                                if (10u != _2168)
-                                                                {
-                                                                    uint _104245;
-                                                                    if (11u != _2168)
-                                                                    {
-                                                                        uint _104244;
-                                                                        if (12u != _2168)
-                                                                        {
-                                                                            uint _104243;
-                                                                            if (28u != _2168)
-                                                                            {
-                                                                                uint _104242;
-                                                                                if (29u != _2168)
-                                                                                {
-                                                                                    uint _104241;
-                                                                                    if (13u != _2168)
-                                                                                    {
-                                                                                        uint _104240;
-                                                                                        if (14u != _2168)
-                                                                                        {
-                                                                                            uint _104239;
-                                                                                            if (15u != _2168)
-                                                                                            {
-                                                                                                uint _104238;
-                                                                                                if (16u != _2168)
-                                                                                                {
-                                                                                                    uint _104237;
-                                                                                                    if (17u != _2168)
-                                                                                                    {
-                                                                                                        uint _104236;
-                                                                                                        if (18u != _2168)
-                                                                                                        {
-                                                                                                            uint _104235;
-                                                                                                            if (19u != _2168)
-                                                                                                            {
-                                                                                                                uint _104234;
-                                                                                                                if (20u != _2168)
-                                                                                                                {
-                                                                                                                    uint _104233;
-                                                                                                                    if (21u != _2168)
-                                                                                                                    {
-                                                                                                                        uint _104232;
-                                                                                                                        if (22u != _2168)
-                                                                                                                        {
-                                                                                                                            uint _104231;
-                                                                                                                            if (23u != _2168)
-                                                                                                                            {
-                                                                                                                                bool _2210 = 24u != _2168;
-                                                                                                                                uint _2211 = _2210 ? 33280u : 32832u;
-                                                                                                                                bool _2214 = 25u != _2168;
-                                                                                                                                bool _2218 = _2210 && _2214;
-                                                                                                                                _104231 = _2218 ? ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_2210 && (_2214 && (26u != _2168))))))) ? (_2218 ? ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_2210 && (_2214 && (27u == _2168))))))) ? 135184u : 0u) : _2211) : 135168u) : _2211;
-                                                                                                                            }
-                                                                                                                            else
-                                                                                                                            {
-                                                                                                                                _104231 = 576u;
-                                                                                                                            }
-                                                                                                                            _104232 = _104231;
-                                                                                                                        }
-                                                                                                                        else
-                                                                                                                        {
-                                                                                                                            _104232 = 1570u;
-                                                                                                                        }
-                                                                                                                        _104233 = _104232;
-                                                                                                                    }
-                                                                                                                    else
-                                                                                                                    {
-                                                                                                                        _104233 = 1058u;
-                                                                                                                    }
-                                                                                                                    _104234 = _104233;
-                                                                                                                }
-                                                                                                                else
-                                                                                                                {
-                                                                                                                    _104234 = 10u;
-                                                                                                                }
-                                                                                                                _104235 = _104234;
-                                                                                                            }
-                                                                                                            else
-                                                                                                            {
-                                                                                                                _104235 = 44u;
-                                                                                                            }
-                                                                                                            _104236 = _104235;
-                                                                                                        }
-                                                                                                        else
-                                                                                                        {
-                                                                                                            _104236 = 12u;
-                                                                                                        }
-                                                                                                        _104237 = _104236;
-                                                                                                    }
-                                                                                                    else
-                                                                                                    {
-                                                                                                        _104237 = 4097u;
-                                                                                                    }
-                                                                                                    _104238 = _104237;
-                                                                                                }
-                                                                                                else
-                                                                                                {
-                                                                                                    _104238 = 3u;
-                                                                                                }
-                                                                                                _104239 = _104238;
-                                                                                            }
-                                                                                            else
-                                                                                            {
-                                                                                                _104239 = 98305u;
-                                                                                            }
-                                                                                            _104240 = _104239;
-                                                                                        }
-                                                                                        else
-                                                                                        {
-                                                                                            _104240 = 32769u;
-                                                                                        }
-                                                                                        _104241 = _104240;
-                                                                                    }
-                                                                                    else
-                                                                                    {
-                                                                                        _104241 = 5u;
-                                                                                    }
-                                                                                    _104242 = _104241;
-                                                                                }
-                                                                                else
-                                                                                {
-                                                                                    _104242 = 8224u;
-                                                                                }
-                                                                                _104243 = _104242;
-                                                                            }
-                                                                            else
-                                                                            {
-                                                                                _104243 = 262144u;
-                                                                            }
-                                                                            _104244 = _104243;
-                                                                        }
-                                                                        else
-                                                                        {
-                                                                            _104244 = 98304u;
-                                                                        }
-                                                                        _104245 = _104244;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        _104245 = 32768u;
-                                                                    }
-                                                                    _104246 = _104245;
-                                                                }
-                                                                else
-                                                                {
-                                                                    _104246 = 16384u;
-                                                                }
-                                                                _104247 = _104246;
-                                                            }
-                                                            else
-                                                            {
-                                                                _104247 = 512u;
-                                                            }
-                                                            _104248 = _104247;
-                                                        }
-                                                        else
-                                                        {
-                                                            _104248 = 4096u;
-                                                        }
-                                                        _104249 = _104248;
-                                                    }
-                                                    else
-                                                    {
-                                                        _104249 = 8u;
-                                                    }
-                                                    _104250 = _104249;
-                                                }
-                                                else
-                                                {
-                                                    _104250 = 128u;
-                                                }
-                                                _104251 = _104250;
-                                            }
-                                            else
-                                            {
-                                                _104251 = 16u;
-                                            }
-                                            _104252 = _104251;
-                                        }
-                                        else
-                                        {
-                                            _104252 = 64u;
-                                        }
-                                        _104253 = _104252;
-                                    }
-                                    else
-                                    {
-                                        _104253 = 2u;
-                                    }
-                                    _104254 = _104253;
-                                }
-                                else
-                                {
-                                    _104254 = 4u;
-                                }
-                                _104255 = _104254;
-                            }
-                            else
-                            {
-                                _104255 = 1u;
-                            }
-                            _2239 = _104255;
-                        }
-                        else
-                        {
-                            _2239 = 0u;
-                        }
+                        uint _2239 = shadow_material_flags(_2168);
                         uint _2255 = asuint(asfloat(table_lists.Load<uint>((_116 >> 2u) * 4 + 0)));
                         uint _2256 = min(_2255, NULL_SLOT);
                         uint _2265 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2255, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -5628,7 +5391,7 @@ void comp_main()
                                 uint _27746 = (WaveGetLaneIndex() & 3u) << 1u;
                                 uint _27750 = WaveGetLaneIndex() & 4294967292u;
                                 uint _27751 = _27750 | ((78u >> _27746) & 3u);
-                                uint _27752 = WaveReadLaneAt(_655, _27751);
+                                uint _27752 = quad_read(_655, _27751, saved0v20.y);
                                 float4 _27753 = heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_1152 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_566, _567), 0u));
                                 float _27755 = _27753.y;
                                 float _27756 = _27753.z;
@@ -5673,28 +5436,30 @@ void comp_main()
                                 precise float _27896 = ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (0.0f <= _27864))))) ? _27883 : _27878) + _27864;
                                 float _27900 = mad(_1201, _27788, mad(_1200, _27789, _27790));
                                 uint _27904 = _27750 | ((27u >> _27746) & 3u);
-                                uint _27905 = WaveReadLaneAt(_27654, _27904);
+                                uint _27905 = quad_read(_27654, _27904, 0u);
                                 float _27907 = rsqrt(mad(_27871, _27871, mad(_27896, _27896, _27894 ? 0.0f : _27893)));
                                 uint _27911 = _27750 | ((177u >> _27746) & 3u);
-                                uint _27912 = WaveReadLaneAt(_655, _27911);
+                                uint _27912 = quad_read(_655, _27911, saved0v20.x);
                                 precise float _27913 = _27886 * _27907;
                                 bool _27914 = _27907 == 0.0f;
                                 float _27916 = (_27894 || _27914) ? 0.0f : _27913;
                                 precise float _27917 = _27896 * _27907;
                                 precise float _27921 = _27900 * _27916;
                                 precise float _27926 = _27907 * _27871;
-                                uint _27930 = WaveReadLaneAt(_655, _27904);
+                                uint _27930 = quad_read(_655, _27904, saved0v20.z);
                                 precise float _27932 = 1.0f / _747;
-                                uint _27933 = WaveReadLaneAt(_27654, _27911);
+                                uint _27933 = quad_read(_27654, _27911, 0u);
                                 bool _27938 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _27892)));
                                 uint _27939 = _27938 ? 0u : 1065353216u;
-                                uint _27941 = WaveReadLaneAt(_27654, _27751);
+                                last35 = _27654;
+                                last32 = _27939;
+                                uint _27941 = quad_read(_27654, _27751, 0u);
                                 precise float _27943 = 1.0f - abs(mad(mad(_1201, _27825, mad(_1200, _27826, _27827)), (_27914 || (_27871 == 0.0f)) ? 0.0f : _27926, mad(mad(_1201, _27806, mad(_1200, _27807, _27808)), ((_27896 == 0.0f) || _27914) ? 0.0f : _27917, ((_27900 == 0.0f) || (_27916 == 0.0f)) ? 0.0f : _27921)));
-                                uint _27944 = WaveReadLaneAt(_27939, _27904);
-                                uint _27945 = WaveReadLaneAt(_27939, _27751);
+                                uint _27944 = quad_read(_27939, _27904, 0u);
+                                uint _27945 = quad_read(_27939, _27751, 0u);
                                 precise float _27946 = _27943 * _27943;
                                 float _27948 = (_27943 == 0.0f) ? 0.0f : _27946;
-                                uint _27949 = WaveReadLaneAt(_27939, _27911);
+                                uint _27949 = quad_read(_27939, _27911, 0u);
                                 precise float _27957 = _27698 * _27932;
                                 bool _27965 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (3u == (7u & asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_426 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_566, _567), 0u)).y))))));
                                 uint _27966 = _27965 ? 1024416809u : asuint(mad(_27948, 0.01500000059604644775390625f, 0.0199999995529651641845703125f));
@@ -7355,7 +7120,9 @@ void comp_main()
                                 }
                                 precise float _31924 = 0.5f + asfloat(_31878);
                                 uint _31933 = uint(_31924);
-                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_28699 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_765, _766)] = asfloat((((15u < _31933) ? 15u : _31933) << 8u) | uint(mad(255.0f, sqrt(_31892), 0.5f))).xxxx;
+                                last24 = (((15u < _31933) ? 15u : _31933) << 8u) | uint(mad(255.0f, sqrt(_31892), 0.5f));
+                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_28699 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_765, _766)] = asfloat(last24).xxxx;
+                                last21 = _31920;
                                 uint _31972;
                                 if (_27892)
                                 {
@@ -7380,6 +7147,7 @@ void comp_main()
                                 precise float _31999 = 0.02083333395421504974365234375f * _31998;
                                 bool _32007 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_31919 != 0u))));
                                 float _32010 = asfloat(_32007 ? 0u : asuint((_31998 == 0.0f) ? 0.0f : _31999));
+                                last20 = asuint(_32010);
                                 heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_108 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_324, _325)] = float4(_32010, asfloat(_32007 ? 0u : 1065353216u), _32010, _32010);
                                 _102910 = _31771;
                                 _102913 = _31772;
@@ -7438,6 +7206,9 @@ void comp_main()
                 uint _101590;
                 bool _104327;
                 bool _104367;
+                uint3 saved1v20 = quad_sources(last20);
+                uint3 saved1v35 = quad_sources(last35);
+                uint3 saved1v32 = quad_sources(last32);
                 if (_99524)
                 {
                     uint _101585;
@@ -7940,244 +7711,7 @@ void comp_main()
                         precise float _33523 = 255.0f * _33414;
                         uint _33530 = 31u & uint((_33408 == 0.0f) ? 0.0f : _33517);
                         uint _33532 = (uint((_33414 == 0.0f) ? 0.0f : _33523) << 8u) | uint((_33413 == 0.0f) ? 0.0f : _33520);
-                        uint _33581;
-                        if (0u != _33530)
-                        {
-                            uint _102909;
-                            if (1u != _33530)
-                            {
-                                uint _102908;
-                                if (2u != _33530)
-                                {
-                                    uint _102907;
-                                    if (3u != _33530)
-                                    {
-                                        uint _102906;
-                                        if (4u != _33530)
-                                        {
-                                            uint _102905;
-                                            if (5u != _33530)
-                                            {
-                                                uint _102904;
-                                                if (6u != _33530)
-                                                {
-                                                    uint _102903;
-                                                    if (7u != _33530)
-                                                    {
-                                                        uint _102902;
-                                                        if (8u != _33530)
-                                                        {
-                                                            uint _102901;
-                                                            if (9u != _33530)
-                                                            {
-                                                                uint _102900;
-                                                                if (10u != _33530)
-                                                                {
-                                                                    uint _102899;
-                                                                    if (11u != _33530)
-                                                                    {
-                                                                        uint _102898;
-                                                                        if (12u != _33530)
-                                                                        {
-                                                                            uint _102897;
-                                                                            if (28u != _33530)
-                                                                            {
-                                                                                uint _102896;
-                                                                                if (29u != _33530)
-                                                                                {
-                                                                                    uint _102895;
-                                                                                    if (13u != _33530)
-                                                                                    {
-                                                                                        uint _102894;
-                                                                                        if (14u != _33530)
-                                                                                        {
-                                                                                            uint _102893;
-                                                                                            if (15u != _33530)
-                                                                                            {
-                                                                                                uint _102892;
-                                                                                                if (16u != _33530)
-                                                                                                {
-                                                                                                    uint _102891;
-                                                                                                    if (17u != _33530)
-                                                                                                    {
-                                                                                                        uint _102890;
-                                                                                                        if (18u != _33530)
-                                                                                                        {
-                                                                                                            uint _102889;
-                                                                                                            if (19u != _33530)
-                                                                                                            {
-                                                                                                                uint _102888;
-                                                                                                                if (20u != _33530)
-                                                                                                                {
-                                                                                                                    uint _102887;
-                                                                                                                    if (21u != _33530)
-                                                                                                                    {
-                                                                                                                        uint _102886;
-                                                                                                                        if (22u != _33530)
-                                                                                                                        {
-                                                                                                                            uint _102885;
-                                                                                                                            if (23u != _33530)
-                                                                                                                            {
-                                                                                                                                bool _33559 = 24u != _33530;
-                                                                                                                                uint _33560 = _33559 ? 33280u : 32832u;
-                                                                                                                                bool _33561 = 25u != _33530;
-                                                                                                                                bool _33563 = _33559 && _33561;
-                                                                                                                                _102885 = _33563 ? ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_33559 && (_33561 && (26u != _33530))))))) ? (_33563 ? ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_33559 && (_33561 && (27u == _33530))))))) ? 135184u : 0u) : _33560) : 135168u) : _33560;
-                                                                                                                            }
-                                                                                                                            else
-                                                                                                                            {
-                                                                                                                                _102885 = 576u;
-                                                                                                                            }
-                                                                                                                            _102886 = _102885;
-                                                                                                                        }
-                                                                                                                        else
-                                                                                                                        {
-                                                                                                                            _102886 = 1570u;
-                                                                                                                        }
-                                                                                                                        _102887 = _102886;
-                                                                                                                    }
-                                                                                                                    else
-                                                                                                                    {
-                                                                                                                        _102887 = 1058u;
-                                                                                                                    }
-                                                                                                                    _102888 = _102887;
-                                                                                                                }
-                                                                                                                else
-                                                                                                                {
-                                                                                                                    _102888 = 10u;
-                                                                                                                }
-                                                                                                                _102889 = _102888;
-                                                                                                            }
-                                                                                                            else
-                                                                                                            {
-                                                                                                                _102889 = 44u;
-                                                                                                            }
-                                                                                                            _102890 = _102889;
-                                                                                                        }
-                                                                                                        else
-                                                                                                        {
-                                                                                                            _102890 = 12u;
-                                                                                                        }
-                                                                                                        _102891 = _102890;
-                                                                                                    }
-                                                                                                    else
-                                                                                                    {
-                                                                                                        _102891 = 4097u;
-                                                                                                    }
-                                                                                                    _102892 = _102891;
-                                                                                                }
-                                                                                                else
-                                                                                                {
-                                                                                                    _102892 = 3u;
-                                                                                                }
-                                                                                                _102893 = _102892;
-                                                                                            }
-                                                                                            else
-                                                                                            {
-                                                                                                _102893 = 98305u;
-                                                                                            }
-                                                                                            _102894 = _102893;
-                                                                                        }
-                                                                                        else
-                                                                                        {
-                                                                                            _102894 = 32769u;
-                                                                                        }
-                                                                                        _102895 = _102894;
-                                                                                    }
-                                                                                    else
-                                                                                    {
-                                                                                        _102895 = 5u;
-                                                                                    }
-                                                                                    _102896 = _102895;
-                                                                                }
-                                                                                else
-                                                                                {
-                                                                                    _102896 = 8224u;
-                                                                                }
-                                                                                _102897 = _102896;
-                                                                            }
-                                                                            else
-                                                                            {
-                                                                                _102897 = 262144u;
-                                                                            }
-                                                                            _102898 = _102897;
-                                                                        }
-                                                                        else
-                                                                        {
-                                                                            _102898 = 98304u;
-                                                                        }
-                                                                        _102899 = _102898;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        _102899 = 32768u;
-                                                                    }
-                                                                    _102900 = _102899;
-                                                                }
-                                                                else
-                                                                {
-                                                                    _102900 = 16384u;
-                                                                }
-                                                                _102901 = _102900;
-                                                            }
-                                                            else
-                                                            {
-                                                                _102901 = 512u;
-                                                            }
-                                                            _102902 = _102901;
-                                                        }
-                                                        else
-                                                        {
-                                                            _102902 = 4096u;
-                                                        }
-                                                        _102903 = _102902;
-                                                    }
-                                                    else
-                                                    {
-                                                        _102903 = 8u;
-                                                    }
-                                                    _102904 = _102903;
-                                                }
-                                                else
-                                                {
-                                                    _102904 = 128u;
-                                                }
-                                                _102905 = _102904;
-                                            }
-                                            else
-                                            {
-                                                _102905 = 16u;
-                                            }
-                                            _102906 = _102905;
-                                        }
-                                        else
-                                        {
-                                            _102906 = 64u;
-                                        }
-                                        _102907 = _102906;
-                                    }
-                                    else
-                                    {
-                                        _102907 = 2u;
-                                    }
-                                    _102908 = _102907;
-                                }
-                                else
-                                {
-                                    _102908 = 4u;
-                                }
-                                _102909 = _102908;
-                            }
-                            else
-                            {
-                                _102909 = 1u;
-                            }
-                            _33581 = _102909;
-                        }
-                        else
-                        {
-                            _33581 = 0u;
-                        }
+                        uint _33581 = shadow_material_flags(_33530);
                         uint _33586 = asuint(asfloat(table_lists.Load<uint>((_116 >> 2u) * 4 + 0)));
                         uint _33587 = min(_33586, NULL_SLOT);
                         uint _33596 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33586, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -12630,7 +12164,7 @@ void comp_main()
                                 uint _58951 = (WaveGetLaneIndex() & 3u) << 1u;
                                 uint _58954 = WaveGetLaneIndex() & 4294967292u;
                                 uint _58955 = _58954 | ((78u >> _58951) & 3u);
-                                uint _58956 = WaveReadLaneAt(_32081, _58955);
+                                uint _58956 = quad_read(_32081, _58955, saved1v20.y);
                                 float4 _58957 = heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_32554 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_566, _567), 0u));
                                 float _58959 = _58957.y;
                                 float _58960 = _58957.z;
@@ -12675,28 +12209,28 @@ void comp_main()
                                 precise float _59100 = ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (0.0f <= _59068))))) ? _59087 : _59082) + _59068;
                                 float _59104 = mad(_32603, _58992, mad(_32602, _58993, _58994));
                                 uint _59108 = _58954 | ((27u >> _58951) & 3u);
-                                uint _59109 = WaveReadLaneAt(_58864, _59108);
+                                uint _59109 = quad_read(_58864, _59108, saved1v35.z);
                                 float _59111 = rsqrt(mad(_59075, _59075, mad(_59100, _59100, _59098 ? 0.0f : _59097)));
                                 uint _59114 = _58954 | ((177u >> _58951) & 3u);
-                                uint _59115 = WaveReadLaneAt(_32081, _59114);
+                                uint _59115 = quad_read(_32081, _59114, saved1v20.x);
                                 precise float _59116 = _59090 * _59111;
                                 bool _59117 = _59111 == 0.0f;
                                 float _59119 = (_59098 || _59117) ? 0.0f : _59116;
                                 precise float _59120 = _59100 * _59111;
                                 precise float _59124 = _59104 * _59119;
                                 precise float _59129 = _59111 * _59075;
-                                uint _59133 = WaveReadLaneAt(_32081, _59108);
+                                uint _59133 = quad_read(_32081, _59108, saved1v20.z);
                                 precise float _59135 = 1.0f / _32170;
-                                uint _59136 = WaveReadLaneAt(_58864, _59114);
+                                uint _59136 = quad_read(_58864, _59114, saved1v35.x);
                                 bool _59141 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _59096)));
                                 uint _59142 = _59141 ? 0u : 1065353216u;
-                                uint _59144 = WaveReadLaneAt(_58864, _58955);
+                                uint _59144 = quad_read(_58864, _58955, saved1v35.y);
                                 precise float _59146 = 1.0f - abs(mad(mad(_32603, _59029, mad(_32602, _59030, _59031)), (_59117 || (_59075 == 0.0f)) ? 0.0f : _59129, mad(mad(_32603, _59010, mad(_32602, _59012, _59013)), ((_59100 == 0.0f) || _59117) ? 0.0f : _59120, ((_59104 == 0.0f) || (_59119 == 0.0f)) ? 0.0f : _59124)));
-                                uint _59147 = WaveReadLaneAt(_59142, _59108);
-                                uint _59148 = WaveReadLaneAt(_59142, _58955);
+                                uint _59147 = quad_read(_59142, _59108, saved1v32.z);
+                                uint _59148 = quad_read(_59142, _58955, saved1v32.y);
                                 precise float _59149 = _59146 * _59146;
                                 float _59151 = (_59146 == 0.0f) ? 0.0f : _59149;
-                                uint _59152 = WaveReadLaneAt(_59142, _59114);
+                                uint _59152 = quad_read(_59142, _59114, saved1v32.x);
                                 uint _59154 = asuint(mad(_59151, 0.01500000059604644775390625f, 0.0199999995529651641845703125f));
                                 precise float _59157 = _58905 * _59135;
                                 bool _59165 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (3u == (7u & asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_426 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_566, _567), 0u)).y))))));
@@ -13918,6 +13452,7 @@ void comp_main()
                                 uint _62090 = uint(_62081);
                                 heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_59887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_32186, _32187)] = asfloat((((15u < _62090) ? 15u : _62090) << 8u) | uint(mad(255.0f, sqrt(_62049), 0.5f))).xxxx;
                                 uint _62122 = asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_426 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_32188, _32189), 0u)).y);
+                                last24 = _62122 & 3u;
                                 precise float _62123 = _60042 - heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_412 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_32188, _32189), 0u)).x;
                                 precise float _62127 = 1.0f / _62123;
                                 uint _62128 = 1u & (_62122 >> 6u);
@@ -14032,6 +13567,7 @@ void comp_main()
                                     precise float _62406 = 0.0039215688593685626983642578125f * _62392;
                                     float _62408 = (_62392 == 0.0f) ? 0.0f : _62406;
                                     uint _62410 = (_62373 >> 8u) & 15u;
+                                    last24 = asuint(float(_62410));
                                     precise float _62411 = 0.0039215688593685626983642578125f * _62394;
                                     float _62413 = (_62394 == 0.0f) ? 0.0f : _62411;
                                     precise float _62414 = 0.0039215688593685626983642578125f * _62396;
@@ -14314,7 +13850,8 @@ void comp_main()
                                 }
                                 precise float _63111 = 0.5f + asfloat(_63065);
                                 uint _63120 = uint(_63111);
-                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_59887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_32188, _32189)] = asfloat((((15u < _63120) ? 15u : _63120) << 8u) | uint(mad(255.0f, sqrt(_63079), 0.5f))).xxxx;
+                                last21 = (((15u < _63120) ? 15u : _63120) << 8u) | uint(mad(255.0f, sqrt(_63079), 0.5f));
+                                heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_59887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_32188, _32189)] = asfloat(last21).xxxx;
                                 uint _63159;
                                 if (_59096)
                                 {
@@ -14392,6 +13929,9 @@ void comp_main()
                 _99522 = true;
             }
             bool _99520;
+            uint3 saved2v24 = quad_sources(last24);
+            uint3 saved2v4 = quad_sources(_511);
+            uint3 saved2v21 = quad_sources(last21);
             if (_99522)
             {
                 bool _104363;
@@ -14870,244 +14410,7 @@ void comp_main()
                     precise float _64647 = 255.0f * _64537;
                     uint _64653 = 31u & uint((_64537 == 0.0f) ? 0.0f : _64647);
                     uint _64655 = (uint((_64512 == 0.0f) ? 0.0f : _64643) << 8u) | uint((_64511 == 0.0f) ? 0.0f : _64640);
-                    uint _64704;
-                    if (0u != _64653)
-                    {
-                        uint _101582;
-                        if (1u != _64653)
-                        {
-                            uint _101581;
-                            if (2u != _64653)
-                            {
-                                uint _101580;
-                                if (3u != _64653)
-                                {
-                                    uint _101579;
-                                    if (4u != _64653)
-                                    {
-                                        uint _101578;
-                                        if (5u != _64653)
-                                        {
-                                            uint _101577;
-                                            if (6u != _64653)
-                                            {
-                                                uint _101576;
-                                                if (7u != _64653)
-                                                {
-                                                    uint _101575;
-                                                    if (8u != _64653)
-                                                    {
-                                                        uint _101574;
-                                                        if (9u != _64653)
-                                                        {
-                                                            uint _101573;
-                                                            if (10u != _64653)
-                                                            {
-                                                                uint _101572;
-                                                                if (11u != _64653)
-                                                                {
-                                                                    uint _101571;
-                                                                    if (12u != _64653)
-                                                                    {
-                                                                        uint _101570;
-                                                                        if (28u != _64653)
-                                                                        {
-                                                                            uint _101569;
-                                                                            if (29u != _64653)
-                                                                            {
-                                                                                uint _101568;
-                                                                                if (13u != _64653)
-                                                                                {
-                                                                                    uint _101567;
-                                                                                    if (14u != _64653)
-                                                                                    {
-                                                                                        uint _101566;
-                                                                                        if (15u != _64653)
-                                                                                        {
-                                                                                            uint _101565;
-                                                                                            if (16u != _64653)
-                                                                                            {
-                                                                                                uint _101564;
-                                                                                                if (17u != _64653)
-                                                                                                {
-                                                                                                    uint _101563;
-                                                                                                    if (18u != _64653)
-                                                                                                    {
-                                                                                                        uint _101562;
-                                                                                                        if (19u != _64653)
-                                                                                                        {
-                                                                                                            uint _101561;
-                                                                                                            if (20u != _64653)
-                                                                                                            {
-                                                                                                                uint _101560;
-                                                                                                                if (21u != _64653)
-                                                                                                                {
-                                                                                                                    uint _101559;
-                                                                                                                    if (22u != _64653)
-                                                                                                                    {
-                                                                                                                        uint _101558;
-                                                                                                                        if (23u != _64653)
-                                                                                                                        {
-                                                                                                                            bool _64682 = 24u != _64653;
-                                                                                                                            uint _64683 = _64682 ? 33280u : 32832u;
-                                                                                                                            bool _64684 = 25u != _64653;
-                                                                                                                            bool _64686 = _64682 && _64684;
-                                                                                                                            _101558 = _64686 ? ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_64682 && (_64684 && (26u != _64653))))))) ? (_64686 ? ((_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_64682 && (_64684 && (27u == _64653))))))) ? 135184u : 0u) : _64683) : 135168u) : _64683;
-                                                                                                                        }
-                                                                                                                        else
-                                                                                                                        {
-                                                                                                                            _101558 = 576u;
-                                                                                                                        }
-                                                                                                                        _101559 = _101558;
-                                                                                                                    }
-                                                                                                                    else
-                                                                                                                    {
-                                                                                                                        _101559 = 1570u;
-                                                                                                                    }
-                                                                                                                    _101560 = _101559;
-                                                                                                                }
-                                                                                                                else
-                                                                                                                {
-                                                                                                                    _101560 = 1058u;
-                                                                                                                }
-                                                                                                                _101561 = _101560;
-                                                                                                            }
-                                                                                                            else
-                                                                                                            {
-                                                                                                                _101561 = 10u;
-                                                                                                            }
-                                                                                                            _101562 = _101561;
-                                                                                                        }
-                                                                                                        else
-                                                                                                        {
-                                                                                                            _101562 = 44u;
-                                                                                                        }
-                                                                                                        _101563 = _101562;
-                                                                                                    }
-                                                                                                    else
-                                                                                                    {
-                                                                                                        _101563 = 12u;
-                                                                                                    }
-                                                                                                    _101564 = _101563;
-                                                                                                }
-                                                                                                else
-                                                                                                {
-                                                                                                    _101564 = 4097u;
-                                                                                                }
-                                                                                                _101565 = _101564;
-                                                                                            }
-                                                                                            else
-                                                                                            {
-                                                                                                _101565 = 3u;
-                                                                                            }
-                                                                                            _101566 = _101565;
-                                                                                        }
-                                                                                        else
-                                                                                        {
-                                                                                            _101566 = 98305u;
-                                                                                        }
-                                                                                        _101567 = _101566;
-                                                                                    }
-                                                                                    else
-                                                                                    {
-                                                                                        _101567 = 32769u;
-                                                                                    }
-                                                                                    _101568 = _101567;
-                                                                                }
-                                                                                else
-                                                                                {
-                                                                                    _101568 = 5u;
-                                                                                }
-                                                                                _101569 = _101568;
-                                                                            }
-                                                                            else
-                                                                            {
-                                                                                _101569 = 8224u;
-                                                                            }
-                                                                            _101570 = _101569;
-                                                                        }
-                                                                        else
-                                                                        {
-                                                                            _101570 = 262144u;
-                                                                        }
-                                                                        _101571 = _101570;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        _101571 = 98304u;
-                                                                    }
-                                                                    _101572 = _101571;
-                                                                }
-                                                                else
-                                                                {
-                                                                    _101572 = 32768u;
-                                                                }
-                                                                _101573 = _101572;
-                                                            }
-                                                            else
-                                                            {
-                                                                _101573 = 16384u;
-                                                            }
-                                                            _101574 = _101573;
-                                                        }
-                                                        else
-                                                        {
-                                                            _101574 = 512u;
-                                                        }
-                                                        _101575 = _101574;
-                                                    }
-                                                    else
-                                                    {
-                                                        _101575 = 4096u;
-                                                    }
-                                                    _101576 = _101575;
-                                                }
-                                                else
-                                                {
-                                                    _101576 = 8u;
-                                                }
-                                                _101577 = _101576;
-                                            }
-                                            else
-                                            {
-                                                _101577 = 128u;
-                                            }
-                                            _101578 = _101577;
-                                        }
-                                        else
-                                        {
-                                            _101578 = 16u;
-                                        }
-                                        _101579 = _101578;
-                                    }
-                                    else
-                                    {
-                                        _101579 = 64u;
-                                    }
-                                    _101580 = _101579;
-                                }
-                                else
-                                {
-                                    _101580 = 2u;
-                                }
-                                _101581 = _101580;
-                            }
-                            else
-                            {
-                                _101581 = 4u;
-                            }
-                            _101582 = _101581;
-                        }
-                        else
-                        {
-                            _101582 = 1u;
-                        }
-                        _64704 = _101582;
-                    }
-                    else
-                    {
-                        _64704 = 0u;
-                    }
+                    uint _64704 = shadow_material_flags(_64653);
                     uint _64709 = asuint(asfloat(table_lists.Load<uint>((_116 >> 2u) * 4 + 0)));
                     uint _64710 = min(_64709, NULL_SLOT);
                     uint _64719 = asuint(asfloat(view_shifts.Load<uint>((min((min(_64709, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -19450,31 +18753,31 @@ void comp_main()
                             uint _90117 = (WaveGetLaneIndex() & 3u) << 1u;
                             uint _90120 = WaveGetLaneIndex() & 4294967292u;
                             uint _90121 = _90120 | ((177u >> _90117) & 3u);
-                            uint _90122 = WaveReadLaneAt(_89885, _90121);
+                            uint _90122 = quad_read(_89885, _90121, saved2v24.x);
                             uint _90125 = _90120 | ((78u >> _90117) & 3u);
-                            uint _90126 = WaveReadLaneAt(_89885, _90125);
+                            uint _90126 = quad_read(_89885, _90125, saved2v24.y);
                             float _90128 = mad(_63734, _90003, mad(_63729, _90004, _90005));
                             uint _90131 = _90120 | ((27u >> _90117) & 3u);
-                            uint _90132 = WaveReadLaneAt(_89885, _90131);
+                            uint _90132 = quad_read(_89885, _90131, saved2v24.z);
                             float _90134 = rsqrt(mad(_90088, _90088, mad(_90113, _90113, _90111 ? 0.0f : _90110)));
-                            uint _90135 = WaveReadLaneAt(_511, _90121);
+                            uint _90135 = quad_read(_511, _90121, saved2v4.x);
                             precise float _90136 = _90103 * _90134;
                             bool _90137 = _90134 == 0.0f;
                             float _90139 = (_90111 || _90137) ? 0.0f : _90136;
                             precise float _90140 = _90113 * _90134;
                             precise float _90144 = _90128 * _90139;
                             precise float _90149 = _90134 * _90088;
-                            uint _90153 = WaveReadLaneAt(_511, _90131);
-                            uint _90154 = WaveReadLaneAt(_511, _90125);
+                            uint _90153 = quad_read(_511, _90131, saved2v4.z);
+                            uint _90154 = quad_read(_511, _90125, saved2v4.y);
                             precise float _90156 = 1.0f / _63283;
                             bool _90161 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _90109)));
                             uint _90162 = _90161 ? 0u : 1065353216u;
                             precise float _90165 = 1.0f - abs(mad(mad(_63734, _90040, mad(_63729, _90041, _90042)), (_90137 || (_90088 == 0.0f)) ? 0.0f : _90149, mad(mad(_63734, _90021, mad(_63729, _90023, _90024)), ((_90113 == 0.0f) || _90137) ? 0.0f : _90140, ((_90128 == 0.0f) || (_90139 == 0.0f)) ? 0.0f : _90144)));
-                            uint _90166 = WaveReadLaneAt(_90162, _90131);
-                            uint _90167 = WaveReadLaneAt(_90162, _90125);
+                            uint _90166 = quad_read(_90162, _90131, saved2v21.z);
+                            uint _90167 = quad_read(_90162, _90125, saved2v21.y);
                             precise float _90168 = _90165 * _90165;
                             float _90170 = (_90165 == 0.0f) ? 0.0f : _90168;
-                            uint _90171 = WaveReadLaneAt(_90162, _90121);
+                            uint _90171 = quad_read(_90162, _90121, saved2v21.x);
                             uint _90173 = asuint(mad(_90170, 0.01500000059604644775390625f, 0.0199999995529651641845703125f));
                             precise float _90176 = _89924 * _90156;
                             bool _90184 = _397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (3u == (7u & asuint(heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_426 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_388, _389), 0u)).y))))));

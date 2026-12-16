@@ -34,13 +34,16 @@
 //!    done right after its last (`loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
+//! By default async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
+
+// The experimental pool also widens per-context state and compute queues.
+mod expanded;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +56,7 @@ const BUILT: usize = 5;
 struct Live {
     table: &'static Subrender,
     base: usize,
+    expanded: bool,
     /// Where each of the table's arrays is now.
     homes: Vec<usize>,
     /// The index bytes of the threads added.
@@ -610,6 +614,13 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
     unsafe {
         let constructor: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
         let result = constructor(this, b, c, d);
+        if live.expanded {
+            // The constructor initialized the first six token rings.
+            let rings = *((this + 0x18) as *const *mut u8);
+            for i in 6..16 {
+                std::ptr::copy_nonoverlapping(rings, rings.add(i * 0x210), 0x210);
+            }
+        }
         let create: extern "system" fn() -> usize = std::mem::transmute(live.base + q.event_create);
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
@@ -620,11 +631,15 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
 
 /// `mov byte [rax + flag], 1` as the title has it, then the index byte:
 /// the thread's number (sil) for the build's five, an added one's from
-/// `added`, which are consecutive.
+/// `added`, in one or two consecutive groups.
 fn index_store_stub(s: &Subrender) -> Vec<u8> {
     let mut stub = s.index_store.old.to_vec();
     stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x04]); // cmp sil, 5; jb +4
     stub.extend([0x40, 0x80, 0xC6, s.added[0] - BUILT as u8]); // add sil, first - 5
+    if s.added.len() > 5 {
+        // After the first bias, workers 10..14 are 26..30. Map to 40..44.
+        stub.extend([0x40, 0x80, 0xfe, 26, 0x72, 4, 0x40, 0x80, 0xc6, 14]);
+    }
     stub.extend([0x40, 0x88, 0xB0]); // mov [rax + index], sil
     stub.extend((s.index_at as u32).to_le_bytes());
     stub.push(0xC3);
@@ -635,6 +650,10 @@ fn index_store_stub(s: &Subrender) -> Vec<u8> {
 /// thread's number from an added thread's index byte.
 fn tag_stub(s: &Subrender) -> Vec<u8> {
     let mut stub = s.tag_index.old.to_vec();
+    if s.added.len() > 5 {
+        // Undo the second bias before undoing the first.
+        stub.extend([0x41, 0x80, 0xfa, 40, 0x72, 4, 0x41, 0x83, 0xea, 14]);
+    }
     stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x04]); // cmp r10b, first; jb +4
     stub.extend([0x41, 0x83, 0xEA, s.added[0] - BUILT as u8]); // sub r10d, first - 5
     stub.push(0xC3);
@@ -647,13 +666,23 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
 pub fn recording_threads(blake3_hex: &str, base: usize) {
+    if std::env::var("DELPHINIUM_NATIVE_RECORDING").as_deref() == Ok("1") {
+        tracing::info!("recording threads: keeping the original {BUILT} and the title’s compute queue");
+        return;
+    }
     let Some(s) = loader::game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
-    // Eight at most: a recording thread's context takes a bit of a byte.
-    let threads = (BUILT + s.added.len().min(loader::MAX_ADDED)).min(8);
-    if threads <= BUILT { return; }
+    let setting = std::env::var("DELPHINIUM_WORKERS").ok();
+    let requested = expanded::workers(setting.as_deref(), std::thread::available_parallelism().map_or(BUILT, usize::from));
+    let expanded = requested.is_some();
+    let s = if expanded { &loader::game::subrender::ASYNC_SUBRENDER } else { s };
+    let threads = (BUILT + s.added.len().min(loader::MAX_ADDED)).min(requested.unwrap_or(8));
+    if threads <= BUILT {
+        tracing::info!("recording threads: keeping the original {BUILT} and the title's compute queue");
+        return;
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -661,6 +690,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
+    if expanded {
+        // SAFETY: the same exact image and execution ordering as move_data below.
+        unsafe { expanded::move_arrays(base) };
+    }
     // 1. The arrays.
     let moved: Vec<loader::Moved> = s
         .tables
@@ -678,7 +711,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
+    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added, expanded });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
@@ -686,7 +719,9 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
+    match place(s, base, tls, threads, expanded) {
+        Ok(_) if expanded => tracing::info!("recording threads: {threads}, async compute on"),
+        Err(e) if expanded => panic!("refusing to run with a partial recording layout: {e}"),
         Ok(replayed) => tracing::info!(
             "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
         ),
@@ -696,7 +731,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, expanded: bool) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -779,6 +814,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         delphinium_track_store_second,
         delphinium_track_clear_first,
     ];
+    let routines = if expanded { expanded::ROUTINES } else { routines };
     for (site, routine) in s.track_slots.iter().zip(routines) {
         // `jmp [rip]` and the routine's address: the title's call of the
         // stub goes on into the routine, which returns to the title.
@@ -794,11 +830,16 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         unsafe { loader::call_stub(base + site.rva, site.old, &stub) }
             .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
     }
-    unsafe { loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
-        .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if expanded {
+        // SAFETY: install before the title can create a context.
+        unsafe { expanded::install(base, threads) }?;
+    } else {
+        unsafe { loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
+            .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
+        patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

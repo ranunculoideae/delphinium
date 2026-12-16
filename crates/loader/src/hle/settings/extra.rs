@@ -19,6 +19,8 @@ pub(super) enum Store {
     Menu,
     /// `controls.ini`, by its key.
     Controls,
+    /// `[layer]` in `settings.ini`, by its key.
+    Layer,
 }
 
 /// A row the layer takes at its next start.
@@ -217,12 +219,22 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("DELPHINIUM_PANEL_SMALL_DETAIL"),
     },
     Start {
-        key: "display_mode",
-        label: "Window mode",
-        about: "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing.",
-        store: Store::Menu,
-        values: &[("borderless", "Full screen"), ("windowed", "Window")],
-        first: Some("DELPHINIUM_DISPLAY_MODE"),
+        key: "window_size",
+        label: "Window size",
+        about: "Borderless full screen, or a fixed-size window whose dimensions set the game’s native output resolution (custom WxH values can also be written in settings.ini).",
+        store: Store::Layer,
+        values: &[
+            ("fullscreen", "Full screen"),
+            ("1280x720", "1280x720 (16:9)"),
+            ("1280x800", "1280x800 (16:10)"),
+            ("1600x900", "1600x900 (16:9)"),
+            ("1920x1080", "1920x1080 (16:9)"),
+            ("1920x1200", "1920x1200 (16:10)"),
+            ("2560x1440", "2560x1440 (16:9)"),
+            ("2560x1600", "2560x1600 (16:10)"),
+            ("3440x1440", "3440x1440 (21:9)"),
+        ],
+        first: None,
     },
     Start {
         key: "stretch",
@@ -333,8 +345,38 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
+        Store::Layer => s.file.value(o.key).map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            if o.key == "window_size" && matches!(v.as_str(), "" | "default" | "borderless") {
+                "fullscreen".to_owned()
+            } else {
+                v
+            }
+        }),
     };
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+}
+
+/// If a `[layer]` option in `settings.ini` holds a valid custom value not listed
+/// in `STARTS[i].values` (e.g. a custom `WxH` for `window_size`), returns it for display.
+pub(super) fn custom_value(s: &State, i: usize) -> Option<String> {
+    let o = &STARTS[i];
+    if o.store != Store::Layer {
+        return None;
+    }
+    let raw = s.file.value(o.key)?.trim();
+    let norm = raw.to_ascii_lowercase();
+    if o.key == "window_size" {
+        match super::parse_window_size(&norm)? {
+            super::WindowSize::Fullscreen => None,
+            super::WindowSize::Windowed(w, h) => {
+                let text = format!("{w}x{h}");
+                (!o.values.iter().any(|(v, _)| *v == text)).then_some(text)
+            }
+        }
+    } else {
+        None
+    }
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -377,17 +419,17 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
+        Store::Layer => {
+            s.file.set_section(o.key, value, "layer");
+            if let Err(e) = super::save(&s.path, &s.file.text()) {
+                println!("settings       menu: {} not written ({e})", s.path.display());
+            }
+        }
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         d3d12x::overlay::panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, o.values[to].1);
-        return;
-    }
-    if o.key == "display_mode" {
-        // Also at once, as Alt+Enter does.
-        let now = super::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", o.values[to].1, if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "ds_trigger_strength" {
@@ -417,28 +459,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, o.values[to].1);
-}
-
-/// Alt+Enter switched the window (`d3d12x::on_alt_enter`): the display
-/// mode is kept as the menu's row keeps it, so the row shows what is on the
-/// screen and the next start opens in it. Nothing is kept while the
-/// environment or the command line fixes the option, as it goes first at the
-/// next start anyway.
-pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
-    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
-        return;
-    };
-    if fixed(i) {
-        return;
-    }
-    let o = &STARTS[i];
-    let wanted = if borderless { "borderless" } else { "windowed" };
-    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
-    if current(s, i) == to {
-        return;
-    }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", o.values[to].1);
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -731,40 +751,35 @@ mod tests {
         }
     }
 
-    /// Alt+Enter keeps the mode it switched to in the menu's file, the way
-    /// the menu's row does: borderless written, windowed (the default) taken
-    /// out, and a switch to what is already kept writes nothing.
+    /// Changing `window_size` in the menu writes directly to `[layer]` in
+    /// `settings.ini`, and custom `WxH` values typed into `settings.ini` are surfaced.
     #[test]
-    fn alt_enter_keeps_the_display_mode_for_the_next_start() {
-        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
-            return; // DELPHINIUM_DISPLAY_MODE set where the tests run: the option is fixed
-        }
-        let dir = std::env::temp_dir().join(format!("delphinium-extra-alt-enter-{}", std::process::id()));
+    fn window_size_persists_in_settings_ini_and_surfaces_custom_sizes() {
+        let i = STARTS.iter().position(|o| o.key == "window_size").expect("window_size");
+        let dir = std::env::temp_dir().join(format!("delphinium-extra-window-size-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         let mut s = State {
             path: dir.join("settings.ini"),
-            file: super::super::file::File::parse(""),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: Vec::new(),
             menu: super::super::menu::Menu::default(),
             manager: None,
             live: false,
             applied: false,
         };
-        let kept = |s: &State| menu::value(s, "display_mode");
-        alt_enter_switched(&mut s, false);
-        let after_win = kept(&s);
-        let file_win = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
-        alt_enter_switched(&mut s, false);
-        let after_again = kept(&s);
-        alt_enter_switched(&mut s, true);
-        let after_fs = kept(&s);
-        let file_fs = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        assert_eq!(current(&s, i), 0);
+        assert_eq!(custom_value(&s, i), None);
+        let idx_1200 = STARTS[i].values.iter().position(|(v, _)| *v == "1920x1200").expect("1920x1200 preset");
+        set(&mut s, i, idx_1200);
+        let written = std::fs::read_to_string(&s.path).unwrap_or_default();
+        assert!(written.contains("window_size = 1920x1200"), "{written:?}");
+        assert_eq!(current(&s, i), idx_1200);
+        s.file.set_section("window_size", "1680x1050", "layer");
+        assert_eq!(custom_value(&s, i).as_deref(), Some("1680x1050"));
+        set(&mut s, i, 0);
+        let written_fs = std::fs::read_to_string(&s.path).unwrap_or_default();
+        assert!(written_fs.contains("window_size = fullscreen"), "{written_fs:?}");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(after_win.as_deref(), Some("windowed"));
-        assert!(file_win.contains("display_mode = windowed"), "{file_win:?}");
-        assert_eq!(after_again.as_deref(), Some("windowed"));
-        assert_eq!(after_fs, None);
-        assert!(!file_fs.contains("display_mode"), "{file_fs:?}");
     }
 
     #[test]

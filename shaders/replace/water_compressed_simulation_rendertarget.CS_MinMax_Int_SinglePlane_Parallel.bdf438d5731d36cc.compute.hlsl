@@ -7,15 +7,15 @@
 // (n * n * group.x + i, group.y). Lane 0 writes the least and greatest, each (x + e) / 2e * m rounded and
 // clamped to m, at the group's place in a second output, as (least, greatest, least, least).
 //
-// Interface (the translation's): user data b0 space0, 16 dwords: the host slots of the table's entries and the
-// constants' byte in the heap view in dwords 8-12 (`user data:`). Table: +0 field, +0x40 quantized row, +0x60 bounds, +0x80 CBV constants (n at 0x8, m at 0xc, k at 0x10,
-// e at 0x14).
+// User data word 4 addresses the table in t252. The table holds the field at byte 0,
+// quantized row at 0x40, bounds at 0x60 and constants at 0x80 (n at 0x8, m at 0xc,
+// k at 0x10 and e at 0x14 in the constant buffer).
 //
 // Here each lane keeps its own bounds over its values and meets the others' through two LDS atomics after
 // its loop (LDS set by lane 0 behind a barrier): the same bounds. A value's place (i % n, i / n) steps by
 // (64 % n, 64 / n) with a carry instead of a division per value. The quantizing loop loads even when the
-// span is flat and then writes 0. As in the translation a loop stops a
-// thread after 4096 rounds; then i stays below 2^19 and nothing wraps.
+// span is flat and then writes 0. Both passes use the compute iteration limit
+// in shaders::emit::LOOP_LIMIT. After 65536 rounds, i is at most 2^22 + 63.
 // v_mul_legacy_f32: guarded (0 times anything is +0), but where a factor is a constant.
 
 
@@ -43,9 +43,9 @@ uint2 place(uint j, uint n, float inv)
     return uint2(r - select(over, n, 0u), q + over);
 }
 
-static const uint ROUNDS = 4096;
+static const uint ROUNDS = 1u << 16;
 // Bits of value + 1000: [0] the greatest, [2] the least. A lane adds its own through slot (i >> 31), always
-// 0 (i stays below 2^19): an address the compiler cannot see is the same in every lane, which keeps it
+// 0 (i stays below 2^23): an address the compiler cannot see is the same in every lane, which keeps it
 // from making the two atomics a pair of wave reductions.
 groupshared uint bounds[4];
 

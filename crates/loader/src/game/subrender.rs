@@ -329,3 +329,21 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+/// Alternate layout for async compute. The gap between the two groups
+/// avoids every row spacing (5, 6, 7, 10, 12 or 14). Each phase object
+/// needs 19 more viewport strides for index 44 instead of 25.
+pub static ASYNC_SUBRENDER: Subrender = Subrender {
+    added: &[21, 22, 23, 24, 25, 40, 41, 42, 43, 44],
+    grown: &[
+        (SUBRENDER.grown[0].0, SUBRENDER.grown[0].1 + 19 * 0x730),
+        (SUBRENDER.grown[1].0, SUBRENDER.grown[1].1 + 19 * 0x730),
+        (SUBRENDER.grown[2].0, SUBRENDER.grown[2].1 + 19 * 0x730),
+        (SUBRENDER.grown[3].0, SUBRENDER.grown[3].1 + 19 * 0x730),
+        (SUBRENDER.grown[4].0, SUBRENDER.grown[4].1 + 19 * 0x730),
+        (SUBRENDER.grown[5].0, SUBRENDER.grown[5].1 + 19 * 0x730),
+        (SUBRENDER.grown[6].0, SUBRENDER.grown[6].1 + 19 * 0x730),
+        (SUBRENDER.grown[7].0, SUBRENDER.grown[7].1 + 19 * 0x730),
+    ],
+    ..SUBRENDER
+};

@@ -210,6 +210,10 @@ pub(crate) fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+fn rt_profile() -> bool {
+    cfg!(feature = "diagnostics") || crate::host::prof::on()
+}
+
 /// The folder's path and its files and those of its variant folders
 /// ([`attach_variants`]), each by its path in the folder and its bytes, in
 /// sorted order; a file that does not read counts by its error's kind.
@@ -220,7 +224,11 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    let profile = rt_profile().then_some(["rt-profile", "rt-profile/heap-2097152"]);
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"]
+        .into_iter()
+        .chain(profile.into_iter().flatten())
+    {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -517,12 +525,22 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    let profile = dir.join("rt-profile");
     for file in files.values_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
+        let dir = if rt_profile()
+            && reads_positions(file)
+            && let Some(counted) = load_variant(&profile.join(&fname), file, "RT profile", refused)
+        {
+            *file = counted;
+            profile.as_path()
+        } else {
+            dir
+        };
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         file.wave32 = load_variant(&dir.join("wave32").join(&fname), file, "wave32", refused).map(Box::new);
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
@@ -949,6 +967,12 @@ fn initialized_nvidia_shadow_info<T>(
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
 pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
+}
+
+/// Whether the packaged replacement declares a structure accessed through
+/// the descriptor heap. Unlike `heap_structures`, this works before application.
+pub fn declares_heap_structures(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some_and(|f| f.heap)
 }
 
 /// Puts the replacement for program `hash` of `stage` (console container

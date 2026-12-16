@@ -38,24 +38,18 @@
 //   ends the walk with v34 all ones in every lane still walking; the code after X takes such a lane as a hit
 //   (0x1c40-0x1c50): v28 its current t max, v31 0 (shadowed). A host query has no cap and runs to its
 //   first hit or a miss: no lane is shadowed for reaching the cap.
-// - waves: [WaveSize(64)] for [WaveSize(32)]. The translation ran the console wave as two host waves of 32
-//   (each taking its first console lane from the group-shared counter at entry), whose ballots, minimum, sums
-//   and lane reads each spanned its own 32 lanes; here they span the console's 64, as the translator's own
-//   program does on a host with waves of 64: each ballot's lanes 32-63 are its .y, where the translation took
-//   .x for the wave's upper half, and a lane read takes lanes 32-63 (& 63u for & 31u). The counter now gives
-//   the one wave console lane 0 first. For a host without waves of 64 the build compiles it once more with
-//   HOST_WAVE 32 (`wave32/`): two host waves of 32 as the translation ran it, each ballot the half of the
-//   console's that its wave is (`console_ballot`) and each lane read within its 32 lanes.
+// - One 64-lane wave per tile. For 32-lane hardware, combine the two waves' reductions
+//   through group memory before lane zero decides whether the tile needs an atlas allocation.
 // - title memory by address (t254 memory_pages, u253 memory_faults, the copies through memory_copy_*), which
 //   only the walk read, is not declared: no read of title memory by address is left.
-// The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
+// The material tags use shadow_material.hlsli. The stores (two of three
 // dwords, four texture stores, four atomics) are the translation's.
 //
-// Not established: the translation's read at 0x1ef0 (_6363) runs in every lane, at the address
-// register's value in the lanes outside the console's exec there, past the group-shared array (in the
-// translation as here); only lane 0's code uses what it reads.
+// At 0x1ee0 the console sets the LDS address to zero before the read at 0x1ef0.
+// The flattened translation used float bits as an address in inactive lanes.
 
 #include "view_heap_layout.hlsli"
+#include "shadow_material.hlsli"
 
 #ifndef HOST_WAVE
 #define HOST_WAVE 64
@@ -108,9 +102,15 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
 };
 
-// Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
-// counter (two host waves of 32 per console wave take their first console lane from it).
-groupshared uint _65[2];
+groupshared uint tileIndex;
+#if HOST_WAVE == 32
+groupshared uint waveCounter;
+groupshared uint traceMask[2];
+groupshared uint lightOffset;
+groupshared float minDistance[2];
+groupshared uint2 visibility[2];
+groupshared float2 sums[2];
+#endif
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -123,14 +123,19 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
-void comp_main()
+void comp_main(uint groupIndex)
 {
     uint4 _78 = asuint(_58_m0[1u]);
-    _65[1u] = 0u;
+#if HOST_WAVE == 32
+    if (groupIndex == 0) waveCounter = 0;
     GroupMemoryBarrierWithGroupSync();
-    uint _93;
-    InterlockedAdd(_65[1u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _93);
-    uint _94 = WaveReadLaneFirst(_93);
+    uint wave = 0;
+    if (WaveIsFirstLane()) InterlockedAdd(waveCounter, 1, wave);
+    wave = WaveReadLaneFirst(wave);
+    uint _94 = wave * 32;
+#else
+    uint _94 = 0;
+#endif
     uint _96 = (_94 + WaveGetLaneIndex()) % 8u;
     uint _101 = ((_94 + WaveGetLaneIndex()) / 8u) % 8u;
     uint _102 = _78.y;
@@ -159,7 +164,7 @@ void comp_main()
     uint _211 = _208.z;
     if (_190)
     {
-        _65[(_190 ? 0u : _187) >> 2u] = _190 ? _192 : _189;
+        tileIndex = _192;
     }
     uint _216 = (_191 >> 11u) & 2047u;
     uint _222 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 128u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -273,312 +278,9 @@ void comp_main()
     uint _605 = asuint(_604);
     uint _607 = uint((_507 == 0.0f) ? 0.0f : _599);
     uint _609 = (_607 << 8u) | uint((_505 == 0.0f) ? 0.0f : _591);
-    bool _610 = 0u != _544;
-    bool _612 = 1u != _544;
-    uint _677;
-    uint _678;
-    if (_610 ? (!_612) : true)
-    {
-        _677 = _607;
-        _678 = uint(_610);
-    }
-    else
-    {
-        uint _7622;
-        uint _7646;
-        if (2u != _544)
-        {
-            uint _7621;
-            uint _7645;
-            if (3u != _544)
-            {
-                uint _7620;
-                uint _7644;
-                if (4u != _544)
-                {
-                    uint _7619;
-                    uint _7643;
-                    if (5u != _544)
-                    {
-                        uint _7618;
-                        uint _7642;
-                        if (6u != _544)
-                        {
-                            uint _7617;
-                            uint _7641;
-                            if (7u != _544)
-                            {
-                                uint _7616;
-                                uint _7640;
-                                if (8u != _544)
-                                {
-                                    uint _7615;
-                                    uint _7639;
-                                    if (9u != _544)
-                                    {
-                                        uint _7614;
-                                        uint _7638;
-                                        if (10u != _544)
-                                        {
-                                            uint _7613;
-                                            uint _7637;
-                                            if (11u != _544)
-                                            {
-                                                uint _7612;
-                                                uint _7636;
-                                                if (12u != _544)
-                                                {
-                                                    uint _7611;
-                                                    uint _7635;
-                                                    if (28u != _544)
-                                                    {
-                                                        uint _7610;
-                                                        uint _7634;
-                                                        if (29u != _544)
-                                                        {
-                                                            uint _7609;
-                                                            uint _7633;
-                                                            if (13u != _544)
-                                                            {
-                                                                uint _7608;
-                                                                uint _7632;
-                                                                if (14u != _544)
-                                                                {
-                                                                    uint _7607;
-                                                                    uint _7631;
-                                                                    if (15u != _544)
-                                                                    {
-                                                                        uint _7606;
-                                                                        uint _7630;
-                                                                        if (16u != _544)
-                                                                        {
-                                                                            uint _7605;
-                                                                            uint _7629;
-                                                                            if (17u != _544)
-                                                                            {
-                                                                                uint _7604;
-                                                                                uint _7628;
-                                                                                if (18u != _544)
-                                                                                {
-                                                                                    uint _7603;
-                                                                                    uint _7627;
-                                                                                    if (19u != _544)
-                                                                                    {
-                                                                                        uint _7602;
-                                                                                        uint _7626;
-                                                                                        if (20u != _544)
-                                                                                        {
-                                                                                            uint _7601;
-                                                                                            uint _7625;
-                                                                                            if (21u != _544)
-                                                                                            {
-                                                                                                uint _7600;
-                                                                                                uint _7624;
-                                                                                                if (22u != _544)
-                                                                                                {
-                                                                                                    uint _7599;
-                                                                                                    uint _7623;
-                                                                                                    if (23u != _544)
-                                                                                                    {
-                                                                                                        bool _652 = 24u != _544;
-                                                                                                        bool _656 = 25u != _544;
-                                                                                                        bool _660 = _652 && _656;
-                                                                                                        uint _667 = _660 ? ((_610 && (_612 && (_652 && (_656 && (27u == _544))))) ? 135184u : 0u) : _607;
-                                                                                                        _7599 = _667;
-                                                                                                        _7623 = _660 ? ((_610 && (_612 && (_652 && (_656 && (26u != _544))))) ? _667 : 135168u) : (_652 ? 33280u : 32832u);
-                                                                                                    }
-                                                                                                    else
-                                                                                                    {
-                                                                                                        _7599 = _607;
-                                                                                                        _7623 = 576u;
-                                                                                                    }
-                                                                                                    _7600 = _7599;
-                                                                                                    _7624 = _7623;
-                                                                                                }
-                                                                                                else
-                                                                                                {
-                                                                                                    _7600 = _607;
-                                                                                                    _7624 = 1570u;
-                                                                                                }
-                                                                                                _7601 = _7600;
-                                                                                                _7625 = _7624;
-                                                                                            }
-                                                                                            else
-                                                                                            {
-                                                                                                _7601 = _607;
-                                                                                                _7625 = 1058u;
-                                                                                            }
-                                                                                            _7602 = _7601;
-                                                                                            _7626 = _7625;
-                                                                                        }
-                                                                                        else
-                                                                                        {
-                                                                                            _7602 = _607;
-                                                                                            _7626 = 10u;
-                                                                                        }
-                                                                                        _7603 = _7602;
-                                                                                        _7627 = _7626;
-                                                                                    }
-                                                                                    else
-                                                                                    {
-                                                                                        _7603 = _607;
-                                                                                        _7627 = 44u;
-                                                                                    }
-                                                                                    _7604 = _7603;
-                                                                                    _7628 = _7627;
-                                                                                }
-                                                                                else
-                                                                                {
-                                                                                    _7604 = _607;
-                                                                                    _7628 = 12u;
-                                                                                }
-                                                                                _7605 = _7604;
-                                                                                _7629 = _7628;
-                                                                            }
-                                                                            else
-                                                                            {
-                                                                                _7605 = _607;
-                                                                                _7629 = 4097u;
-                                                                            }
-                                                                            _7606 = _7605;
-                                                                            _7630 = _7629;
-                                                                        }
-                                                                        else
-                                                                        {
-                                                                            _7606 = _607;
-                                                                            _7630 = 3u;
-                                                                        }
-                                                                        _7607 = _7606;
-                                                                        _7631 = _7630;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        _7607 = _607;
-                                                                        _7631 = 98305u;
-                                                                    }
-                                                                    _7608 = _7607;
-                                                                    _7632 = _7631;
-                                                                }
-                                                                else
-                                                                {
-                                                                    _7608 = _607;
-                                                                    _7632 = 32769u;
-                                                                }
-                                                                _7609 = _7608;
-                                                                _7633 = _7632;
-                                                            }
-                                                            else
-                                                            {
-                                                                _7609 = _607;
-                                                                _7633 = 5u;
-                                                            }
-                                                            _7610 = _7609;
-                                                            _7634 = _7633;
-                                                        }
-                                                        else
-                                                        {
-                                                            _7610 = _607;
-                                                            _7634 = 8224u;
-                                                        }
-                                                        _7611 = _7610;
-                                                        _7635 = _7634;
-                                                    }
-                                                    else
-                                                    {
-                                                        _7611 = _607;
-                                                        _7635 = 262144u;
-                                                    }
-                                                    _7612 = _7611;
-                                                    _7636 = _7635;
-                                                }
-                                                else
-                                                {
-                                                    _7612 = _607;
-                                                    _7636 = 98304u;
-                                                }
-                                                _7613 = _7612;
-                                                _7637 = _7636;
-                                            }
-                                            else
-                                            {
-                                                _7613 = _607;
-                                                _7637 = 32768u;
-                                            }
-                                            _7614 = _7613;
-                                            _7638 = _7637;
-                                        }
-                                        else
-                                        {
-                                            _7614 = _607;
-                                            _7638 = 16384u;
-                                        }
-                                        _7615 = _7614;
-                                        _7639 = _7638;
-                                    }
-                                    else
-                                    {
-                                        _7615 = _607;
-                                        _7639 = 512u;
-                                    }
-                                    _7616 = _7615;
-                                    _7640 = _7639;
-                                }
-                                else
-                                {
-                                    _7616 = _607;
-                                    _7640 = 4096u;
-                                }
-                                _7617 = _7616;
-                                _7641 = _7640;
-                            }
-                            else
-                            {
-                                _7617 = _607;
-                                _7641 = 8u;
-                            }
-                            _7618 = _7617;
-                            _7642 = _7641;
-                        }
-                        else
-                        {
-                            _7618 = _607;
-                            _7642 = 128u;
-                        }
-                        _7619 = _7618;
-                        _7643 = _7642;
-                    }
-                    else
-                    {
-                        _7619 = _607;
-                        _7643 = 16u;
-                    }
-                    _7620 = _7619;
-                    _7644 = _7643;
-                }
-                else
-                {
-                    _7620 = _607;
-                    _7644 = 64u;
-                }
-                _7621 = _7620;
-                _7645 = _7644;
-            }
-            else
-            {
-                _7621 = _607;
-                _7645 = 2u;
-            }
-            _7622 = _7621;
-            _7646 = _7645;
-        }
-        else
-        {
-            _7622 = _607;
-            _7646 = 4u;
-        }
-        _677 = _7622;
-        _678 = _7646;
-    }
+    uint _678 = shadow_material_flags(_544);
+    // Preserve the second result of the material tests.
+    uint _677 = (_544 == 26u || _544 >= 30u) ? 0u : (_544 == 27u ? _678 : _607);
     precise float _693 = asfloat(heap_ByteAddressBuffer(_223).Load<uint>((min(((_242 < _233) ? 12u : _242), 2147483584u) >> 2u) * 4 + 0)) + 1.0f;
     precise float _694 = 1.0f - _503;
     uint _695 = asuint(_694);
@@ -1457,7 +1159,13 @@ void comp_main()
         bool _3110 = 0u != _3109;
         uint _3111 = _2162 ? 0u : _2105;
         uint _3112 = _2162 ? 3296329728u : _2916;
-        uint4 _3116 = WaveActiveBallot(_2091 ? false : (_2092 ? false : (!_3110)));
+        bool traceTile = WaveActiveAnyTrue(!_2091 && !_2092 && !_3110);
+#if HOST_WAVE == 32
+        // The outer branch tests the same light record for the entire tile.
+        if (WaveIsFirstLane()) traceMask[wave] = traceTile;
+        GroupMemoryBarrierWithGroupSync();
+        traceTile = (traceMask[0] | traceMask[1]) != 0;
+#endif
         uint _7553;
         uint _7554;
         uint _7555;
@@ -1466,7 +1174,7 @@ void comp_main()
         uint _7558;
         uint _7559;
         uint _7560;
-        if ((countbits(_3116.x) + countbits(_3116.y)) != 0u)
+        if (traceTile)
         {
             uint _3125 = _370 + 104u;
             uint _3127 = _370 + 496u;
@@ -1746,7 +1454,13 @@ void comp_main()
         _6086 = _7560;
     }
     uint _6087 = _2162 ? _2101 : _6079;
+#if HOST_WAVE == 32
+    if (_190) lightOffset = _6087;
+    GroupMemoryBarrierWithGroupSync();
+    uint _6088 = lightOffset;
+#else
     uint _6088 = WaveReadLaneFirst(_6087);
+#endif
     precise float _6089 = 1.0f / _2098;
     float _6093 = mad(spvUnpackHalf2x16(_430 >> 16u).x, 0.3333333432674407958984375f, 0.0f);
     float _6094 = asfloat(_6085);
@@ -1778,6 +1492,11 @@ void comp_main()
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     precise float _6206 = _6205 * _6195;
     float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+#if HOST_WAVE == 32
+    if (WaveIsFirstLane()) minDistance[wave] = _6215;
+    GroupMemoryBarrierWithGroupSync();
+    _6215 = min(minDistance[0], minDistance[1]);
+#endif
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
     uint _6268;
@@ -1802,33 +1521,38 @@ void comp_main()
     float _6294 = clamp(_6293, 0.0f, 1.0f);
     uint _6296 = 1u & _6290;
     float _6301 = asfloat((_6296 == 1u) ? 1097859072u : 1132396544u);
-    uint4 _6303 = WaveActiveBallot(true);
     bool _6305 = _204 >= 32u;
-    uint2 _6303_halves = console_ballot(_6303, _6305);
-    uint _6306 = _6303_halves.x;
-    uint _6307 = _6303_halves.y;
-    uint _6309 = firstbitlow(_6307);
     uint _6315 = uint(mad(_6294, _6301, 0.5f));
-    uint _6317 = WaveReadLaneAt(_6315, ((_6306 != 0u) ? firstbitlow(_6306) : ((_6307 == 0u) ? _6309 : (_6309 + 32u))) & (HOST_WAVE - 1u));
-    uint4 _6320 = WaveActiveBallot(!(_6317 == _6315));
+    bool _6384 = !WaveActiveAllEqual(_6315);
     float _6329 = WaveActiveSum(_6294);
     precise float _6330 = _6294 * _6294;
     float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
     uint _6333 = asuint(_6332);
     float _6334 = WaveActiveSum(_6332);
+#if HOST_WAVE == 32
+    uint first = WaveReadLaneFirst(_6315);
+    if (WaveIsFirstLane())
+    {
+        visibility[wave] = uint2(first, _6384);
+        sums[wave] = float2(_6329, _6334);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    _6384 = visibility[0].x != visibility[1].x || (visibility[0].y | visibility[1].y) != 0;
+    _6329 = sums[0].x + sums[1].x;
+    _6334 = sums[0].y + sums[1].y;
+#endif
     uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6344 = min(_6343, NULL_SLOT);
     uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6355 = (asuint(asfloat(heap_ByteAddressBuffer(_6104).Load<uint>((min(((_6217 < _6113) ? _6216 : _6217), 2147483584u) >> 2u) * 4 + 0))) & 511u) << 3u;
     uint _6360 = min((((_102 + 160u) >> 5u) << 2u), 2147483584u);
     GroupMemoryBarrierWithGroupSync();
-    uint _6363 = _65[(_190 ? 0u : _6333) >> 2u];
+    uint _6363 = tileIndex;
     uint _6365 = _6355 + _6353;
     uint _6373 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6365 < _6353) ? _6355 : _6365), 2147483584u) >> 2u) * 4 + 0)));
     uint _6374 = _6355 + 4u;
     uint _6375 = _6374 + _6353;
     uint _6383 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6375 < _6353) ? _6374 : _6375), 2147483584u) >> 2u) * 4 + 0)));
-    bool _6384 = (((countbits(_6320.x) + countbits(_6320.y)) != 0u) ? 0u : 1u) == 0u;
     uint _6388 = min((((_102 + 192u) >> 5u) << 2u), 2147483584u);
     bool _6389 = 4294967295u == _6268;
     bool _6390 = 255u < (_190 ? _6363 : _6333);
@@ -1839,7 +1563,7 @@ void comp_main()
     if (_190 ? _6401 : true)
     {
         uint _6520 = _190 ? asuint(heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_6360 >> 2u) * 4 + 0))), NULL_SLOT))[min((_190 ? 3u : _6268), 134217727u)].xxxx.x) : _6080;
-        precise float _6526 = 1.0f / asfloat(_190 ? asuint(float((countbits(_6306) + countbits(_6307)) & 255u)) : _6268);
+        precise float _6526 = 1.0f / asfloat(_190 ? asuint(64.0f) : _6268);
         float _6529 = asfloat(_190 ? asuint(_6526) : _6268);
         precise float _6530 = _6334 * _6529;
         bool _6532 = _6529 == 0.0f;
@@ -1998,7 +1722,7 @@ void comp_main()
         uint _6848 = _190 ? 0u : _6564;
         if (_190)
         {
-            _65[_6848 >> 2u] = _6847;
+            tileIndex = _6847;
         }
         uint4 _6852 = WaveActiveBallot(_6837);
         uint _6853 = _6852.x;
@@ -2084,7 +1808,7 @@ void comp_main()
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (!(256u > _65[0u]))
+    if (!(256u > tileIndex))
     {
         uint _7045 = asuint(asfloat(table_lists.Load<uint>((_6159 >> 2u) * 4 + 0)));
         bool _7047 = (_7045 >> 31u) != 0u;
@@ -2139,8 +1863,8 @@ void comp_main()
             _7154 = _7551;
             _7155 = _7552;
         }
-        uint _7156 = WaveReadLaneFirst(_6087);
-        uint _7157 = 4294967040u + _65[0u];
+        uint _7156 = _6088;
+        uint _7157 = 4294967040u + tileIndex;
         uint _7162 = asuint(asfloat(table_lists.Load<uint>((_144 >> 2u) * 4 + 0)));
         uint _7163 = min(_7162, NULL_SLOT);
         uint _7172 = asuint(asfloat(view_shifts.Load<uint>((min((min(_7162, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -2210,8 +1934,8 @@ void comp_main()
 
 [WaveSize(HOST_WAVE)]
 [numthreads(64, 1, 1)]
-void main(SPIRV_Cross_Input stage_input)
+void main(SPIRV_Cross_Input stage_input, uint groupIndex : SV_GroupIndex)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    comp_main();
+    comp_main(groupIndex);
 }

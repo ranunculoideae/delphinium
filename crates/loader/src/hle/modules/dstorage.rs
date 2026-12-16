@@ -540,6 +540,8 @@ const WORKER_SCRATCH_CAP: usize = 16 << 20;
 struct WorkerScratch {
     source: Vec<u8>,
     intermediate: Vec<u8>,
+    // Kept initialized across jobs. Only the decoded prefix is copied out.
+    decoded: Vec<u8>,
 }
 
 impl WorkerScratch {
@@ -632,8 +634,8 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                let (seq, req, _, into) = l.reads.front()?;
+                Some((key(l, *seq), id, *seq, staging_bytes(req, into.as_ref())))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
@@ -662,8 +664,8 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    let (seq, req, _, into) = l.reads.front()?;
+                    fits(staging_bytes(req, into.as_ref())).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
@@ -680,7 +682,7 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&request, into.as_ref());
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -793,14 +795,26 @@ impl Lane {
     }
 }
 
+// In Wine a read before the first write to a fresh page can map a shared
+// zero page. The following copy-on-write then invalidates translations on
+// the other CPUs. Bound the per-worker buffer and leave tiny reads direct.
+const DECODE_WINDOW: usize = 512 * 1024;
+
+fn stage_inflate(request: &Request, into: Option<&Destination>) -> bool {
+    matches!(into, Some(Destination::Title))
+        && request.options & (ZLIB | BCPACK) == ZLIB
+        && request.destination_size >= 4096
+}
+
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Plain file reads have a bounce buffer too;
 /// zlib before BCPack also holds the inflated source alongside the input.
-fn staging_bytes(request: &Request) -> u64 {
+fn staging_bytes(request: &Request, into: Option<&Destination>) -> u64 {
     let file = request.options & MEMORY_SOURCE == 0;
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
     u64::from(file) * u64::from(request.source_size)
         + u64::from(two_stages) * u64::from(request.intermediate_size)
+        + u64::from(stage_inflate(request, into)) * u64::from(request.destination_size).min(DECODE_WINDOW as u64)
 }
 
 /// Notifies `d3d12x::mips` that an unrun read's transient mip buffer failed
@@ -1147,6 +1161,16 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut WorkerSc
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
+    if stage_inflate(request, into) {
+        let source = read_source(request, &mut scratch.source)
+            .map_err(|hr| fail(hr, "reading the source"))?;
+        return stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                inflate_staged(source, out, &mut scratch.decoded)
+                    .map_err(|hr| fail(hr, "zlib"))
+            })
+        }).map(|()| Served::Decoded);
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
@@ -1229,14 +1253,22 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
     }
 }
 
+fn inflate_staged(source: &[u8], out: &mut [u8], decoded: &mut Vec<u8>) -> Result<usize, HRESULT> {
+    let len = out.len().min(DECODE_WINDOW);
+    if decoded.len() < len {
+        decoded.resize(len, 0);
+    }
+    stats::timed(Phase::Inflate, || inflate_into(source, out, Some(&mut decoded[..len])))
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || inflate_into(source, out, None))
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_into(source: &[u8], out: &mut [u8], mut window: Option<&mut [u8]>) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1248,18 +1280,29 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         // destination and verify `written <= out_len` afterward.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
+            let remaining = out_len - out_pos;
+            let dest = if remaining == 0 {
+                &mut scratch[..]
+            } else if let Some(buf) = window.as_deref_mut() {
+                let len = remaining.min(buf.len());
+                &mut buf[..len]
+            } else {
+                &mut out[out_pos..]
+            };
+            let step = state.decompress(&source[in_pos..], dest, zlib_rs::InflateFlush::NoFlush);
+            let next_out = state.total_out() as usize;
+            if next_out > out_len {
+                return Err(INVALID_DATA);
+            }
+            if let Some(buf) = window.as_deref() {
+                out[out_pos..next_out].copy_from_slice(&buf[..next_out - out_pos]);
+            }
+            match step {
                 Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
                 Ok(zlib_rs::Status::Ok) => {
                     let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
                     if next_in == in_pos && next_out == out_pos {
                         break Ok(zlib_rs::Status::BufError);
                     }
@@ -1442,12 +1485,50 @@ mod queue_tests {
             source: std::ptr::null(), offset: 0, source_size: 8 << 20, intermediate_size: 24 << 20,
             tag: 0, name: std::ptr::null(),
         };
-        let size = |options| staging_bytes(&Request { options, ..base });
+        let size = |options| staging_bytes(&Request { options, ..base }, Some(&Destination::Title));
         assert_eq!(size(0) * 4, STAGING);
         assert_eq!(size(MEMORY_SOURCE), 0);
-        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB), (8 << 20) + DECODE_WINDOW as u64);
+        let small = Request { options: ZLIB, destination_size: 4096, ..base };
+        assert_eq!(staging_bytes(&small, Some(&Destination::Title)), (8 << 20) + 4096);
+        assert_eq!(staging_bytes(&small, None), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn staged_inflate_preserves_short_tails_and_reuses_storage() {
+        // RFC 1950 stream of 8192 repeated bytes.
+        let source = [120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 62, 239, 31, 208, 28, 110, 64, 1, 0, 0, 0, 0, 0, 0, 0, 239, 6, 172, 105, 64, 76];
+        let mut decoded = Vec::new();
+        let mut out = [0xa5; 8197];
+        assert_eq!(inflate_staged(&source, &mut out, &mut decoded), Ok(8192));
+        assert_eq!(&out[..8192], &[42; 8192]);
+        assert_eq!(&out[8192..], &[0xa5; 5]);
+        let ptr = decoded.as_ptr();
+        assert!(inflate_staged(&source, &mut out[..4096], &mut decoded).is_err());
+        assert!(inflate_staged(&source[..4], &mut out, &mut decoded).is_err());
+        assert_eq!(inflate_staged(&source, &mut out[..8192], &mut decoded), Ok(8192));
+        assert_eq!(decoded.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn staged_inflate_handles_multi_window_streams() {
+        let data: Vec<u8> = (0..13 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut compressed = vec![0; zlib_rs::compress_bound(data.len())];
+        let mut decoded = Vec::new();
+        for len in [DECODE_WINDOW - 1, DECODE_WINDOW, DECODE_WINDOW + 1, data.len()] {
+            let (source, status) = zlib_rs::compress_slice(&mut compressed, &data[..len], Default::default());
+            assert_eq!(status, zlib_rs::ReturnCode::Ok);
+            let mut out = vec![0xa5; len + 1];
+            assert_eq!(inflate_staged(source, &mut out, &mut decoded), Ok(len));
+            assert_eq!(out[..len], data[..len]);
+            assert_eq!(out[len], 0xa5);
+            assert!(decoded.len() <= DECODE_WINDOW);
+            assert_eq!(inflate_staged(source, &mut out[..len], &mut decoded), Ok(len));
+            assert!(inflate_staged(source, &mut out[..len - 1], &mut decoded).is_err());
+            assert_eq!(inflate_into(source, &mut out[..len], None), Ok(len));
+        }
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {

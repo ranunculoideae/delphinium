@@ -369,18 +369,21 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    with_readable(src, len, || copy_known(src, dst, len))
+}
+
+/// Keep the mapping stable across one or more guarded copies of this range.
+/// The callback uses `copy_known` and stops on the first failed read.
+#[inline]
+pub(crate) fn with_readable(src: *const u8, len: usize, copy: impl FnOnce() -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
         if crate::regions::in_committed_heap(src as usize, len) {
-            // SAFETY: `dst` is the caller's mapped writable memory of `len`
-            // bytes; the source is committed readable memory of the
-            // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { delphinium_read_in_place(dst, src, len) } == 0,
+                copy,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -408,12 +411,8 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             }
             how::GUARDS
         };
-        // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; the source's pages are committed and read-only by our
-        // hand, or shown by views the runtime mapped committed, and stay
-        // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { delphinium_read_in_place(dst, src, len) } == 0,
+            copy,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -421,7 +420,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len);
+        let _ = (src, len, copy);
         false
     }
 }

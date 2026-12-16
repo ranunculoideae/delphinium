@@ -1295,10 +1295,69 @@ fn slot_word(kind: u32, word: u32) -> u32 {
 ///
 /// # Safety
 /// `to` has room for `words.len()` words nothing else writes.
-unsafe fn put_bounded(words: &[u32], to: *mut u32) {
+unsafe fn put_bounded(words: &[u32], to: *mut u32, limit: u32) {
+    // The heap limit is fixed at device setup. A signed minimum preserves
+    // tagged offsets (negative) and lets LLVM clamp multiple slots at once.
+    const { assert!(shaders::emit::CONSTANTS_IN_HEAP == 1 << 31) };
+    let ceiling = match limit {
+        0 => i32::MAX,
+        n => n.min(i32::MAX as u32) as i32,
+    };
+    // Masked stores to upload memory are expensive on the EPYC Wine host.
+    // Keep the full vectors unmasked and handle the final 0..7 slots separately.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (words, to) = {
+        use std::arch::x86_64::*;
+        let (blocks, tail) = words.as_chunks::<8>();
+        // SAFETY: AVX2 is enabled. Each unaligned load and store covers exactly
+        // one full block. The caller provides space for all words including tail.
+        unsafe {
+            let max = _mm256_set1_epi32(ceiling);
+            for (i, block) in blocks.iter().enumerate() {
+                let v = _mm256_loadu_si256(block.as_ptr().cast());
+                _mm256_storeu_si256(to.add(i * 8).cast(), _mm256_min_epi32(v, max));
+            }
+            let dst = to.add(blocks.len() * 8);
+            if let Some((four, rest)) = tail.split_first_chunk::<4>() {
+                let v = _mm_loadu_si128(four.as_ptr().cast());
+                _mm_storeu_si128(dst.cast(), _mm_min_epi32(v, _mm256_castsi256_si128(max)));
+                (rest, dst.add(4))
+            } else {
+                (tail, dst)
+            }
+        }
+    };
     for (k, &w) in words.iter().enumerate() {
-        // SAFETY: within the room the caller names.
-        unsafe { to.add(k).write(bounded(w)) };
+        let value = (w as i32).min(ceiling) as u32;
+        // SAFETY: within the room the caller names. With AVX2 at most
+        // three words remain. Keep these scalar even under PGO, which
+        // otherwise emits a masked vector store to write-combined memory.
+        unsafe {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            to.add(k).write_volatile(value);
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            to.add(k).write(value);
+        }
+    }
+}
+
+#[test]
+fn list_copy_clamps_only_untagged_slots() {
+    use shaders::emit::CONSTANTS_IN_HEAP as TAG;
+    let words = [0, 1, 6, 7, 8, TAG - 1, TAG, TAG + 8, u32::MAX].repeat(33);
+    let mut out = vec![0; words.len() + 2];
+    for limit in [0, 1, 7, 999_999, TAG - 1, TAG, u32::MAX] {
+        for len in 0..=words.len() {
+            out.fill(42);
+            // SAFETY: the separate destination has room for len words after the guard.
+            unsafe { put_bounded(&words[..len], out[1..].as_mut_ptr(), limit) };
+            assert_eq!(out[0], 42);
+            assert_eq!(out[len + 1], 42);
+            for (&word, &actual) in words[..len].iter().zip(&out[1..]) {
+                let expected = if limit != 0 && word & TAG == 0 { word.min(limit) } else { word };
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
 
@@ -4992,7 +5051,7 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { put_bounded(&from[..p.len], to.add(at)) };
+                    unsafe { put_bounded(&from[..p.len], to.add(at), shaders::emit::view_heap_limit()) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -5413,7 +5472,7 @@ impl State {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
-        unsafe { put_bounded(words, to) };
+        unsafe { put_bounded(words, to, shaders::emit::view_heap_limit()) };
         Some((chunk, offset))
     }
 

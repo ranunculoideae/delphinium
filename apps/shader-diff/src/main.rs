@@ -51,8 +51,55 @@ use shaders::emit::host::{Host, adapter};
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Files above this size are skipped (read whole into memory for now).
+/// Files above this size are skipped.
 const MAX_FILE: u64 = 2 << 30;
+
+/// Keep archive pages file-backed while the reference and WARP child
+/// allocate their worlds. The title's shader archive is about 393 MiB.
+struct Archive {
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    // Keep the write-denying handle open until after unmapping.
+    _file: std::fs::File,
+}
+
+impl Archive {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}};
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+
+        // FILE_SHARE_READ only. Fall back to an owned copy if a writer
+        // already has the file open or the filesystem cannot map it.
+        let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 || len > isize::MAX as usize || len as u64 > MAX_FILE { return None; }
+        // SAFETY: a live file handle, default security, no name, whole file.
+        let mapping = unsafe {
+            CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null())
+        };
+        if mapping.is_null() { return None; }
+        // SAFETY: the new handle belongs to us. The view holds its own
+        // reference to the mapping once MapViewOfFile succeeds.
+        let mapping = unsafe { OwnedHandle::from_raw_handle(mapping) };
+        let view = unsafe { MapViewOfFile(mapping.as_raw_handle(), FILE_MAP_READ, 0, 0, len) };
+        if view.Value.is_null() { return None; }
+        Some(Self { view, len, _file: file })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the read-only view spans len bytes of the shader file.
+        // The slice cannot outlive the view or the file's sharing lock.
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast(), self.len) }
+    }
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        // SAFETY: only a successful mapping is stored, and only unmapped here.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.view); }
+    }
+}
 
 /// A shader container in a file: as is, or packed in an SGD5 record.
 enum Source<'a> {
@@ -112,7 +159,7 @@ fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 }
 
 /// How long the translation may run on WARP, or with `--card-wide` on the
-/// card alone (all seeds, pipelines included), before it counts as hung: in
+/// card alone (all seeds, after pipeline creation), before it counts as hung: in
 /// [`HOST_WORLDS`] worlds, and as long again for each as many more ([`host_budget`]).
 const HOST_TIMEOUT: Duration = Duration::from_secs(20);
 const HOST_WORLDS: usize = 24;
@@ -124,8 +171,8 @@ fn host_budget(worlds: usize) -> Duration {
     HOST_TIMEOUT.mul_f64((runs as f64 / HOST_WORLDS as f64).max(1.0))
 }
 
-/// How long the child may take before it reaches the host (the reference runs
-/// again there), at least: twice what the reference took here, if more.
+/// Separate budgets for the CPU reference and device and pipeline setup.
+/// The driver can spend minutes compiling CS_ScreenProbes_ActivateRays.
 const CPU_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Slots of the host view heaps translations are made for here: the last
@@ -137,6 +184,18 @@ const HOST_ROOM: u32 = 256;
 /// The child's line before it runs the translation on the host (then a tab and the worlds
 /// it runs there).
 const ON_HOST: &str = "@host";
+const SETUP: &str = "@setup";
+const REPLAY: &str = "@replay";
+const RESUME: &str = "@resume";
+
+fn replay_phase(start: bool) {
+    phase(if start { REPLAY } else { RESUME });
+}
+
+fn phase(line: &str) {
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
 /// The child's verdict line: this, a tab, the kind, a tab, the detail.
 const VERDICT: &str = "@verdict";
 
@@ -158,7 +217,13 @@ struct Options {
     /// alternatives).
     #[arg(long)]
     filter: Option<String>,
-    /// Worlds (seeds 1 to N) per program.
+    /// Run one plain seed in isolation. Use a separate resume file for each seed.
+    #[arg(long, conflicts_with_all = ["seeds", "special", "levels", "fuzz"], value_parser = clap::value_parser!(u32).range(1..))]
+    seed: Option<u32>,
+    /// Worlds (seeds 1 to N) per program. With three or more seeds,
+    /// packed resolve textures also get a tagged copy of seed 3
+    /// (--seed 2147483651). Ray resolve lists get one queued hit
+    /// with a matching material (--seed 1073741827).
     #[arg(long, default_value_t = 4)]
     seeds: u32,
     /// Worlds of special values besides (seeds 1 to N with
@@ -346,6 +411,13 @@ fn probe_code(native: &shaders::NativeProgram, at: usize, reg: Option<u8>) -> Re
     // nothing.
     let (n, room) = (next.words.len(), native.code.len());
     let t = insts.iter().find(|i| i.offset > last.offset && i.name() == Some("s_endpgm")).ok_or("no s_endpgm after the export")?.offset + 4;
+    // A branch can target a block beyond the last export's s_endpgm.
+    // MirrorReflection uses such a block to load its material. Only use
+    // trailing s_nop or s_code_end padding for the probe.
+    let padding = native.code[t..].rchunks_exact(4).take_while(|b| {
+        matches!(u32::from_le_bytes((*b).try_into().unwrap()), 0xBF80_0000 | 0xBF9F_0000)
+    }).count();
+    let t = room - 4 * padding;
     if t + 4 * (n + 5) > room {
         return Err(format!("no room past the program's end ({} bytes)", room - t));
     }
@@ -378,11 +450,11 @@ static WARP_IS_CARD: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// [`diff::prepare`], or with `--fuzz` [`shader_diff::fuzz::prepare`], and what of the
 /// program the worlds took, as a verdict's detail ends.
-fn prepare(bytes: &[u8], seeds: &[u64]) -> Result<(diff::Prepared, String), Verdict> {
+fn prepare(program: diff::Shaped, seeds: &[u64]) -> Result<(diff::Prepared, String), Verdict> {
     if FUZZ.get().is_none() {
-        return diff::prepare(bytes, seeds).map(|p| (p, String::new()));
+        return diff::prepare_shaped(program, seeds).map(|p| (p, String::new()));
     }
-    let (p, [ran, all, both, branches, wrote, stores], cut) = shader_diff::fuzz::prepare(bytes, seeds)?;
+    let (p, [ran, all, both, branches, wrote, stores], cut) = shader_diff::fuzz::prepare_shaped(program, seeds)?;
     let worlds = p.runs.len();
     let cut = if cut { "; the fuzz stopped by its safety limit of time, short of its budget, so another run may make other worlds" } else { "" };
     let took = format!(" [{worlds} worlds; took {ran}/{all} instructions, {both}/{branches} branches both ways, {wrote}/{stores} stores writing{cut}]");
@@ -402,19 +474,173 @@ const HAND_TITLE_END: u32 = HAND_VIEWS - 2 - (1 << 17) - (1 << 18);
 /// first host (each world the reference finished), bit for bit.
 /// The interface the layer runs a replacement with ([`shaders::emit::as_replaced`]), the user
 /// data line `user` its `.user` file beside it, as the build writes one.
-fn as_the_layer_runs(native: &shaders::NativeProgram, shader: &mut shaders::emit::HostShader, user: Option<&str>) {
+fn as_the_layer_runs(native: &shaders::NativeProgram, original: &shaders::emit::HostShader, user: Option<&str>) -> shaders::emit::HostShader {
+    let mut shader = original.clone();
     let first = if shaders::spill::is_spilled(native) { 16 } else { 0 };
-    shaders::emit::as_replaced(shader, &native.layout, first, user);
+    shaders::emit::as_replaced(&mut shader, &native.layout, first, user);
+    shader
 }
 
-fn verdict(mut p: diff::Prepared, hosts: &[Host]) -> Verdict {
+fn prefetch_only_prefix(code: &[u8]) -> Option<()> {
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    // Two VOP3 v_nops with literal operands precede the prefetch.
+    // Reject a different entry path even if its tail is identical.
+    for at in [0, 12] {
+        if word(at)? >> 16 != 0xd580 || word(at + 4)? >> 17 != 0x1ff { return None; }
+    }
+    (word(24)? == 0xbfa0_0003).then_some(())
+}
+
+fn empty_compute_code(code: &[u8]) -> bool {
+    prefetch_only_prefix(code).is_some() && code.get(28..32) == Some(&0xbf81_0000u32.to_le_bytes()[..])
+}
+
+// Called only after the reference and host have run every dispatch.
+// The entire reachable console body ends at s_endpgm and the emitted
+// function must consist of a single ret void, even for a resource-free CS.
+fn checked_empty_compute(p: &diff::Prepared) -> bool {
+    p.native.stage == shaders::HwStage::Cs && p.shape.entries.is_empty()
+        && diff::PROBING.get().is_none() && FUZZ.get().is_none()
+        && !p.runs.is_empty() && p.runs.iter().all(|(w, result)| {
+            !w.groups.contains(&0) && w.buffers.is_empty() && result.as_ref().is_ok_and(|c| c.buffers.is_empty())
+        })
+        && empty_compute_code(&p.native.patched_code())
+        && shaders::emit::census::returns_immediately(&p.shader.dxil)
+}
+
+// Three ImposterOnly compute programs read culling data but have no
+// output. Check every reachable instruction, including both branch arms.
+// The loops need only have completed for the dispatches being compared.
+fn read_only_compute_code(code: &[u8]) -> bool {
+    use shaders::gfx10::Encoding::*;
+    let Ok(insts) = shaders::gfx10::decode(code) else { return false };
+    let mut ended = false;
+    for inst in insts {
+        let Some(name) = inst.name() else { return false };
+        match inst.encoding {
+            Vop1 | Vop2 | Vop3 | Vopc | Sop2 | Sopc => {}
+            Sop1 if matches!(name, "s_mov_b32" | "s_mov_b64" | "s_bitset1_b32" | "s_and_saveexec_b64") => {}
+            Sopk if matches!(name, "s_movk_i32" | "s_mulk_i32") => {}
+            Sopp if name == "s_endpgm" => ended = true,
+            Sopp if matches!(name, "s_branch" | "s_cbranch_execz" | "s_cbranch_scc0" | "s_cbranch_scc1"
+                | "s_cbranch_vccnz" | "s_cbranch_vccz" | "s_inst_prefetch" | "s_waitcnt" | "s_nop") => {}
+            Smem if name.starts_with("s_buffer_load_dword") || name.starts_with("s_load_dword") => {}
+            Mubuf if name.starts_with("buffer_load_dword") => {}
+            Mimg if matches!(name, "image_get_resinfo" | "image_load_mip") => {}
+            _ => return false,
+        }
+    }
+    ended
+}
+
+fn read_only_dispatch(bytes: &[u8], p: &diff::Prepared) -> bool {
+    if p.native.stage != shaders::HwStage::Cs || diff::PROBING.get().is_some() || FUZZ.get().is_some()
+        || !matches!(key(bytes).as_str(), "2b4d837bac705f57" | "662066070a554a06" | "c82b690ff676472a")
+        || !p.shape.root_views.is_empty() || p.shape.entries.iter().any(|e| e.uav)
+        || !read_only_compute_code(&p.native.patched_code())
+    {
+        return false;
+    }
+    let Some(c) = shaders::emit::census::census(&p.shader.dxil) else { return false };
+    c.buffer_stores == 0 && c.texture_stores == 0 && c.atomics == 0 && c.barriers == 0
+        && c.lds_stores == 0 && c.lds_atomics == 0 && c.discards == 0
+        && c.buffer_loads > 0 && c.loops == c.loop_counters
+        && !p.runs.is_empty() && p.runs.iter().all(|(w, result)| {
+            !w.groups.contains(&0) && !w.buffers.is_empty() && w.roots.is_empty()
+                && w.views.iter().all(|v| !v.uav) && result.is_ok()
+        })
+}
+
+/// Recognize the complete reachable path of the particle transmission
+/// shaders. Save EXEC, optionally expand it to whole quads, then subtract
+/// that superset from the saved mask. SCC is necessarily zero. The taken
+/// edge restores the empty mask, exports null with VM and ends. Return
+/// the last instruction before subtraction for a positive control.
+fn discard_control(code: &[u8]) -> Option<usize> {
+    let word = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    prefetch_only_prefix(code)?;
+    let pair = (word(28)? >> 16) & 127;
+    if !(16..=100).contains(&pair) || pair & 1 != 0
+        || word(28)? != 0xbe80_047e | (pair << 16)
+    {
+        return None;
+    }
+    let wqm = word(32)? == 0xbefe_0a7e;
+    let mov = if wqm { 36 } else { 32 };
+    if !matches!(word(mov)?, 0xbe86_030b | 0xbe8e_030b)
+        || word(mov + 4)? != 0xbe80_0309 | ((pair + 2) << 16)
+        || word(mov + 8)? != 0x8a80_7e00 | (pair << 16) | pair
+    {
+        return None;
+    }
+    let branch = word(mov + 12)?;
+    if branch >> 16 != 0xbf84 { return None; }
+    let mut target = mov + 16 + 4 * (branch & 0xffff) as usize;
+    if wqm {
+        if word(target)? != 0x87fe_007e | (pair << 8) { return None; }
+        target += 4;
+    }
+    (word(target)? == 0xbefe_0400 | pair && word(target + 4)? == 0xf800_1890
+        && word(target + 8)? == 0 && word(target + 12)? == 0xbf81_0000).then_some(mov + 4)
+}
+
+fn checked_discard(bytes: &[u8], p: &diff::Prepared, hosts: &[Host]) -> Option<usize> {
+    if p.native.stage != shaders::HwStage::Ps || !p.native.wave64 || p.runs.is_empty()
+        || diff::PROBING.get().is_some() || FUZZ.get().is_some()
+    {
+        return None;
+    }
+    let at = discard_control(&p.native.patched_code())?;
+    let mut seeds = Vec::new();
+    for (w, result) in &p.runs {
+        let c = result.as_ref().ok()?;
+        let stream = w.drawn?.stream;
+        if !c.raced.is_empty() || !c.unstreamed.is_empty() || w.buffers[stream].bytes.is_empty()
+            || c.buffers.len() != w.buffers.len()
+            || c.buffers.iter().zip(&w.buffers).any(|(a,b)| a != &b.bytes)
+        {
+            return None;
+        }
+        seeds.push(w.seed);
+    }
+    // Use the same input seeds to verify that the draw can actually
+    // write all four marker channels at every pixel.
+    let marker = probed(bytes, at, Some(2)).ok()?;
+    let control = diff::prepare(&marker, &seeds).ok()?;
+    let expected = seeds.len() * (diff::SIDE * diff::SIDE * 4) as usize;
+    match control.verdict(hosts) {
+        Verdict::Equal { seeds: n, dropped: 0, approximate: 0, noisy: 0, raced: 0, written, console }
+            if n == seeds.len() && written == expected && console == expected => Some(expected),
+        _ => None,
+    }
+}
+
+fn verdict(bytes: &[u8], mut p: diff::Prepared, hosts: &[Host], ready: impl FnOnce(), replay: impl Fn(bool), stats: &mut diff::AgreementStats) -> Verdict {
     let Some((path, code, versus)) = HAND.get() else {
-        return p.verdict(hosts);
+        let result = p.verdict_with_stats(hosts, ready, replay, stats);
+        if let Verdict::NoCoverage { seeds, dropped: 0 } = result
+            && stats.unchanged
+        {
+            if checked_empty_compute(&p) {
+                stats.empty_compute = true;
+            } else if !hosts.is_empty() && read_only_dispatch(bytes, &p) {
+                stats.read_only_compute = true;
+            } else if let Some(words) = checked_discard(bytes, &p, hosts) {
+                stats.discard_control = words;
+            } else {
+                return result;
+            }
+            return Verdict::Equal { seeds, dropped: 0, approximate: 0, noisy: 0, raced: 0, written: 0, console: 0 };
+        }
+        return result;
     };
     let user = std::fs::read_to_string(path.with_extension("user")).ok();
-    as_the_layer_runs(&p.native, &mut p.shader, user.as_deref());
-    if let Some(word) = user.as_deref().and_then(|u| shaders::emit::unmet(u, &p.shader.user_data)) {
-        return Verdict::HostFailed(format!("the replacement reads user data {word}, which the translation does not place there (the layer refuses it)"));
+    // The original DXIL still needs its own root signature and constant
+    // views in --versus. Only the replacement uses the layer's adapted bindings.
+    let mut replacement = as_the_layer_runs(&p.native, &p.shader, user.as_deref());
+    if let Some(word) = user.as_deref().and_then(|u| shaders::emit::unmet(u, &replacement.user_data)) {
+        let available = p.shader.user_data.iter().map(|u| u.word()).collect::<Vec<_>>().join(" ");
+        return Verdict::HostFailed(format!("the replacement reads user data {word}, which the translation does not place there (the layer refuses it). Translation user data: {available}"));
     }
     if *versus {
         let draw = p.shape.draw.as_ref();
@@ -422,24 +648,37 @@ fn verdict(mut p: diff::Prepared, hosts: &[Host]) -> Verdict {
             Ok(t) => t,
             Err(e) => return Verdict::HostFailed(format!("the translation: {e}")),
         };
+        replacement.dxil.clone_from(code);
+        let pipelines: Vec<_> = hosts.iter().map(|h| diff::host::pipeline(h, &replacement, draw)).collect();
+        ready();
         for (w, r) in &mut p.runs {
             let Ok(c) = r else { continue };
             match diff::host::run_with(&hosts[0], &p.shader, &translated, w) {
                 Ok(buffers) => {
                     c.buffers = buffers.into_iter().map(std::sync::Arc::new).collect();
-                    (c.approximate, c.unfused, c.plain, c.narrowed) = (Some(Vec::new()), None, None, Vec::new());
+                    // Only the translation supplies expected values in --versus.
+                    // Keep race and append metadata, but no alternate interpreter results.
+                    c.approximate = Some(Vec::new());
+                    c.nudged.clear();
+                    c.unfused = None;
+                    c.plain = None;
+                    c.narrowed.clear();
+                    c.picked = None;
+                    c.regrouped.clear();
+                    c.reciprocal_words.clear();
+                    c.fine_lod_words.clear();
+                    c.sample_rtz_words.clear();
+                    c.met = None;
                 }
                 Err(e) => return Verdict::HostFailed(format!("the translation, seed {:#x}: {e}", w.seed)),
             }
         }
+        let run = |w: &diff::World| hosts.iter().zip(&pipelines).map(|(h, t)| diff::host::run_with(h, &replacement, t.as_ref().map_err(Clone::clone)?, w)).collect();
+        return diff::judge_runs(&p.runs, run, |_| Default::default(), p.shape.tolerance());
     }
-    p.shader.dxil.clone_from(code);
-    if !*versus {
-        return p.verdict(hosts);
-    }
-    let pipelines: Vec<_> = hosts.iter().map(|h| diff::host::pipeline(h, &p.shader, p.shape.draw.as_ref())).collect();
-    let run = |w: &diff::World| hosts.iter().zip(&pipelines).map(|(h, t)| diff::host::run_with(h, &p.shader, t.as_ref().map_err(Clone::clone)?, w)).collect();
-    diff::judge_runs(&p.runs, run, |_| Default::default(), p.shape.tolerance())
+    replacement.dxil.clone_from(code);
+    p.shader = replacement;
+    p.verdict_with_stats(hosts, ready, replay, stats)
 }
 
 fn main() -> Result<()> {
@@ -465,7 +704,7 @@ fn key(bytes: &[u8]) -> String {
 struct Outcome {
     /// `equal` (bit for bit), `equal-within-approximations` (but dwords
     /// that hang on how the console's approximate instructions round, within
-    /// the tolerance), `equal-but-zero-signs`, `equal-but-append-order`,
+    /// the tolerance), `equal-but-zero-signs`, `equal-but-append-order`, `equal-but-allocation-order`,
     /// `no-coverage`, `unfused`, `legacy-products`, `narrowed`, `regrouped`, `differs`,
     /// `host-nondeterministic`, `skipped`, `unsupported`, `failed`,
     /// `host-failed`, `hangs-on-warp` or `hangs-on-card`.
@@ -487,6 +726,7 @@ impl Outcome {
                 | "equal-within-approximations"
                 | "equal-but-zero-signs"
                 | "equal-but-append-order"
+                | "equal-but-allocation-order"
                 | "no-coverage"
                 | "differs"
                 | "loop-cut"
@@ -576,7 +816,7 @@ fn run(o: Options) -> Result<()> {
     if let Some(list) = &o.pairs {
         return pairs(&default_paths(o.paths)?, list);
     }
-    let seeds = seeds(o.seeds, o.special, o.levels);
+    let seeds = seeds(o.seeds, o.special, o.levels, o.seed);
     if o.warp_only || o.card_only {
         // Translated for the card's waves, as the run that started this one.
         shaders::emit::set_host_max_wave(o.host_wave.unwrap_or(0));
@@ -613,7 +853,7 @@ fn run(o: Options) -> Result<()> {
         if !seen.insert(key.clone()) || results.done.contains(&key) || !is_judged(bytes, o.draw_dump.is_some()) {
             return Ok(true);
         }
-        let (all, waves) = ((&seeds[..], (o.seeds, o.special, o.levels)), (host_wave, warp_lanes, o.card_wide));
+        let (all, waves) = ((&seeds[..], (o.seeds, o.special, o.levels, o.seed)), (host_wave, warp_lanes, o.card_wide));
         // The program, or each of its probes.
         let probes: Vec<(String, Result<Vec<u8>, String>)> = match &o.probe {
             None => vec![(key.clone(), Ok(bytes.to_vec()))],
@@ -670,11 +910,17 @@ fn run(o: Options) -> Result<()> {
 fn walk(paths: &[PathBuf], mut each: impl FnMut(String, &[u8]) -> Result<bool>) -> Result<()> {
     for root in paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file() {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if len > MAX_FILE { continue; }
+            let archive = if len >= 8 << 20 { Archive::open(entry.path()) } else { None };
+            let data = if let Some(view) = &archive {
+                Cow::Borrowed(view.bytes())
+            } else {
+                let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+                Cow::Owned(bytes)
             };
             for source in sources(&data) {
                 let Some(bytes) = source.bytes() else {
@@ -739,7 +985,10 @@ fn stops(kind: &str, detail: &str, removed: Option<String>) -> Option<String> {
 
 /// The worlds' seeds: 1 to `plain` (at least one), then 1 to `special`
 /// with [`diff::SPECIAL`] and 1 to `levels` with [`diff::LEVELS`].
-fn seeds(plain: u32, special: u32, levels: u32) -> Vec<u64> {
+fn seeds(plain: u32, special: u32, levels: u32, single: Option<u32>) -> Vec<u64> {
+    if let Some(seed) = single {
+        return vec![u64::from(seed)];
+    }
     let special = (1..=u64::from(special)).map(|s| s | diff::SPECIAL);
     let levels = (1..=u64::from(levels)).map(|s| s | diff::LEVELS);
     (1..=u64::from(plain.max(1))).chain(special).chain(levels).collect()
@@ -763,7 +1012,7 @@ fn is_judged(bytes: &[u8], drawn: bool) -> bool {
 /// process and then on the hardware `host` (or on the card alone, as
 /// [`one`] runs a translation whose waves WARP does not run); the outcome
 /// is `dumped`, `not-drawn` (no world can be made: why), or as [`one`]'s.
-fn drawn(bytes: &[u8], seeds: (&[u64], (u32, u32, u32)), host: &Host, waves: (u32, Option<(u32, u32)>, bool), key: &str, dir: &Path) -> Outcome {
+fn drawn(bytes: &[u8], seeds: (&[u64], (u32, u32, u32, Option<u32>)), host: &Host, waves: (u32, Option<(u32, u32)>, bool), key: &str, dir: &Path) -> Outcome {
     let shaped = match caught(|| diff::shaped(bytes)) {
         Ok(Ok(s)) => s,
         Ok(Err(why)) => return Outcome::new("not-drawn", why),
@@ -777,19 +1026,19 @@ fn drawn(bytes: &[u8], seeds: (&[u64], (u32, u32, u32)), host: &Host, waves: (u3
             return Outcome::new("skipped", format!("the translation needs waves of {n} lanes, which WARP does not run (so the card does only with --card-wide)"));
         }
         return match on_host(true, bytes, seeds.1, host_wave, key, CPU_TIMEOUT, Some(dir)) {
-            Ok(o) if o.detail.contains("device removed") => Outcome::new("hangs-on-card", o.detail),
-            Ok(o) => o,
+            Ok((o, _)) if o.detail.contains("device removed") => Outcome::new("hangs-on-card", o.detail),
+            Ok((o, _)) => o,
             Err((true, why)) => Outcome::new("hangs-on-card", why),
             Err((false, why)) => Outcome::new("failed", why),
         };
     }
     match on_host(false, bytes, seeds.1, host_wave, key, CPU_TIMEOUT, Some(dir)) {
-        Ok(w) if w.kind == "dumped" => {}
-        Ok(w) => return Outcome::new(&w.kind, format!("on WARP: {}", w.detail)),
+        Ok((w, true)) if w.kind == "dumped" => {}
+        Ok((w, _)) => return Outcome::new(&w.kind, format!("on WARP: {}", w.detail)),
         Err((true, why)) => return Outcome::new("hangs-on-warp", why),
         Err((false, why)) => return Outcome::new("failed", why),
     }
-    match caught(|| dump(&shaped, host, seeds.0, dir, key, "card")) {
+    match caught(|| dump(&shaped, host, seeds.0, dir, key, "card", || {})) {
         Ok(Ok(detail)) => Outcome::new("dumped", detail),
         Ok(Err(why)) => Outcome::new("host-failed", why),
         Err(v) => outcome(&v),
@@ -803,24 +1052,16 @@ fn drawn(bytes: &[u8], seeds: (&[u64], (u32, u32, u32)), host: &Host, waves: (u3
 /// same), the dwords of a pixel or vertex ([`diff::Draw::stream`]), one
 /// nothing wrote, then every one. Returns how many were written, for the
 /// outcome's line.
-fn dump(shaped: &diff::Shaped, host: &Host, seeds: &[u64], dir: &Path, key: &str, device: &str) -> Result<String, String> {
+fn dump(shaped: &diff::Shaped, host: &Host, seeds: &[u64], dir: &Path, key: &str, device: &str, ready: impl FnOnce()) -> Result<String, String> {
     let draw = shaped.shape.draw.as_ref().ok_or("no draw")?;
     if draw.pixel.is_none() && draw.vertex.is_none() {
         return Err("no pixel or vertex program".to_owned());
     }
     let pipeline = diff::host::pipeline(host, &shaped.shader, Some(draw))?;
+    ready();
     // A pixel as the clear leaves it: a target's channels, the depth 0;
     // a vertex of the stream output as it starts, zeros.
-    let blank: Vec<u8> = draw
-        .stream
-        .iter()
-        .flat_map(|&(target, ..)| match draw.pixel.as_ref().and_then(|p| p.targets.iter().find(|t| t.0 == target)) {
-            Some((_, true)) => diff::CLEARED.to_bits(),
-            Some((_, false)) => diff::CLEARED as u32,
-            None => 0,
-        }
-        .to_le_bytes())
-        .collect();
+    let blank: Vec<u8> = draw.stream.iter().flat_map(|s| s.zip(draw.pixel.as_ref()).map_or(0, |(s, p)| p.cleared(s.0)).to_le_bytes()).collect();
     let (mut written, mut pixels) = (0, 0);
     for &seed in seeds {
         let w = diff::world(&shaped.native, &shaped.shape, seed);
@@ -844,48 +1085,51 @@ fn dump(shaped: &diff::Shaped, host: &Host, seeds: &[u64], dir: &Path, key: &str
 /// how many plain and special. `waves`: the widest wave of the card, the
 /// fewest and most lanes of WARP's, and whether a translation whose waves
 /// WARP does not run goes to the card alone (in a child process).
-fn one(bytes: &[u8], seeds: (&[u64], (u32, u32, u32)), hosts: &[Host], waves: (u32, Option<(u32, u32)>, bool), key: &str) -> Outcome {
-    let started = Instant::now();
-    let prepare = |warp: bool| {
-        oracle::set(Some(oracle::on(warp)));
-        caught(|| prepare(bytes, seeds.0)).and_then(|p| p)
-    };
-    let (prepared, took) = match prepare(true) {
-        Ok(p) => p,
+fn one(bytes: &[u8], seeds: (&[u64], (u32, u32, u32, Option<u32>)), hosts: &[Host], waves: (u32, Option<(u32, u32)>, bool), key: &str) -> Outcome {
+    // The child prepares and checks its own worlds. Keep just the shape
+    // in the parent until WARP finishes, then sample on the actual card.
+    // Some mesh programs allocate over 160 MiB per seed.
+    oracle::set(None);
+    let program = match caught(|| diff::shaped(bytes)) {
+        Ok(Ok(p)) => p,
+        Ok(Err(why)) => return outcome(&Verdict::Skipped(why)),
         Err(v) => return outcome(&v),
     };
-    let sampled = oracle::asked() > 0;
     let (host_wave, warp_lanes, card_wide) = waves;
-    let cpu = CPU_TIMEOUT.max(2 * started.elapsed());
     let hand = HAND.get().map(|h| (&h.1[..], h.2));
-    if let Some(n) = wave_warp_lacks(&prepared.shader.dxil, hand, warp_lanes) {
+    if let Some(n) = wave_warp_lacks(&program.shader.dxil, hand, warp_lanes) {
         if !card_wide {
             return Outcome::new("skipped", format!("the translation needs waves of {n} lanes, which WARP does not run (so the card does only with --card-wide)"));
         }
+        drop(program);
         // A device the child saw removed (hung or faulted) is a hang too.
-        return match on_host(true, bytes, seeds.1, host_wave, key, cpu, None) {
-            Ok(o) if o.detail.contains("device removed") => Outcome::new("hangs-on-card", o.detail),
-            Ok(o) => Outcome { detail: format!("{} (on the card alone: WARP does not run waves of {n} lanes)", o.detail), ..o },
+        return match on_host(true, bytes, seeds.1, host_wave, key, CPU_TIMEOUT, None) {
+            Ok((o, _)) if o.detail.contains("device removed") => Outcome::new("hangs-on-card", o.detail),
+            Ok((o, _)) => Outcome { detail: format!("{} (on the card alone: WARP does not run waves of {n} lanes)", o.detail), ..o },
             Err((true, why)) => Outcome::new("hangs-on-card", why),
             Err((false, why)) => Outcome::new("failed", why),
         };
     }
-    let warp = match WARP_IS_CARD.get().map_or_else(|| on_host(false, bytes, seeds.1, host_wave, key, cpu, None).map(Some), |()| Ok(None)) {
-        Ok(w) => w,
-        Err((true, why)) => return Outcome::new("hangs-on-warp", why),
-        Err((false, why)) => return Outcome::new("failed", why),
+    let warp = if WARP_IS_CARD.get().is_some() {
+        None
+    } else {
+        match on_host(false, bytes, seeds.1, host_wave, key, CPU_TIMEOUT, None) {
+            // A loop cut can be reported before the host ran at all.
+            Ok((w, false)) => return w,
+            Ok((w, true)) if w.ran() => Some(w),
+            Ok((w, true)) => return Outcome::new(&w.kind, format!("on WARP: {}", w.detail)),
+            Err((true, why)) => return Outcome::new("hangs-on-warp", why),
+            Err((false, why)) => return Outcome::new("failed", why),
+        }
     };
-    if let Some(w) = &warp
-        && !w.ran()
-    {
-        return Outcome::new(&w.kind, format!("on WARP: {}", w.detail));
-    }
-    // Its samples again, the card's.
-    let (prepared, took) = match if sampled && warp.is_some() { prepare(false) } else { Ok((prepared, took)) } {
+    oracle::set(Some(oracle::on(warp.is_none())));
+    let (prepared, took) = match caught(|| prepare(program, seeds.0)).and_then(|p| p) {
         Ok(p) => p,
         Err(v) => return outcome(&v),
     };
-    let mut hardware = outcome(&caught(|| verdict(prepared, hosts)).unwrap_or_else(|v| v));
+    let mut stats = diff::AgreementStats::default();
+    let mut hardware = outcome(&caught(|| verdict(bytes, prepared, hosts, || {}, |_| {}, &mut stats)).unwrap_or_else(|v| v));
+    hardware.detail.push_str(&stats.detail());
     hardware.detail.push_str(&took);
     if let Some(w) = warp.filter(|w| w.kind != hardware.kind) {
         hardware.detail.push_str(&format!(" (WARP: {}: {})", w.kind, w.detail));
@@ -908,9 +1152,10 @@ fn wave_warp_lacks(translation: &[u8], hand: Option<(&[u8], bool)>, warp: Option
 /// The outcome of the translation of container `bytes` on WARP, or with
 /// `card` on the card alone, run by a child process with `seeds` plain and
 /// special worlds; `Err`: it did not finish (stopped after
-/// [`HOST_TIMEOUT`], or it crashed), and whether it had reached the host.
+/// [`HOST_TIMEOUT`], or it crashed), and whether to report a host hang.
+/// A successful result also says whether the child reached the host.
 /// With `dump` the child draws and writes there (`--draw-dump`).
-fn on_host(card: bool, bytes: &[u8], seeds: (u32, u32, u32), host_wave: u32, key: &str, cpu: Duration, dump: Option<&Path>) -> Result<Outcome, (bool, String)> {
+fn on_host(card: bool, bytes: &[u8], seeds: (u32, u32, u32, Option<u32>), host_wave: u32, key: &str, cpu: Duration, dump: Option<&Path>) -> Result<(Outcome, bool), (bool, String)> {
     let file = std::env::temp_dir().join(format!("shader-diff-{}-{key}.dxbc", std::process::id()));
     std::fs::write(&file, bytes).map_err(|e| (false, format!("writing {}: {e}", file.display())))?;
     let exe = std::env::current_exe().map_err(|e| (false, e.to_string()))?;
@@ -918,16 +1163,17 @@ fn on_host(card: bool, bytes: &[u8], seeds: (u32, u32, u32), host_wave: u32, key
     if let Some(dir) = dump {
         command.arg("--draw-dump").arg(dir);
     }
+    if let Some(seed) = seeds.3 {
+        command.arg("--seed").arg(seed.to_string());
+    } else {
+        command.arg("--seeds").arg(seeds.0.to_string())
+            .arg("--special").arg(seeds.1.to_string())
+            .arg("--levels").arg(seeds.2.to_string());
+    }
     let child = command
         .arg(if card { "--card-only" } else { "--warp-only" })
         .arg("--one")
         .arg(&file)
-        .arg("--seeds")
-        .arg(seeds.0.to_string())
-        .arg("--special")
-        .arg(seeds.1.to_string())
-        .arg("--levels")
-        .arg(seeds.2.to_string())
         .arg("--host-wave")
         .arg(host_wave.to_string())
         .args(o_hand())
@@ -955,9 +1201,17 @@ fn o_hand() -> Vec<std::ffi::OsString> {
     args
 }
 
-/// The child's verdict, waiting at most `cpu` for it to reach the `host`
-/// and [`host_budget`] from then on.
-fn watch(mut child: std::process::Child, cpu: Duration, host: &str) -> Result<Outcome, (bool, String)> {
+// A child can exhaust its CPU memory while staging or reading back a
+// dispatch. Rust aborts before printing a verdict even after @host.
+fn host_hang(on_host: bool, errors: &str) -> bool {
+    on_host && (errors.contains("device removed") || !errors.split(" | ").any(|line| {
+        line.strip_prefix("memory allocation of ").and_then(|s| s.strip_suffix(" bytes failed")).is_some_and(|n| n.parse::<u64>().is_ok())
+    }))
+}
+
+/// Allow `cpu` each for the reference, device setup and reference replays.
+/// Only time outside those phases counts against [`host_budget`].
+fn watch(mut child: std::process::Child, cpu: Duration, host: &str) -> Result<(Outcome, bool), (bool, String)> {
     let (tx, rx) = mpsc::channel();
     let stdout = child.stdout.take().expect("piped");
     std::thread::spawn(move || {
@@ -978,15 +1232,34 @@ fn watch(mut child: std::process::Child, cpu: Duration, host: &str) -> Result<Ou
         }
         last.join(" | ")
     });
+    let mut setup = false;
     let mut deadline = Instant::now() + cpu;
     let (mut on_host, mut budget) = (false, HOST_TIMEOUT);
+    // Widening replays the reference after a mismatch. Charge all such
+    // replays to one separate budget without renewing the host timeout.
+    let mut replay_left = cpu;
+    let mut host_left = None;
     let mut verdict = None;
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) if line.starts_with(ON_HOST) => {
+            Ok(line) if line == SETUP && !setup && !on_host => {
+                setup = true;
+                deadline = Instant::now() + cpu;
+            }
+            Ok(line) if line.starts_with(ON_HOST) && !on_host => {
                 on_host = true;
                 budget = host_budget(line[ON_HOST.len()..].trim().parse().unwrap_or(0));
                 deadline = Instant::now() + budget;
+            }
+            Ok(line) if line == REPLAY && on_host && host_left.is_none() => {
+                let now = Instant::now();
+                host_left = Some(deadline.saturating_duration_since(now));
+                deadline = now + replay_left;
+            }
+            Ok(line) if line == RESUME && host_left.is_some() => {
+                let now = Instant::now();
+                replay_left = deadline.saturating_duration_since(now);
+                deadline = now + host_left.take().unwrap();
             }
             Ok(line) => {
                 if let Some(rest) = line.strip_prefix(VERDICT).and_then(|r| r.strip_prefix('\t')) {
@@ -997,8 +1270,12 @@ fn watch(mut child: std::process::Child, cpu: Duration, host: &str) -> Result<Ou
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(if on_host {
+                return Err(if host_left.is_some() {
+                    (false, format!("the {host} reference replay did not finish in {} s", cpu.as_secs()))
+                } else if on_host {
                     (true, format!("did not finish on {host} in {} s", budget.as_secs()))
+                } else if setup {
+                    (false, format!("the {host} device and pipeline setup did not finish in {} s", cpu.as_secs()))
                 } else {
                     (false, format!("the {host} child's reference did not finish in {} s", cpu.as_secs()))
                 });
@@ -1006,11 +1283,12 @@ fn watch(mut child: std::process::Child, cpu: Duration, host: &str) -> Result<Ou
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let status = child.wait().map_err(|e| (on_host, e.to_string()))?;
+    let running_host = on_host && host_left.is_none();
+    let status = child.wait().map_err(|e| (running_host, e.to_string()))?;
     let errors = errors.join().unwrap_or_default();
     match verdict {
-        Some(v) if status.success() => Ok(v),
-        _ => Err((on_host, format!("the run on {host} ended ({status}) without a verdict: {errors}"))),
+        Some(v) if status.success() => Ok((v, on_host)),
+        _ => Err((host_hang(running_host, &errors), format!("the run on {host} ended ({status}) without a verdict: {errors}"))),
     }
 }
 
@@ -1022,9 +1300,8 @@ fn host_only(bytes: &[u8], seeds: &[u64], card: bool, dump_to: Option<&Path>) ->
     if let Some(dir) = dump_to {
         let o = caught(|| match diff::shaped(bytes) {
             Ok(shaped) => {
-                println!("{ON_HOST}");
-                let _ = std::io::stdout().flush();
-                match adapter(!card).and_then(|host| dump(&shaped, &host, seeds, dir, &key(bytes), if card { "card" } else { "warp" })) {
+                phase(SETUP);
+                match adapter(!card).and_then(|host| dump(&shaped, &host, seeds, dir, &key(bytes), if card { "card" } else { "warp" }, || phase(ON_HOST))) {
                     Ok(detail) => Outcome::new("dumped", detail),
                     Err(why) => Outcome::new("host-failed", format!("on the {device} device: {why}")),
                 }
@@ -1036,16 +1313,17 @@ fn host_only(bytes: &[u8], seeds: &[u64], card: bool, dump_to: Option<&Path>) ->
         return Ok(());
     }
     oracle::set(Some(oracle::on(!card)));
-    let v = caught(|| match prepare(bytes, seeds) {
+    let v = caught(|| match diff::shaped(bytes).map_err(Verdict::Skipped).and_then(|p| prepare(p, seeds)) {
         Ok((p, took)) => {
-            println!("{ON_HOST}\t{}", p.runs.iter().filter(|r| r.1.is_ok()).count());
-            let _ = std::io::stdout().flush();
+            let worlds = p.runs.iter().filter(|r| r.1.is_ok()).count();
+            phase(SETUP);
             let hosts: Result<Vec<Host>, _> = (0..1 + usize::from(card)).map(|_| adapter(!card)).collect();
+            let mut stats = diff::AgreementStats::default();
             let v = match hosts {
-                Ok(hosts) => verdict(p, &hosts),
+                Ok(hosts) => verdict(bytes, p, &hosts, || phase(&format!("{ON_HOST}\t{worlds}")), replay_phase, &mut stats),
                 Err(e) => Verdict::HostFailed(format!("no SM 6.6 {} device: {e}", if card { "hardware" } else { "WARP" })),
             };
-            (v, took)
+            (v, stats.detail() + &took)
         }
         Err(v) => (v, String::new()),
     });
@@ -1064,7 +1342,7 @@ fn summary(all: &[(String, String, Outcome)], resumed: usize) {
     }
     println!("\n{} programs ({resumed} from the results file before this run):", all.len());
     for kind in
-        ["equal", "equal-within-approximations", "equal-but-zero-signs", "equal-but-append-order", "no-coverage", "unfused", "legacy-products", "narrowed", "nan-pick", "regrouped", "fusion-sensitive", "differs", "loop-cut", "host-nondeterministic", "failed", "host-failed", "hangs-on-warp", "hangs-on-card", "unsupported", "skipped"]
+        ["equal", "equal-within-approximations", "equal-but-zero-signs", "equal-but-append-order", "equal-but-allocation-order", "no-coverage", "unfused", "legacy-products", "narrowed", "nan-pick", "regrouped", "fusion-sensitive", "differs", "loop-cut", "host-nondeterministic", "failed", "host-failed", "hangs-on-warp", "hangs-on-card", "unsupported", "skipped"]
     {
         println!("  {:>6} {kind}", counts.get(kind).copied().unwrap_or(0));
     }
@@ -1093,6 +1371,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_views_keep_the_file_stable_and_release_it() {
+        let path = std::env::temp_dir().join(format!("shader-diff-view-{}.bin", std::process::id()));
+        std::fs::write(&path, b"SGD5").unwrap();
+        let view = Archive::open(&path).unwrap();
+        assert_eq!(view.bytes(), b"SGD5");
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        drop(view);
+        let writer = std::fs::File::create(&path).unwrap();
+        writer.set_len(128).unwrap();
+        assert!(Archive::open(&path).is_none());
+        drop(writer);
+        std::fs::write(&path, []).unwrap();
+        assert!(Archive::open(&path).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn read_only_compute_rejects_stores_barriers_and_missing_termination() {
+        let proof = |words: &[u32]| read_only_compute_code(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        let end = 0xbf81_0000;
+        assert!(proof(&[0xbf80_0000, end]));
+        assert!(!proof(&[0xbf80_0000]));
+        assert!(!proof(&[0xbf8a_0000, end]));
+        // s_cbranch_scc0 can skip the buffer store. Check both paths.
+        assert!(!proof(&[0xbf84_0002, 0xe070_0000, 0, end]));
+    }
+
+    #[test]
+    fn empty_compute_requires_the_entire_entry_path() {
+        let mut words = [0xd580_0000u32, 0x03fe_0000, 0].repeat(2);
+        words.extend([0xbfa0_0003, 0xbf81_0000, 0xbf81_0000]);
+        let proof = |words: &[u32]| empty_compute_code(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        assert!(proof(&words));
+        assert!(!proof(&words[..7]));
+        for i in [0, 1, 3, 4, 6, 7] {
+            let mut changed = words.clone();
+            changed[i] ^= 1 << 20;
+            assert!(!proof(&changed));
+        }
+    }
+
+    #[test]
+    fn discard_proof_needs_the_mask_branch_and_empty_export() {
+        let mut words = [0xd580_0000u32, 0x03fe_0000, 0].repeat(2);
+        words.extend([
+            0xbfa0_0003, 0xbecc_047e, 0xbefe_0a7e, 0xbe86_030b, 0xbece_0309,
+            0x8acc_7e4c, 0xbf84_0001, 0xbf81_0000, 0x87fe_4c7e, 0xbefe_044c,
+            0xf800_1890, 0, 0xbf81_0000,
+        ]);
+        let proof = |words: &[u32]| discard_control(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        assert_eq!(proof(&words), Some(40));
+        assert_eq!(proof(&words[..18]), None);
+        for k in [0, 1, 3, 4, 7, 8, 11, 12, 14, 15, 16, 17, 18] {
+            let mut changed = words.clone();
+            changed[k] ^= if k < 6 { 1 << 20 } else { 1 };
+            assert_eq!(proof(&changed), None, "word {k}");
+        }
+        words.remove(14);
+        words.remove(8);
+        assert_eq!(proof(&words), Some(36));
+    }
+
+    #[test]
     fn equal_is_bit_for_bit_and_dwords_within_the_approximations_tolerance_are_named_apart() {
         let equal = |approximate| Verdict::Equal { seeds: 4, dropped: 0, approximate, noisy: 0, raced: 0, written: 8, console: 8 };
         assert_eq!(outcome(&equal(0)).kind, "equal");
@@ -1119,6 +1460,22 @@ mod tests {
         // the instruction after the probe, moved there.
         let exports: Vec<_> = (0..code.len()).step_by(4).filter(|&at| word(at) >> 26 == 0x3E).map(|at| (at, word(at), word(at + 4))).collect();
         assert_eq!(exports, [(12, 0xF800_1890, 0), (28, 0xF800_180F, 0x0101_0101), (40, 0xF800_0090, 0)]);
+    }
+
+    #[test]
+    fn a_pixel_probe_preserves_the_block_after_the_last_export() {
+        use shaders::native::{NativeProgram, StageIo};
+        let words = [
+            0x7e02_0300u32, 0xbf84_0003, 0xf800_180f, 0x0101_0101, 0xbf81_0000,
+            0x7e02_0280, 0xbf82_fffb, 0xbf81_0000,
+        ];
+        let io = StageIo::Ps { inputs: Vec::new(), input_addr: 0, db_shader_control: 0, patches: Vec::new() };
+        let mut native = NativeProgram { stage: shaders::HwStage::Ps, wave64: false, vgprs: 8, layout: Vec::new(), used: Vec::new(), io, code: words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        assert!(probe_code(&native, 4, Some(1)).is_err());
+        native.code.extend([0xbf9f_0000u32; 7].into_iter().flat_map(u32::to_le_bytes));
+        let code = probe_code(&native, 4, Some(1)).unwrap();
+        assert_eq!(code[20..32], native.code[20..32]);
+        assert_eq!(code[36..40], 0xf800_180fu32.to_le_bytes());
     }
 
     /// A probe of a compute program's `buffer_store_dword v1` stores v5 in its place; of
@@ -1165,7 +1522,7 @@ mod tests {
         };
         native.layout = vec![table(0, 4), table(1, 5)];
         let word = |index, slot, root, dword| UserData { index, slot, root, dword };
-        let mut shader = HostShader {
+        let shader = HostShader {
             stage: shaders::native::HwStage::Cs,
             dxil: Vec::new(),
             user_data: vec![
@@ -1185,8 +1542,10 @@ mod tests {
             lds_meetings: [0; 2],
             slot_views: Vec::new(),
         };
-        as_the_layer_runs(&native, &mut shader, None);
-        let words: Vec<String> = shader.user_data.iter().map(UserData::word).collect();
+        let replacement = as_the_layer_runs(&native, &shader, None);
+        let original: Vec<String> = shader.user_data.iter().map(UserData::word).collect();
+        assert_eq!(original, ["5:1/Table/0", "8:1/Other(266)/64", "10:0/Other(267)/1424"]);
+        let words: Vec<String> = replacement.user_data.iter().map(UserData::word).collect();
         assert_eq!(words, ["4:0/Table/0", "5:1/Table/0"]);
     }
 
@@ -1201,6 +1560,16 @@ mod tests {
     }
 
     #[test]
+    fn child_allocation_failures_do_not_report_a_gpu_hang() {
+        let oom = "memory allocation of 16777200 bytes failed | note: run with RUST_BACKTRACE=1";
+        assert!(!host_hang(true, oom));
+        assert!(!host_hang(false, oom));
+        assert!(!host_hang(false, ""));
+        assert!(host_hang(true, ""));
+        assert!(host_hang(true, &format!("device removed | {oom}")));
+    }
+
+    #[test]
     fn a_program_that_does_not_finish_on_the_card_stops_the_run_only_with_the_device_removed() {
         assert_eq!(stops("hangs-on-card", "did not finish in 20 s", None), None);
         assert!(stops("hangs-on-card", "the card's device removed: DXGI_ERROR_DEVICE_HUNG", None).is_some());
@@ -1210,17 +1579,73 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_cut_before_dispatch_is_distinct_from_one_after_dispatch() {
+        const CHILD: &str = "SHADER_DIFF_TEST_HOST_PHASE";
+        if let Ok(phase) = std::env::var(CHILD) {
+            if phase != "reference" { println!("\n{SETUP}"); }
+            if phase == "host" {
+                println!("\n{ON_HOST}\t1");
+            }
+            println!("\n{VERDICT}\tloop-cut\ttest");
+            return;
+        }
+        for phase in ["reference", "setup", "host"] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "a_loop_cut_before_dispatch_is_distinct_from_one_after_dispatch"])
+                .env(CHILD, phase)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn().unwrap();
+            let (result, dispatched) = watch(child, Duration::from_secs(10), "test").unwrap();
+            assert_eq!(result.kind, "loop-cut");
+            assert_eq!(dispatched, phase == "host");
+        }
+    }
+
+    #[test]
+    fn a_failed_reference_replay_is_not_a_host_hang() {
+        const CHILD: &str = "SHADER_DIFF_TEST_REPLAY";
+        if let Ok(mode) = std::env::var(CHILD) {
+            println!("\n{ON_HOST}\t1");
+            phase(REPLAY);
+            if mode == "timeout" {
+                std::thread::sleep(Duration::from_secs(5));
+            } else if mode == "resume" {
+                phase(RESUME);
+            }
+            return; // Exit without a verdict.
+        }
+        for mode in ["replay", "resume", "timeout"] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--nocapture", "a_failed_reference_replay_is_not_a_host_hang"])
+                .env(CHILD, mode)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn().unwrap();
+            let Err((hang, detail)) = watch(child, Duration::from_secs(1), "test") else { panic!() };
+            if mode == "timeout" {
+                assert!(detail.contains("reference replay did not finish"), "{detail}");
+            }
+            assert_eq!(hang, mode == "resume");
+        }
+    }
+
+    #[test]
     fn the_host_has_as_long_again_for_each_as_many_worlds_more() {
         assert_eq!([0, 24, 60].map(host_budget), [HOST_TIMEOUT, HOST_TIMEOUT, HOST_TIMEOUT.mul_f64(2.5)]);
     }
 
     #[test]
     fn the_card_runs_what_warp_cannot_only_when_asked_and_special_worlds_follow_the_plain_ones() {
+        let one = Options::parse_from(["shader-diff", "--seed", "3"]);
+        assert_eq!(seeds(one.seeds, one.special, one.levels, one.seed), [3]);
+        assert!(Options::try_parse_from(["shader-diff", "--seed", "0"]).is_err());
+        assert!(Options::try_parse_from(["shader-diff", "--seed", "2", "--seeds", "3"]).is_err());
         let plain = Options::parse_from(["shader-diff"]);
         assert!(!plain.card_wide);
-        assert_eq!(seeds(plain.seeds, plain.special, plain.levels), [1, 2, 3, 4]);
+        assert_eq!(seeds(plain.seeds, plain.special, plain.levels, plain.seed), [1, 2, 3, 4]);
         let asked = Options::parse_from(["shader-diff", "--card-wide", "--seeds", "2", "--special", "2", "--levels", "1"]);
         assert!(asked.card_wide);
-        assert_eq!(seeds(asked.seeds, asked.special, asked.levels), [1, 2, 1 | diff::SPECIAL, 2 | diff::SPECIAL, 1 | diff::LEVELS]);
+        assert_eq!(seeds(asked.seeds, asked.special, asked.levels, asked.seed), [1, 2, 1 | diff::SPECIAL, 2 | diff::SPECIAL, 1 | diff::LEVELS]);
     }
 }

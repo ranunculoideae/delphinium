@@ -1053,6 +1053,36 @@ fn console_pixel(isg1: &[SigElement], rows: &[u8], body: &[u32]) -> HostShader {
     translate(&native, &[(b"ISG1", &isg1), (b"OSG1", &osg1)]).expect("translate")
 }
 
+/// A first-lane read of a value every lane makes alike (a constant moved into a VGPR) is the
+/// lane's own value, with no wave operation; one of an interpolated value or of the lane's
+/// number reads its half's first lane (two lane reads: the host wave's first, the upper half's).
+/// So is one of a lane read, alike only in the lane's half of a host wave of 64 (its console
+/// wave): its own value, the half's, and only the lane read asks a lane.
+#[test]
+fn a_first_lane_read_of_a_value_alike_in_every_lane_reads_no_other_lane() {
+    let isg1 = [position(0), element("TEXCOORD", 0, 0, 9, 1, 0, 4)];
+    let reads = |made: &[u32]| {
+        let mut body = vec![
+            vop1(0x001, 6, 242),   // v_mov_b32 v6, 1.0
+            vintrp(2, 7, 0, 0, 2), // v_interp_mov_f32 v7, p0, attr0.x
+        ];
+        body.extend(made);
+        body.push(vop1(0x002, 1, 256 + 6)); // v_readfirstlane_b32 s1, v6
+        body.extend((2..6).map(|v| vop1(0x001, v, 1))); // v_mov_b32 v2..v5, s1
+        let ps = console_pixel(&isg1, &[1], &body);
+        super::census::census(&ps.dxil).expect("a census").lane_reads
+    };
+    let interpolated = [vop1(0x001, 6, 256 + 7)]; // v_mov_b32 v6, v7
+    let lane = [0xD765_0006, 0x0001_00C1]; // v_mbcnt_lo_u32_b32 v6, -1, 0
+    let lane_read = [
+        0xBE83_137E,       // s_ff1_i32_b32 s3, exec_lo
+        0xD760_0002,       // v_readlane_b32 s2, v7, s3
+        0x0000_0707,
+        vop1(0x001, 6, 2), // v_mov_b32 v6, s2
+    ];
+    assert_eq!([&[][..], &interpolated, &lane, &lane_read].map(reads), [0, 2, 2, 1]);
+}
+
 /// The signature of [`wide_mesh`]: the position, then sixteen parameters of four
 /// components in registers 1 to 16, floats but the first's (unsigned): 68 components a
 /// vertex.

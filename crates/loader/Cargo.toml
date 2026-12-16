@@ -61,6 +61,9 @@ windows-sys = { workspace = true, features = [
 roxmltree = "0.21"
 
 [features]
+# Allow process-local huge page promotion for large Wine allocations.
+# Requires the Linux helper for explicit promotion on madvise-only hosts.
+wine-large-heaps = []
 # Interactive frame capture and periodic runtime reports.
 diagnostics = ["d3d12x/diagnostics"]
 

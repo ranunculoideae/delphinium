@@ -288,20 +288,81 @@ fn console_height() -> u32 {
     if d3d12x::console::current() == d3d12x::console::Console::SeriesS { 1080 } else { 2160 }
 }
 
-/// The title's output for the `display` the game's window is on
-/// (`crate::game::settings::output_for`; without one, the console's own),
-/// fixed for this run: said in the log, given to the present, and put in
+/// Startup window mode configured via `window_size` in `[layer]` of `settings.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSize {
+    /// Borderless fullscreen covering the monitor, using the monitor's resolution.
+    Fullscreen,
+    /// Fixed-size (non-resizable) window with this exact client area and native output resolution.
+    Windowed(u32, u32),
+}
+
+impl WindowSize {
+    pub const fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            WindowSize::Fullscreen => None,
+            WindowSize::Windowed(w, h) => Some((w, h)),
+        }
+    }
+}
+
+/// Parses a `window_size` value: `default`, `fullscreen`, `borderless`, or `WxH`
+/// (even dimensions in `640..=7680` by `360..=4320`).
+pub fn parse_window_size(raw: &str) -> Option<WindowSize> {
+    let s = raw.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "" | "default" | "fullscreen" | "borderless") {
+        return Some(WindowSize::Fullscreen);
+    }
+    let (w, h) = s.split_once('x')?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    if (640..=7680).contains(&w) && (360..=4320).contains(&h) && w % 2 == 0 && h % 2 == 0 {
+        Some(WindowSize::Windowed(w, h))
+    } else {
+        None
+    }
+}
+
+/// Reads `window_size` from `settings.ini` (`[layer]`), warning and falling back
+/// to [`WindowSize::Fullscreen`] on an invalid value.
+pub fn window_size(settings: &Path) -> WindowSize {
+    let Some(raw) = layer_value(settings, "window_size") else {
+        return WindowSize::Fullscreen;
+    };
+    match parse_window_size(&raw) {
+        Some(size) => size,
+        None => {
+            tracing::warn!(
+                value = %raw,
+                "settings: {} `window_size` must be `default`, `fullscreen`, or even `WxH` (640x360..=7680x4320); using fullscreen",
+                settings.display()
+            );
+            WindowSize::Fullscreen
+        }
+    }
+}
+
+/// The title's output for this run: `window_size` when configured as a fixed
+/// window, else the `display` the game's window is on
+/// (`crate::game::settings::output_for`; without one, the console's own).
+/// Fixed for this run: said in the log, given to the present, and put in
 /// the title's settings at every apply ([`applying`]).
-pub fn output(display: Option<(u32, u32)>) -> (u32, u32) {
+pub fn output(display: Option<(u32, u32)>, window: WindowSize) -> (u32, u32) {
     let console = (console_height() * 16 / 9, console_height());
-    let out = display.map_or(console, crate::game::settings::output_for);
-    let how = match display {
-        None => "the display is not known: the console's own".to_owned(),
-        Some(d) if d == out => format!("the display's, {}x{}", d.0, d.1),
-        Some(d) => format!(
-            "the display is {}x{}, which the title's HUD does not take: the nearest of its shape, scaled to the display at present",
-            d.0, d.1
-        ),
+    let (out, how) = match window {
+        WindowSize::Windowed(w, h) => ((w, h), "window_size in settings.ini".to_owned()),
+        WindowSize::Fullscreen => {
+            let out = display.map_or(console, crate::game::settings::output_for);
+            let how = match display {
+                None => "the display is not known: the console's own".to_owned(),
+                Some(d) if d == out => format!("the display's, {}x{}", d.0, d.1),
+                Some(d) => format!(
+                    "the display is {}x{}, which the title's HUD does not take: the nearest of its shape, scaled to the display at present",
+                    d.0, d.1
+                ),
+            };
+            (out, how)
+        }
     };
     println!("resolution     output {}x{} ({how})", out.0, out.1);
     let _ = OUTPUT.set(out);
@@ -404,9 +465,9 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
 }
 
-/// The settings file's keys that are the layer's own and no option of the
-/// menu: `delphinium run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir"];
+/// The settings file's keys that belong to the layer itself (`[layer]`):
+/// `delphinium run` reads them before the title starts ([`layer_value`]).
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "window_size"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -496,6 +557,20 @@ mod layer_tests {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
+    }
+
+    #[test]
+    fn window_size_parses_fullscreen_and_even_dimensions() {
+        use super::{WindowSize, parse_window_size};
+        assert_eq!(parse_window_size("default"), Some(WindowSize::Fullscreen));
+        assert_eq!(parse_window_size("fullscreen"), Some(WindowSize::Fullscreen));
+        assert_eq!(parse_window_size("FULLSCREEN"), Some(WindowSize::Fullscreen));
+        assert_eq!(parse_window_size("borderless"), Some(WindowSize::Fullscreen));
+        assert_eq!(parse_window_size("1920x1200"), Some(WindowSize::Windowed(1920, 1200)));
+        assert_eq!(parse_window_size(" 2560X1440 "), Some(WindowSize::Windowed(2560, 1440)));
+        assert_eq!(parse_window_size("1921x1200"), None);
+        assert_eq!(parse_window_size("320x240"), None);
+        assert_eq!(parse_window_size("windowed"), None);
     }
 }
 
@@ -670,25 +745,6 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
-}
-
-static ON_SET_BORDERLESS: std::sync::OnceLock<fn(bool) -> bool> = std::sync::OnceLock::new();
-
-/// Registers the frontend callback that switches the shown window between
-/// borderless fullscreen and windowed mode.
-pub fn on_set_borderless(f: fn(bool) -> bool) {
-    let _ = ON_SET_BORDERLESS.set(f);
-}
-
-pub(super) fn set_borderless(on: bool) -> bool {
-    ON_SET_BORDERLESS.get().is_some_and(|f| f(on))
-}
-
-/// Alt+Enter switched the window, on the window's thread.
-pub fn alt_enter_switched(borderless: bool) {
-    if let Some(s) = state().as_mut() {
-        extra::alt_enter_switched(s, borderless);
-    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

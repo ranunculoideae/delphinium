@@ -98,6 +98,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     wave32: bool,
+    rt_profile: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -109,6 +110,9 @@ fn compile(
     }
     if wave32 {
         command.arg("-DHOST_WAVE=32");
+    }
+    if rt_profile {
+        command.arg("-DRT_PROFILE=1");
     }
     let run = command
         .arg(from)
@@ -220,13 +224,19 @@ fn replacements() {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
         }))
         .collect();
+        // Only diagnostics and profiling read the triangle counters. Keep the
+        // wave reductions and atomic updates out of the ordinary shaders.
+        let counts = source.contains("#include \"rt_triangle.hlsli\"");
         for (dir, heap_size, opt_flag, wave32) in variants {
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
+            let profiled = counts.then(|| out.join("rt-profile").join(dir.strip_prefix(&out).unwrap()));
+            for dir in std::iter::once(dir).chain(profiled) {
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((path.as_path(), to, profile, heap_size, opt_flag, wave32));
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, wave32));
         }
     }
     if !jobs.is_empty() {
@@ -237,6 +247,7 @@ fn replacements() {
         let workers = parallel_jobs().min(jobs.len());
         let next = AtomicUsize::new(0);
         let compile_failed = Mutex::new(Vec::new());
+        let out_profile = out.join("rt-profile");
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
@@ -245,7 +256,7 @@ fn replacements() {
                         let Some(&(from, ref to, profile, heap_size, opt_flag, wave32)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, wave32) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, wave32, to.starts_with(&out_profile)) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

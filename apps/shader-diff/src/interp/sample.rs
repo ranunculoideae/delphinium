@@ -54,8 +54,11 @@
 //!   not given, so a fractional linear LOD with it set is refused.
 //!   `MIP_POINT_PRECLAMP` (PAL) has point filtering round before the
 //!   clamps or after, which is not said: with it set, a point-filtered LOD
-//!   the clamps move is refused.
-//! - Refused S# options: anisotropy (a ratio, aniso filters), min and mag
+//!   the clamps move to a fraction of a level is refused (to a whole level,
+//!   either order takes it).
+//! - With an explicit LOD (including level zero), aniso linear min and mag and linear mip
+//!   blending use the supplied level without directional gradients.
+//! - Refused S# options: other anisotropy settings, min and mag
 //!   filters that differ, min/max filter modes, `MC_COORD_TRUNC`, degamma
 //!   overrides, LOD biases (but those that only lower a level-0 LOD,
 //!   which the clamps keep at level 0), `PERF_Z` on a linear 3D z; and a
@@ -71,9 +74,10 @@
 //!   1 or 0, filtered (`SampleCmp`; PAL passes the API's compare function
 //!   through, `gfx9Device.cpp`); one component, `DST_SEL` x. Unorm formats
 //!   (a reference outside 0..1, or within one unit of the last place of a
-//!   texel, is refused: whether the reference is clamped or quantized is not
-//!   said) and 32-bit floats only.
-//! - `image_gather4_lz` (Table 40: four texels, a single component each):
+//!   texel, is the caller's sampler's or refused: whether the reference is
+//!   clamped or quantized is not said) and 32-bit floats only.
+//! - `image_gather4_lz` and `image_gather4_l` at an integral LOD
+//!   (Table 40: four texels, a single component each):
 //!   the texels linear filtering would blend, of the component `DMASK`
 //!   picks (`DST_SEL` that same channel), unfiltered, in `Gather`'s order
 //!   (u0, v1), (u1, v1), (u1, v0), (u0, v0); 2D and 2D arrays (Table 43).
@@ -96,12 +100,18 @@
 //!   [`Memory::alone`](super::Memory::alone) the sampling lane's own
 //!   coordinates stand in for them, and what hangs on them is left
 //!   unjudged, not compared within a tolerance.
-//!   Cubes, unnormalized coordinates and integer formats are refused; the
+//!   For an implicit cube sample each quad lane supplies its own direction
+//!   before differencing. Unnormalized coordinates and integer formats are refused. The
 //!   S# goes to the sampler as it is. `image_sample_d` the same, with the
 //!   derivatives its address gives before the coordinates (Table 43: each
 //!   coordinate's across x, then across y, as Mesa's `ac_nir_to_llvm` packs
-//!   them); with `A16`, refused. `image_sample_b` the same, its quad's
-//!   derivatives times 2^bias (the address's first dword, clamped to
+//!   them; a cube's, of s and t). With `A16`, each direction starts a new
+//!   dword of packed half floats. A lane's derivatives
+//!   not finite give a level of detail not said: what hangs on it is left
+//!   unjudged, as above, its derivatives 0 in the run alone. Of a cube, the
+//!   sampler's cube is asked at the direction s, t and c below stand for,
+//!   its derivatives that direction's changes. `image_sample_b` the same, its quad's
+//!   derivatives times 2^bias (the address's first dword, low half with `A16`, clamped to
 //!   [-16, 15.99] as `SampleBias`'s): the level of detail is their log2, so
 //!   the bias adds to it (and to an anisotropic one's, whose ratio is
 //!   kept); a bias not finite, refused.
@@ -265,7 +275,7 @@ fn axis(name: &str, u: f64, n: u32, mode: u8, linear: bool, pair: bool) -> R<Vec
     let u = if matches!(mode, 2 | 3 | 6) { u.clamp(-far, far) } else { u };
     // 2^13 texels: an f32 product's rounding stays well under EDGE.
     if u.abs() > 8192.0 {
-        return unsupported(format!("{name} at texel {u}"));
+        return Err(Stop::Undecided(format!("{name} at texel {u}")));
     }
     // (A point at the image's edge, where clamping or mirroring once makes the texels on
     // either side one, is clear of it.)
@@ -294,7 +304,9 @@ impl Machine {
             "image_sample_l" => (true, false, false),
             "image_sample_c_lz" => (false, true, false),
             "image_gather4_lz" => (false, false, true),
-            "image_sample" | "image_sample_d" | "image_sample_b" | "image_get_lod" if !offset => return self.implicit(w, name, f, mem),
+            "image_gather4_l" => (true, false, true),
+            "image_sample" => return self.implicit(w, name, f, mem),
+            "image_sample_d" | "image_sample_b" | "image_get_lod" if !offset => return self.implicit(w, name, f, mem),
             _ => return unsupported(name),
         };
         let n = dmask.count_ones();
@@ -330,11 +342,15 @@ impl Machine {
         // (the S# `MIN_LOD`, 0 there, and the view clamp it), but whether
         // level 0 takes one that raises it is not said.
         let raises = |bits: u32, width: u32| bits != 0 && bits >> (width - 1) & 1 == 0;
-        let linear = s.xy_min_filter == 1;
+        // An explicit level supplies no directional gradients. For an
+        // anisotropic linear sampler with linear mip blending the footprint
+        // is isotropic at that level. Keep implicit gradients in implicit().
+        let level_linear = (lod || name == "image_sample_lz") && s.xy_min_filter == 3 && s.mip_filter == 2 && s.max_aniso_ratio <= 4;
+        let linear = s.xy_min_filter == 1 || level_linear;
         let z_linear = if s.z_filter == 0 { linear } else { s.z_filter == 2 };
         let k = dmask.trailing_zeros() as usize;
         let refuse = [
-            (s.max_aniso_ratio != 0 || s.xy_min_filter > 1, "anisotropic filtering"),
+            (!level_linear && (s.max_aniso_ratio != 0 || s.xy_min_filter > 1), "anisotropic filtering"),
             (s.xy_min_filter != s.xy_mag_filter, "different min and mag filters"),
             (s.filter_mode != 0, "a min or max filter mode"),
             (s.force_unnormalized, "unnormalized coordinates"),
@@ -364,22 +380,46 @@ impl Machine {
             x => f64::from(f32::from_bits(x)),
         };
         let coords: Vec<Vec<f64>> = active.iter().map(|&lane| (0..comps).map(|k| coord(lane, k)).collect()).collect();
-        // `_lz` also asked of the caller's sampler, its derivatives 0 (level
-        // 0): its answers taken where they are the model's within 2^-7 (as
-        // `diff::Shape::tolerance` for filtered results), and nudged still:
-        // the host's own sample may round them otherwise, a unit or two
-        // (its quad's other lanes, coordinates of its own rounding). Not
-        // taken so in a nudged run: the model's own a unit off shows as well
-        // what hangs on them, without the host's sampling the coordinates
-        // the nudges move. A lane the model cannot decide takes the
-        // sampler's answer whole.
-        let moved = self.nudge_at(w.pc) != 0;
-        let host = if lod || compare || gather || offset || *dim == 3 {
+        // `_lz`, `_l`, `_c_lz` and a 2D `gather4_lz` also asked of the caller's sampler, the
+        // derivatives 0 (level 0) or a texel of the view's first level times 2^LOD along
+        // each axis (that level): its answers taken where they are the
+        // model's within 2^-7 (as `diff::Shape::tolerance` for filtered
+        // results), and nudged still: the host's own sample may round them
+        // otherwise, a unit or two (its quad's other lanes, coordinates of
+        // its own rounding, fixed-point weights; `1f133fa5`
+        // PS_MirrorReflectionTextured's normal, of a loop of `_l` samples'). A
+        // lane the model cannot decide takes the sampler's answer whole (a gather's
+        // texels on a rounding edge, `12da999a` PS_TexturedDeferred; a PCF reference whose
+        // clamping or quantizing to a unorm texel's is not said, `baef7c95`).
+        // For level-zero cube reads the sampler takes a direction and
+        // zero gradients. Keep the independent face and tap checks below.
+        let cube_lz = *dim == 3 && name == "image_sample_lz" && d.depth == 5 && d.base_array == 0
+            && coords.iter().all(|c| (1.0..=2.0).contains(&c[0]) && (1.0..=2.0).contains(&c[1])
+                && c[2].fract() == 0.0 && (0.0..6.0).contains(&c[2]));
+        let host = if offset || *dim == 3 && !cube_lz || gather && (lod || fmt.integer() || !matches!(*dim, 1 | 5)) {
             None
         } else {
-            let at = |c: &Vec<f64>| std::array::from_fn(|k| c.get(k).map_or(0.0, |&x| x as f32));
-            let lanes = coords.iter().map(|c| SampleLane { at: at(c), ..SampleLane::default() }).collect();
-            mem.inner.sample(&Sample { image: d, sampler: s, lanes, lod: false }).and_then(Result::ok).filter(|v| v.len() == active.len())
+            let at = |c: &Vec<f64>| std::array::from_fn(|k| c.get(k).filter(|_| !lod || k + 1 < comps).map_or(0.0, |&x| x as f32));
+            let texel = |c: &Vec<f64>, a: usize, n: u32| if lod && a < axes.min(2) { (c[comps - 1].exp2() / f64::from((n >> base).max(1))) as f32 } else { 0.0 };
+            let (wide, high) = (d.width, d.height);
+            let grads = |c: &Vec<f64>| (std::array::from_fn(|a| if a == 0 { texel(c, 0, wide) } else { 0.0 }), std::array::from_fn(|a| if a == 1 { texel(c, 1, high) } else { 0.0 }));
+            let reference = |lane| if compare { f32::from_bits(w.vgpr(regs[usize::from(offset)], lane)) } else { 0.0 };
+            let lanes = active.iter().zip(&coords).map(|(&lane, c)| {
+                let at = at(c);
+                if cube_lz { return cube_lane(at, [at; 3]); }
+                let (dx, dy) = grads(c);
+                SampleLane { at, dx, dy, reference: reference(lane) }
+            }).collect();
+            // Synthetic gradients represent an explicit, isotropic
+            // level. Disable anisotropy for that probe so the sampler
+            // does not adjust the mip blend. Keep the tap check below.
+            let s = if level_linear && lod {
+                SamplerDescriptor { xy_min_filter: 1, xy_mag_filter: 1, max_aniso_ratio: 0, ..s }
+            } else {
+                s
+            };
+            let gather = gather.then_some(k as u8);
+            mem.inner.sample(&Sample { image: d, sampler: s, lanes, lod: false, gather, compare, texel_offset: [0; 3] }).and_then(Result::ok).filter(|v| v.len() == active.len())
         };
         let float = |x: u32| if *d16 { f16_to_f64(x as u16) } else { f64::from(f32::from_bits(x)) };
         'lanes: for (n, (&lane, c)) in active.iter().zip(&coords).enumerate() {
@@ -389,10 +429,22 @@ impl Machine {
                 return unsupported(format!("{name} with offsets {shift:#x}"));
             }
             let moved_by = |a: usize| f64::from(((shift >> (8 * a)) as i8) << 2 >> 2);
+            // MSNC_VS_TransformSkinTransmission (c908001e) exports the
+            // sampled halves. The host can truncate its f32 sample on
+            // conversion. Only the alternate run takes that rounding,
+            // and only for the sampler's answer, never the model's taps.
+            let sampled = |x: f32| {
+                if name == "image_sample_lz" && *dim == 1 && *d16 && super::NARROWED.get() {
+                    u32::from(super::f16_round(f64::from(x), 0.0, true))
+                } else {
+                    float_register(f64::from(x), *d16)
+                }
+            };
             let hardware: Vec<u32> = match &host {
+                Some(v) if gather || compare => v[n][..if compare { 1 } else { 4 }].iter().map(|&x| float_register(f64::from(x), *d16)).collect(),
                 Some(v) => (0..4)
                     .filter(|k| dmask >> k & 1 == 1)
-                    .map(|k| dst_select(name, d.dst_sel[k], fmt.channels(), fmt.f.one(*d16), |c| Ok(float_register(f64::from(v[n][c]), *d16))))
+                    .map(|k| dst_select(name, d.dst_sel[k], fmt.channels(), fmt.f.one(*d16), |c| Ok(sampled(v[n][c]))))
                     .collect::<R<_>>()?,
                 None => Vec::new(),
             };
@@ -404,7 +456,16 @@ impl Machine {
                 self.image_write(w, vdata, lane, &hardware, *d16);
                 continue;
             }
+            // The host Gather operation has no explicit level. Use only
+            // the model's taps for a gather with a specified mip, and
+            // refuse cases where selecting a single level is ambiguous.
+            if gather && lod && c[comps - 1].fract() != 0.0 {
+                return unsupported(format!("{name} with fractional LOD"));
+            }
             let levels = if lod { lod_levels(name, &d, &s, base, c[comps - 1])? } else { vec![(base, 1.0)] };
+            if gather && levels.len() != 1 {
+                return unsupported(format!("{name} with multiple mip levels"));
+            }
             let slice = match *dim {
                 3 if d.depth == 5 && d.base_array == 0 && c[2].fract() == 0.0 && (0.0..6.0).contains(&c[2]) => {
                     (c[0], c[1]) = (c[0] - 1.0, c[1] - 1.0);
@@ -468,19 +529,21 @@ impl Machine {
             } else if compare {
                 let r = f64::from(f32::from_bits(w.vgpr(regs[usize::from(offset)], lane)));
                 let unorm = fmt.f.num == Num::Unorm;
-                if r.is_nan() || unorm && !(0.0..=1.0).contains(&r) {
-                    return unsupported(format!("{name} with reference {r}"));
-                }
                 let ulp = if unorm { pow2(-(fmt.f.widths[0] as i32)) } else { 0.0 };
-                let mut sum = 0.0;
+                let mut sum = Ok(0.0);
                 for (&(.., weight), &e) in taps.iter().zip(&texels) {
                     let t = value(e, 0)?;
-                    if (t - r).abs() < ulp {
-                        return unsupported(format!("{name}: reference {r} within an ulp of texel {t}"));
-                    }
-                    sum += weight * f64::from(u8::from(passes(s.depth_compare_func, r, t)));
+                    sum = match sum {
+                        _ if r.is_nan() || unorm && !(0.0..=1.0).contains(&r) => Err(format!("{name} with reference {r}")),
+                        _ if (t - r).abs() < ulp => Err(format!("{name}: reference {r} within an ulp of texel {t}")),
+                        sum => sum.map(|sum| sum + weight * f64::from(u8::from(passes(s.depth_compare_func, r, t)))),
+                    };
                 }
-                vec![float_register(sum, *d16)]
+                match sum {
+                    Ok(sum) => vec![float_register(sum, *d16)],
+                    Err(_) if taken => hardware.clone(),
+                    Err(why) => return unsupported(why),
+                }
             } else {
                 let filter = |c: usize| -> R<u32> {
                     let mut sum = 0.0;
@@ -506,7 +569,7 @@ impl Machine {
             }
             let within = largest / 128.0;
             let nudged = |(k, x): (usize, u32)| {
-                let x = hardware.get(k).copied().filter(|&h| !moved && (float(h) - float(x)).abs() <= within).unwrap_or(x);
+                let x = hardware.get(k).copied().filter(|&h| (float(h) - float(x)).abs() <= within).unwrap_or(x);
                 self.nudged(x, *d16, by, w.pc)
             };
             let out: Vec<u32> = if fmt.integer() { out } else { out.into_iter().enumerate().map(nudged).collect() };
@@ -523,15 +586,15 @@ impl Machine {
     /// sample at, clamped then not. What the sampler answers is the
     /// hardware's own, so it is not nudged.
     fn implicit(&self, w: &mut Wave, name: &str, f: &Fields, mem: &mut Mem) -> R<()> {
+        let offset = name == "image_sample_o";
         let (given, biased, lod) = (name == "image_sample_d", name == "image_sample_b", name == "image_get_lod");
-        let name = if given || biased || lod { name } else { "image_sample (implicit derivatives)" };
+        let implicit_cube = name == "image_sample";
+        let name = if given || biased || lod || offset { name } else { "image_sample (implicit derivatives)" };
         let Fields::Image { rsrc, sampler: Some(sampler), dmask, dim, unorm, r128, a16, d16, .. } = f else { unreachable!() };
         let why = if *unorm {
             "unnormalized coordinates"
-        } else if *dim == 3 {
+        } else if *dim == 3 && !given && !implicit_cube {
             "a cube"
-        } else if (given || biased) && *a16 {
-            "a16"
         } else if lod && dmask & !3 != 0 {
             "a dmask past its two levels"
         } else {
@@ -540,8 +603,9 @@ impl Machine {
         if !why.is_empty() {
             return unsupported(format!("{name} with {why}"));
         }
-        let spatial = [1, 2, 3, 3, 1, 2][usize::from(*dim)];
-        let before = if given { 2 * spatial } else { usize::from(biased) };
+        let spatial: usize = [1, 2, 3, 2, 1, 2][usize::from(*dim)];
+        let stride = if *a16 { spatial.div_ceil(2) } else { spatial };
+        let before = if given { 2 * stride } else { usize::from(biased || offset) };
         let (regs, vdata, comps) = self.operands(name, f, before, [1, 2, 3, 3, 2, 3])?;
         let (grads, regs) = regs.split_at(before);
         // (no sampler, or the probe's memory: refused)
@@ -563,44 +627,100 @@ impl Machine {
             return unsupported(format!("{name} of a format not filtered"));
         }
         let exec = w.exec(self.lanes);
+        let component = |words: &[usize], lane, k| {
+            let bits = address(w, words, lane, *a16, k);
+            if *a16 { f16_to_f64(bits as u16) as f32 } else { f32::from_bits(bits) }
+        };
         let at = |lane: usize| {
             let mut c = [0f32; 3];
             for (k, x) in c.iter_mut().enumerate().take(comps) {
-                let bits = address(w, regs, lane, *a16, k);
-                *x = if *a16 { f16_to_f64(bits as u16) as f32 } else { f32::from_bits(bits) };
+                *x = component(regs, lane, k);
             }
             c
         };
+        // The bias occupies one register. Each gradient starts at a fresh
+        // register, including when the previous gradient has an odd width.
+        let grad = |lane, k: usize| component(&grads[k / spatial * stride..], lane, k % spatial);
         let active: Vec<usize> = (0..self.lanes).filter(|l| exec >> l & 1 == 1).collect();
+        // An offset precedes even packed coordinates as a full dword.
+        // Keep derivatives on the unshifted coordinates. SampleGrad applies
+        // the signed texel offset independently at each selected mip.
+        let mut texel_offset = [0i8; 3];
+        if offset && !active.is_empty() {
+            let shift = w.vgpr(grads[0], active[0]);
+            if shift & !(0x3F3F3F >> (8 * (3 - spatial))) != 0 || active.iter().any(|&l| w.vgpr(grads[0], l) != shift) {
+                return unsupported(format!("{name} with invalid or varying offsets"));
+            }
+            for (k, x) in texel_offset.iter_mut().enumerate() {
+                *x = ((shift >> (8 * k)) as i8) << 2 >> 2;
+                if !(-8..=7).contains(x) {
+                    return unsupported(format!("{name} with offset {x} outside the host range"));
+                }
+            }
+        }
+        if *dim == 3 && (d.depth != 5 || d.base_array != 0 || active.iter().any(|&l| at(l)[2].fract() != 0.0 || !(0.0..6.0).contains(&at(l)[2]))) {
+            return unsupported(format!("{name} of a cube face not 0 to 5 of a T# of faces 0 to 5"));
+        }
         // Whether quad lane `of` was off when the last instruction that wrote one of `lane`'s
         // coordinates wrote it: it holds an older one.
         let behind = |lane: usize, of: usize| exec >> of & 1 == 0 && regs.iter().any(|&r| w.written[r & 0xFF].1 >> lane & !(w.written[r & 0xFF].1 >> of) & 1 == 1);
-        let own = !given && active.iter().any(|&lane| (0..3).any(|k| behind(lane, lane & !3 | k))) && mem.inner.alone();
+
+        // The two choices coincide on affine coordinates. When the
+        // query is divergent, a single active bottom-right lane may
+        // contribute to neither of the coarse gradients.
+        let stale = |lane: usize| (0..3).any(|k| behind(lane, lane & !3 | k));
+        let any_stale = !given && active.iter().any(|&l| stale(l));
+        let own = any_stale && mem.inner.alone();
+        let fine = lod && *dim == 1 && any_stale && mem.inner.fine_lod();
+        let quad = |lane: usize| [0, 1, 2].map(|k| at(if own && behind(lane, lane & !3 | k) { lane } else { lane & !3 | k }));
+        if *dim == 3 && !given && active.iter().any(|&l| quad(l).iter().any(|c| c[2].fract() != 0.0 || !(0.0..6.0).contains(&c[2]))) {
+            return unsupported(format!("{name} with an invalid neighboring face"));
+        }
+        // Given derivatives not finite: a level of detail not said, the host's, and level 0's
+        // in a run alone, so what hangs on it is left unjudged.
+        let unsaid = |lane: usize| given && (0..2 * spatial).any(|k| !grad(lane, k).is_finite());
+        let zero = active.iter().any(|&lane| unsaid(lane)) && mem.inner.alone();
         let lanes = active
             .iter()
             .map(|&lane| {
-                let [tl, tr, bl] = [0, 1, 2].map(|k| at(if own && behind(lane, lane & !3 | k) { lane } else { lane & !3 | k }));
+                if *dim == 3 && !given {
+                    return cube_lane(at(lane), quad(lane));
+                }
+                let [tl, tr, bl] = quad(lane);
+                let (left, right, top, bottom) = if fine && stale(lane) {
+                    (at(lane & !1), at(lane | 1), at(lane & !2), at(lane | 2))
+                } else {
+                    (tl, tr, tl, bl)
+                };
                 let (mut dx, mut dy) = ([0f32; 3], [0f32; 3]);
-                let grad = |k| f32::from_bits(w.vgpr(grads[k], lane));
+                let grad = |k| grad(lane, k);
                 // (a bias clamped as the API's, to [-16, 15.99])
                 let scale = if biased { grad(0).clamp(-16.0, 15.99).exp2() } else { 1.0 };
                 for k in 0..spatial {
-                    (dx[k], dy[k]) = if given { (grad(k), grad(spatial + k)) } else { (scale * (tr[k] - tl[k]), scale * (bl[k] - tl[k])) };
+                    (dx[k], dy[k]) = if zero && unsaid(lane) { (0.0, 0.0) } else if given { (grad(k), grad(spatial + k)) } else { (scale * (right[k] - left[k]), scale * (bottom[k] - top[k])) };
                 }
-                SampleLane { at: at(lane), dx, dy }
+                let [x, y, c] = at(lane);
+                let face = |x: f32, y: f32, m: f32| on_face(c as usize, 2.0 * x, 2.0 * y, m);
+                if *dim == 3 { SampleLane { at: face(x - 1.5, y - 1.5, 1.0), dx: face(dx[0], dx[1], 0.0), dy: face(dy[0], dy[1], 0.0), reference: 0.0 } } else { SampleLane { at: at(lane), dx, dy, reference: 0.0 } }
             })
             .collect();
-        if biased && active.iter().any(|&lane| !f32::from_bits(w.vgpr(grads[0], lane)).is_finite()) {
+        if biased && active.iter().any(|&lane| !grad(lane, 0).is_finite()) {
             return unsupported(format!("{name} with a bias not finite"));
         }
-        let values = match mem.inner.sample(&Sample { image: d, sampler: s, lanes, lod }) {
+        let values = match mem.inner.sample(&Sample { image: d, sampler: s, lanes, lod, gather: None, compare: false, texel_offset }) {
             Some(Ok(v)) if v.len() == active.len() => v,
             Some(Ok(_)) => return unsupported(format!("{name}: the sampler answered for other lanes")),
             Some(Err(e)) => return unsupported(format!("{name}: {e}")),
             None => return unsupported(name),
         };
+        // Replay only the conversion of the hardware sampler's answer.
+        let rtz = (biased || implicit_cube) && *dim == 1 && *d16 && mem.inner.sample_rtz();
         for (&lane, v) in active.iter().zip(&values) {
-            let channel = |c: usize| Ok(float_register(f64::from(v[c]), *d16));
+            let channel = |c: usize| Ok(if rtz {
+                u32::from(super::f16_round(f64::from(v[c]), 0.0, true))
+            } else {
+                float_register(f64::from(v[c]), *d16)
+            });
             let out = (0..4)
                 .filter(|k| dmask >> k & 1 == 1)
                 .map(|k| if lod { channel(k) } else { dst_select(name, d.dst_sel[k], fmt.channels(), fmt.f.one(*d16), channel) })
@@ -616,12 +736,19 @@ impl Machine {
 /// gives, and each lane in EXEC, lowest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Sample {
+    /// A uniform signed offset in texels for implicit sampling.
+    pub texel_offset: [i8; 3],
     pub image: ImageDescriptor,
     pub sampler: SamplerDescriptor,
     pub lanes: Vec<SampleLane>,
     /// In place of the texels, the level of detail the lane's derivatives
     /// give (`image_get_lod`): clamped, then not.
     pub lod: bool,
+    /// In place of filtering, the four texels of this channel a gather takes at level 0.
+    pub gather: Option<u8>,
+    /// Each texel compared with the lane's [`SampleLane::reference`], then filtered, at
+    /// level 0 (`SampleCmpLevelZero`).
+    pub compare: bool,
 }
 
 /// A lane of a [`Sample`]: its coordinates (x, then y, then the slice or z,
@@ -632,6 +759,34 @@ pub struct SampleLane {
     pub at: [f32; 3],
     pub dx: [f32; 3],
     pub dy: [f32; 3],
+    pub reference: f32,
+}
+
+// A quad can straddle a face boundary. Taking differences of its
+// face coordinates directly would use incompatible coordinate systems.
+fn cube_lane(at: [f32; 3], quad: [[f32; 3]; 3]) -> SampleLane {
+    let direction = |[s, t, face]: [f32; 3]| on_face(face as usize, 2.0 * (s - 1.5), 2.0 * (t - 1.5), 1.0);
+    let [tl, tr, bl] = quad.map(direction);
+    SampleLane {
+        at: direction(at),
+        dx: std::array::from_fn(|i| tr[i] - tl[i]),
+        dy: std::array::from_fn(|i| bl[i] - tl[i]),
+        reference: 0.0,
+    }
+}
+
+/// The direction on cube face `f` (+x, -x, +y, -y, +z, -z) at `u`, `v`
+/// (`v_cubesc`, `v_cubetc` over the major axis), the major axis `m`; with
+/// `m` 0, the change of the direction a change of `u` and `v` makes.
+fn on_face(f: usize, u: f32, v: f32, m: f32) -> [f32; 3] {
+    match f {
+        0 => [m, -v, -u],
+        1 => [-m, -v, u],
+        2 => [u, m, v],
+        3 => [u, -m, -v],
+        4 => [u, -v, m],
+        _ => [-u, -v, -m],
+    }
 }
 
 /// `at` with component `a` set to `i`.
@@ -654,7 +809,7 @@ fn lod_levels(name: &str, d: &ImageDescriptor, s: &SamplerDescriptor, base: u32,
     Ok(match s.mip_filter {
         0 => vec![(base, 1.0)],
         1 => {
-            if s.mip_point_preclamp && lod != given {
+            if s.mip_point_preclamp && lod != given && lod.fract() != 0.0 {
                 return unsupported(format!("{name} with mip_point_preclamp at a clamped LOD {given}"));
             }
             clear_of(name, "LOD", lod, true)?;
@@ -873,6 +1028,17 @@ mod tests {
         // dst_sel z, y, x, 1.
         assert_eq!(got[..8], [0.2, 0.5, 0.25, 1.0, 0.2, 0.5, 0.25, 1.0]);
         assert_eq!(got[8].to_bits(), 0x3800_3266);
+
+        // Explicit level zero with the archive's anisotropic sampler.
+        let mut b = mov(1, 0.375f32.to_bits()).to_vec();
+        b.extend(mov(2, 0.5f32.to_bits()));
+        b.extend(mov(3, 0));
+        b.extend(sample("image_sample_l", 4, 1, 0xF, 1));
+        let aniso = decode_sampler_descriptor([0x400, 0xc00000, 0x18f00000, 0]).unwrap();
+        let rgba = run(&b, 1, &d, &aniso, &[4, 5, 6, 7], &mut mem);
+        assert_eq!(rgba.iter().map(|v| v[0]).collect::<Vec<_>>(), got[..4]);
+        let lz = [&mov(1, 0.375f32.to_bits())[..], &mov(2, 0.5f32.to_bits()), &sample("image_sample_lz", 4, 1, 0xF, 1)].concat();
+        assert_eq!(run(&lz, 1, &d, &aniso, &[4, 5, 6, 7], &mut mem), rgba);
     }
 
     #[test]
@@ -892,6 +1058,13 @@ mod tests {
         let lods = body(0.25, -0.5);
         let want = [1.0, 1.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 7.0];
         assert_eq!(run(&lods, 12, &d, &linear, &[4], &mut mem)[0], want);
+        // A scalar LOD still interpolates the two mip levels even
+        // when the sampler would use anisotropy with gradients.
+        let aniso = SamplerDescriptor { xy_min_filter: 3, xy_mag_filter: 3, max_aniso_ratio: 2, ..linear };
+        assert_eq!(run(&lods, 12, &d, &aniso, &[4], &mut mem)[0], want);
+        for filter in [SamplerDescriptor { mip_filter: 1, ..aniso }, SamplerDescriptor { xy_min_filter: 2, xy_mag_filter: 2, ..aniso }] {
+            assert!(refused(&lods, &sharps(&d, &filter), &mut mem).contains("anisotropic"));
+        }
         // A bias that lowers it at level 0 (-1/2 and -1/16, as `_lz`) leaves level 0; one that
         // raises it is refused, as is any bias of an LOD given.
         let lz = [&mov(1, 0.5f32.to_bits())[..], &sample("image_sample_lz", 4, 1, 1, 0)].concat();
@@ -915,10 +1088,12 @@ mod tests {
         let want = [1.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0, 7.0, 7.0, 7.0];
         assert_eq!(run(&body(0.25, -0.375), 11, &d, &point, &[4], &mut mem)[0], want);
         // MIP_POINT_PRECLAMP: the same where the clamps keep the LOD
-        // (t/4 + 1/8), refused where they move it.
+        // (t/4 + 1/8) or move it to a whole level, refused where they move it to a fraction.
         let preclamp = SamplerDescriptor { mip_point_preclamp: true, ..point };
         assert_eq!(run(&body(0.25, 0.125), 8, &d, &preclamp, &[4], &mut mem)[0], [1.0, 1.0, 3.0, 3.0, 3.0, 3.0, 7.0, 7.0]);
-        assert!(refused(&body(0.0, -0.25), &sharps(&d, &preclamp), &mut mem).contains("mip_point_preclamp"));
+        assert_eq!(run(&body(0.0, -0.25), 1, &d, &preclamp, &[4], &mut mem)[0], [1.0]);
+        let above_a_quarter = SamplerDescriptor { min_lod: 0x40, ..preclamp };
+        assert!(refused(&body(0.0, -0.25), &sharps(&d, &above_a_quarter), &mut mem).contains("mip_point_preclamp"));
         // Halfway between levels, point filtering is refused; so is a
         // fraction PERF_MIP may snap.
         assert!(refused(&body(0.0, 0.5), &sharps(&d, &point), &mut mem).contains("LOD within 2^-8"));
@@ -1017,6 +1192,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_gather_uses_the_requested_mip_and_its_texel_offsets() {
+        let mut mem = Ranges::default();
+        let d = ImageDescriptor { last_level: 1, max_mip: 1, ..image(0x80_0000, 20, 9, 4, 4) };
+        let mip = [1u32, 2, 11, 12].iter().flat_map(|x| x.to_le_bytes()).collect();
+        mem.map_image(d.base, ImageLayout::of(&d).unwrap(), vec![vec![0; 64], mip]);
+        let s = SamplerDescriptor { mip_filter: 2, max_lod: 0xFFF, ..sampler(false, 0) };
+        let body = |offset: bool, lod: f32| {
+            let mut b = Vec::new();
+            if offset { b.extend(mov(1, 1)); }
+            let base = 1 + u32::from(offset);
+            b.extend(mov(base, 0.5f32.to_bits()));
+            b.extend(mov(base + 1, 0.5f32.to_bits()));
+            b.extend(mov(base + 2, lod.to_bits()));
+            b.extend(sample(if offset { "image_gather4_l_o" } else { "image_gather4_l" }, 8, 1, 1, 1));
+            b
+        };
+        for (offset, level, expected) in [(false, 0., [0; 4]), (false, 1., [11, 12, 2, 1]), (true, 1., [12, 11, 1, 2])] {
+            run_image(&body(offset, level), 1, &sharps(&d, &s), &[8, 9, 10, 11], &mut mem).unwrap();
+            assert_eq!(std::array::from_fn(|k| out(&mem, k as _, 0)), expected);
+        }
+        assert!(refused(&body(false, 0.5), &sharps(&d, &s), &mut mem).contains("fractional LOD"));
+    }
+
+    #[test]
     fn offsets_move_a_gathers_quad_by_whole_texels() {
         // 4x2 32_UINT: 1, 2, 3, 4 / 11, 12, 13, 14; a thread at texel (2, 1), whose quad is
         // x 1, 2 and y 0, 1. The offsets in v1, the coordinates in v2 and v3.
@@ -1041,13 +1240,22 @@ mod tests {
 
     /// Memory (texels too) that answers each lane of a [`Sample`] with its x and the
     /// derivatives of x across x and y and of y across x, and keeps what it
-    /// was asked.
+    /// was asked; its runs nudged by `nudge`.
     struct Asking {
         mem: Ranges,
         asked: Vec<Sample>,
+        nudge: i32,
     }
 
     impl crate::interp::Memory for Asking {
+        fn sample_rtz(&mut self) -> bool {
+            self.mem.narrowed()
+        }
+
+        fn fine_lod(&mut self) -> bool {
+            true
+        }
+
         fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), crate::interp::Fault> {
             self.mem.read(addr, out)
         }
@@ -1060,11 +1268,117 @@ mod tests {
             self.mem.texel(base, mip, x, y, z, out)
         }
 
+        fn narrowed(&self) -> bool {
+            self.mem.narrowed()
+        }
+
+        fn nudge(&self) -> i32 {
+            self.nudge
+        }
+
         fn sample(&mut self, s: &Sample) -> Option<Result<Vec<[f32; 4]>, String>> {
             if !s.lanes.is_empty() {
                 self.asked.push(s.clone());
             }
             Some(Ok(s.lanes.iter().map(|l| [l.at[0], l.dx[0], l.dy[0], l.dx[1]]).collect()))
+        }
+    }
+
+    /// [`Asking`] in a run alone ([`crate::interp::Memory::alone`]).
+    struct Alone(Asking);
+
+    impl crate::interp::Memory for Alone {
+        fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), crate::interp::Fault> {
+            self.0.read(addr, out)
+        }
+
+        fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), crate::interp::Fault> {
+            self.0.write(addr, data)
+        }
+
+        fn texel(&mut self, base: u64, mip: u32, x: u32, y: u32, z: u32, out: &mut [u8]) -> Result<(), crate::interp::Fault> {
+            self.0.texel(base, mip, x, y, z, out)
+        }
+
+        fn sample(&mut self, s: &Sample) -> Option<Result<Vec<[f32; 4]>, String>> {
+            self.0.sample(s)
+        }
+
+        fn alone(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn only_stale_lod_queries_take_the_fine_replay() {
+        let mut b = ramp(1, 0.125, 0.0);
+        b.extend(ramp(2, 0.25, 0.0));
+        // Only lane 3 updates x in the first quad. Keep the next quad
+        // complete, with non-affine coordinates to distinguish the modes.
+        let set = 0xBE80_0000 | 126 << 16 | crate::interp::tests::op(shaders::gfx10::Encoding::Sop1, "s_mov_b32") << 8 | LIT;
+        b.extend([set, 0xf8, vop2("v_mul_f32", 1, v(1), 1)]);
+        b.extend(sample("image_get_lod", 4, 1, 0x3, 1));
+        b.extend([set, 0xff]);
+        let user = sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        run_asking(&b, 8, &user, &mut mem).unwrap();
+        let lanes = &mem.asked[0].lanes;
+        assert_eq!(lanes[0].dx[0], 9.0 / 64.0 - 0.25);
+        assert_eq!(lanes[0].dy[0], 9.0 / 64.0 - 0.125);
+        assert_eq!(lanes[4].dx[0], 9.0 / 64.0);
+        assert_eq!(lanes[4].dy[0], 20.0 / 64.0);
+    }
+
+    #[test]
+    fn implicit_2d_samples_truncate_only_in_the_sample_replay() {
+        for name in ["image_sample", "image_sample_b"] {
+            let mut b = mov(7, 0).to_vec();
+            b.extend(mov(8, (1.0f32 + 3.0 / 4096.0).to_bits()));
+            b.extend(mov(9, 0.5f32.to_bits()));
+            b.extend(mimg_s(name, 4, if name == "image_sample" { 8 } else { 7 }, 1, 1, D16, 12));
+            for (narrowed, expected) in [(false, 0x3c01), (true, 0x3c00)] {
+                let mut mem = Asking { mem: Ranges { narrowed, ..Ranges::default() }, asked: Vec::new(), nudge: 0 };
+                mem.mem.map(0x10000, vec![0; 16 << 10]);
+                run_asking(&b, 4, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap();
+                assert_eq!(out(&mem.mem, 0, 0) & 0xffff, expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn level_zero_cube_queries_use_directions_and_still_check_the_face_texels() {
+        // +Z at (0.75, 0.375) gives (0.5, 0.25, 1). Asking returns
+        // the x direction, accepted only within 1/128 of the model.
+        for (texel, expected) in [(0.50390625f32, 0.5f32), (0.75, 0.75)] {
+            let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+            mem.mem.map(0x10000, vec![0; 16 << 10]);
+            let cube = ImageDescriptor { depth: 5, ..image(0x20_0000, 22, 11, 1, 1) };
+            let d = floats(&mut mem.mem, cube, &[&[texel; 6]]);
+            let mut b = mov(1, 1.75f32.to_bits()).to_vec();
+            b.extend(mov(2, 1.375f32.to_bits()));
+            b.extend(mov(3, 4f32.to_bits()));
+            b.extend(sample("image_sample_lz", 4, 1, 1, 3));
+            run_asking(&b, 1, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap();
+            let lane = &mem.asked[0].lanes[0];
+            assert_eq!(lane.at, [0.5, 0.25, 1.0]);
+            assert_eq!((lane.dx, lane.dy), ([0.; 3], [0.; 3]));
+            assert_eq!(out(&mem.mem, 0, 0), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn only_the_narrowed_run_truncates_a_level_zero_2d_sampler_answer() {
+        let x = 1.0f32 + 3.0 / 4096.0;
+        let mut b = mov(1, x.to_bits()).to_vec();
+        b.extend(mov(2, 0.5f32.to_bits()));
+        b.extend(mimg_s("image_sample_lz", 4, 1, 1, 1, D16, 12));
+        for (narrowed, expected) in [(false, 0x3c01), (true, 0x3c00)] {
+            let mut mem = Asking { mem: Ranges { narrowed, ..Ranges::default() }, asked: Vec::new(), nudge: 0 };
+            mem.mem.map(0x10000, vec![0; 16 << 10]);
+            let d = floats(&mut mem.mem, image(0x20_0000, 22, 9, 1, 1), &[&[x]]);
+            run_asking(&b, 1, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap();
+            assert_eq!(out(&mem.mem, 0, 0) & 0xffff, expected);
         }
     }
 
@@ -1100,7 +1414,7 @@ mod tests {
         b.extend([sop1("s_mov_b32", 126, LIT), 0xFFFF]);
         let d = image(0xB0_0000, 77, 9, 4, 4);
         let user = sharps(&d, &sampler(true, 2));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         run_asking(&b, 16, &user, &mut mem).unwrap_or_else(|e| panic!("{e}"));
         let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
@@ -1133,7 +1447,7 @@ mod tests {
         b.extend(ramp(6, 0.0, 7.0));
         b.extend(ramp(7, 0.0, 9.0));
         b.extend(sample("image_get_lod", 4, 1, 0x3, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         run_asking(&b, 8, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
         let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
@@ -1152,7 +1466,7 @@ mod tests {
         let mut b: Vec<u32> = (4..10).flat_map(|r| ramp(r, 0.25, 7.0)).collect();
         b.extend(sample("image_sample", 4, 8, 0x7, 1));
         b.extend(sample("image_sample_lz", 7, 8, 0x1, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         let user: Vec<u32> = [0; 8].into_iter().chain(encode_sampler_descriptor(&sampler(true, 2))).collect();
         run_asking(&b, 8, &user, &mut mem).unwrap_or_else(|e| panic!("{e}"));
@@ -1173,7 +1487,7 @@ mod tests {
         b.extend(ramp(12, 0.125, 0.0));
         b.extend(ramp(13, 0.0, 0.5));
         b.extend(sample("image_sample_d", 4, 8, 0xF, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         run_asking(&b, 8, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
         for t in 0..8 {
@@ -1182,6 +1496,94 @@ mod tests {
             assert_eq!(got, [t32 * 0.125, t32 * 0.5 + 0.25, t32 * -2.0 + 1.0, 0.75], "thread {t}");
         }
         assert!(mem.asked[0].lanes.iter().all(|l| l.at[1] == 0.5 && l.dy[1] == 3.0), "{:?}", mem.asked);
+        // A derivative not finite (of y across y): the host's level of detail, asked as it is,
+        // and level 0's in a run alone.
+        let n = b.len() - 2;
+        b.splice(n..n, mov(11, f32::NAN.to_bits()));
+        let user = sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2));
+        run_asking(&b, 8, &user, &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        assert!(mem.asked[1].lanes.iter().all(|l| l.dy[1].is_nan() && l.dx[0] != 0.0), "{:?}", mem.asked[1]);
+        let mut alone = Alone(Asking { mem: mem.mem, asked: Vec::new(), nudge: 0 });
+        run_asking(&b, 8, &user, &mut alone).unwrap_or_else(|e| panic!("{e}"));
+        assert!(alone.0.asked[0].lanes.iter().all(|l| l.dx == [0.0; 3] && l.dy == [0.0; 3]), "{:?}", alone.0.asked);
+    }
+
+    #[test]
+    fn implicit_cube_gradients_use_each_lanes_face() {
+        let center = |face| [1.5, 1.5, face];
+        let lane = cube_lane(center(5.0), [center(0.0), center(2.0), center(4.0)]);
+        assert_eq!(lane.at, [0., 0., -1.]);
+        assert_eq!(lane.dx, [-1., 1., 0.]);
+        assert_eq!(lane.dy, [-1., 0., 1.]);
+    }
+
+    #[test]
+    fn a_cubes_derivatives_are_the_changes_of_the_direction_its_face_coordinates_stand_for() {
+        use crate::interp::tests::vop3;
+        // The direction (v1, v2, v3) taken apart as the console's compiler does: s, t = v_cubesc,
+        // v_cubetc over |v_cubema| + 1.5 (v14, v15), c = v_cubeid (v16); derivatives (v10..v13)
+        // of s and t across x, then y. With those across x (or y) added to s and t, the direction
+        // the sampler is asked for moves by what it is asked for as their change.
+        let asked = |dir: [f32; 3], moved: Option<u32>| {
+            let mut b: Vec<u32> = (0..3).flat_map(|k| mov(1 + k, dir[k as usize].to_bits())).collect();
+            for (r, g) in [(10, 0.25f32), (11, 0.5), (12, -0.125), (13, 1.0)] {
+                b.extend(mov(r, g.to_bits()));
+            }
+            for (name, r) in [("v_cubesc_f32", 14), ("v_cubetc_f32", 15), ("v_cubeid_f32", 16), ("v_cubema_f32", 17)] {
+                b.extend(vop3(name, r, [v(1), v(2), v(3)]));
+            }
+            b.extend([vop2("v_sub_f32", 18, 128, 17), vop2("v_max_f32", 17, v(17), 18), vop1("v_rcp_f32", 17, v(17))]);
+            for r in [14, 15] {
+                b.extend([vop2("v_mul_f32", r, v(r), 17), vop2("v_add_f32", r, LIT, r), 1.5f32.to_bits()]);
+                if let Some(d) = moved {
+                    b.push(vop2("v_add_f32", r, v(d + r - 14), r));
+                }
+            }
+            b.extend(sample("image_sample_d", 4, 10, 1, 3));
+            let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+            mem.mem.map(0x10000, vec![0; 16 << 10]);
+            let cube = ImageDescriptor { depth: 5, ..image(0xB0_0000, 22, 11, 4, 4) };
+            run_asking(&b, 1, &sharps(&cube, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+            mem.asked[0].lanes[0]
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        for dir in [[2.0, 0.5, -1.0], [-2.0, 1.0, 0.5], [0.5, 4.0, -1.0], [1.0, -2.0, 0.25], [-1.0, 0.5, 2.0], [0.5, 1.0, -4.0]] {
+            let at = asked(dir, None);
+            let major = dir.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!(near(at.at, dir.map(|x| x / major)), "{dir:?}: {at:?}");
+            for (d, change) in [(10, at.dx), (12, at.dy)] {
+                let to = asked(dir, Some(d)).at;
+                assert!(near(to, [0, 1, 2].map(|k| at.at[k] + change[k])), "{dir:?}: {at:?} to {to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn half_bias_and_gradients_start_separate_registers() {
+        let ask = |b: &[u32]| {
+            let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+            mem.mem.map(0x10000, vec![0; 16 << 10]);
+            run_asking(b, 4, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+            mem.asked.remove(0)
+        };
+        // +1 bias in the low half, NaN in the unused high half. Coordinates
+        // are (lane, 0.5), so doubling the quad derivatives gives 2 and 4.
+        let mut b = mov(8, 0x7e00_3c00).to_vec();
+        b.extend([vop1("v_cvt_f32_u32", 9, v(0)), vop1("v_cvt_f16_f32", 9, v(9))]);
+        b.extend([vop2("v_and_b32", 9, LIT, 9), 0xffff]);
+        b.extend([vop2("v_or_b32", 9, LIT, 9), 0x3800_0000]);
+        b.extend(mimg_s("image_sample_b", 4, 8, 0xf, 1, A16, 12));
+        let sample = ask(&b);
+        assert_eq!(sample.lanes[0].dx, [2., 0., 0.]);
+        assert_eq!(sample.lanes[0].dy, [4., 0., 0.]);
+        let mut b = mov(8, 0x4000_3c00).to_vec();
+        b.extend(mov(9, 0x4400_4200));
+        b.extend(mov(10, 0x3800_3400));
+        b.extend(mimg_s("image_sample_d", 4, 8, 0xf, 1, A16, 12));
+        let sample = ask(&b);
+        assert_eq!(sample.lanes[0].dx, [1., 2., 0.]);
+        assert_eq!(sample.lanes[0].dy, [3., 4., 0.]);
+        assert_eq!(sample.lanes[0].at, [0.25, 0.5, 0.]);
     }
 
     #[test]
@@ -1191,7 +1593,7 @@ mod tests {
         b.extend([vop1("v_cvt_f32_u32", 9, v(0)), vop2("v_mul_f32", 9, v(9), 9), vop2("v_mul_f32", 9, LIT, 9), (1.0f32 / 64.0).to_bits()]);
         b.extend(ramp(10, 0.0, 0.5));
         b.extend(sample("image_sample_b", 4, 8, 0xF, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         run_asking(&b, 8, &sharps(&image(0xB0_0000, 77, 9, 4, 4), &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
         let x = |t: u32| (t * t) as f32 / 64.0;
@@ -1209,12 +1611,89 @@ mod tests {
         let mut b = ramp(1, -0.25, 0.5 + 1.0 / 512.0);
         b.extend(ramp(2, 0.0, 0.3));
         b.extend(sample("image_sample_lz", 4, 1, 1, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[0.5; 4]]);
         run_asking(&b, 4, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
         let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
         assert!(asked.lanes.iter().all(|l| l.at[1] == 0.3 && l.dx == [0.0; 3] && l.dy == [0.0; 3]), "{asked:?}");
+        let got: Vec<f32> = (0..4).map(|t| f32::from_bits(out(&mem.mem, 0, t))).collect();
+        assert_eq!(got, [0.5 + 1.0 / 512.0, 0.5, 0.5, 0.5]);
+        // Nudged, the sampler's still (`1f133fa5`: a nudged run's coordinates the host's).
+        mem.nudge = 1;
+        run_asking(&b, 4, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let got: Vec<u32> = (0..4).map(|t| out(&mem.mem, 0, t)).collect();
+        assert!(got[0] > (0.5f32 + 1.0 / 512.0).to_bits() && got[1..].iter().all(|&x| x == got[1] && x > 0.5f32.to_bits() && x < got[0]), "{got:x?}");
+    }
+
+    #[test]
+    fn a_lane_past_2_to_the_13_texels_is_the_callers_samplers() {
+        // u = 5000.25 - 4999.95t of a wrapped 2x2 image of 10s: thread 0 at texel 10000.5,
+        // whose fraction is the hardware's rounding, takes the sampler's (`Asking`: u);
+        // thread 1 is the model's, the sampler's not within 2^-7 of 10 of it.
+        let mut b = ramp(1, -4999.95, 5000.25);
+        b.extend(ramp(2, 0.0, 0.3));
+        b.extend(sample("image_sample_lz", 4, 1, 1, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[10.0; 4]]);
+        run_asking(&b, 2, &sharps(&d, &sampler(true, 0)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((0..2).map(|t| f32::from_bits(out(&mem.mem, 0, t))).collect::<Vec<_>>(), [5000.25, 10.0]);
+    }
+
+    #[test]
+    fn a_pcf_reference_the_model_cannot_decide_is_the_callers_samplers() {
+        // References -2 and 0.25 less (func 1) than a 16_UNORM texel of 0.5, at u = 0.3 +
+        // 0.3t (`Asking`'s answer): -2, whose clamping is not said, the sampler's; 0.25 the
+        // model's 1, the sampler's not within 2^-7 of it.
+        let mut b = ramp(1, 2.25, -2.0);
+        b.extend(ramp(2, 0.3, 0.3));
+        b.extend(ramp(3, 0.0, 0.5));
+        b.extend(sample("image_sample_c_lz", 4, 1, 1, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        let d = image(0x70_0000, 7, 9, 1, 1);
+        mem.mem.map_image(d.base, ImageLayout::of(&d).unwrap(), vec![vec![0x00, 0x80]]);
+        let s = SamplerDescriptor { depth_compare_func: 1, ..sampler(false, 2) };
+        run_asking(&b, 2, &sharps(&d, &s), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
+        assert!(asked.compare && asked.lanes.iter().map(|l| l.reference).eq([-2.0, 0.25]), "{asked:?}");
+        assert_eq!((0..2).map(|t| f32::from_bits(out(&mem.mem, 0, t))).collect::<Vec<_>>(), [0.3, 1.0]);
+    }
+
+    #[test]
+    fn a_gathers_lane_on_a_rounding_edge_is_the_callers_samplers() {
+        // u = 0.25 + 0.15t of a 2x2 image of 10s: thread 0 at the edge between texel
+        // columns, which the model cannot decide, takes the sampler's whole (`Asking`: u,
+        // then 0s); thread 1 is the model's, the sampler's not within 2^-7 of 10 of it.
+        let mut b = ramp(1, 0.15, 0.25);
+        b.extend(ramp(2, 0.0, 0.3));
+        b.extend(sample("image_gather4_lz", 4, 1, 1, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[10.0; 4]]);
+        run_asking(&b, 2, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
+        assert!(asked.gather == Some(0) && asked.lanes.iter().all(|l| l.dx == [0.0; 3] && l.dy == [0.0; 3]), "{asked:?}");
+        let got = |t: u32| (0..4).map(|slot| f32::from_bits(out(&mem.mem, slot, t))).collect::<Vec<_>>();
+        assert_eq!((got(0), got(1)), (vec![0.25, 0.0, 0.0, 0.0], vec![10.0; 4]));
+    }
+
+    #[test]
+    fn explicit_level_samples_ask_the_callers_sampler_with_a_texel_times_2_to_the_level() {
+        // As level 0's, LOD 1 of a 2x4 image of 0.5s: derivatives of 2 texels along x and y
+        // (1 and 1/2), the LOD itself no coordinate; u = 0.5 + 2^-9 - t / 4 (the answer
+        // `Asking` gives in x) within 2^-7 of the model's 0.5 for thread 0 alone.
+        let mut b = ramp(1, -0.25, 0.5 + 1.0 / 512.0);
+        b.extend(ramp(2, 0.0, 0.3));
+        b.extend(ramp(3, 0.0, 1.0));
+        b.extend(sample("image_sample_l", 4, 1, 1, 1));
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
+        mem.mem.map(0x10000, vec![0; 16 << 10]);
+        let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 4), &[&[0.5; 8]]);
+        run_asking(&b, 4, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let [asked] = &mem.asked[..] else { panic!("{:?}", mem.asked) };
+        assert!(asked.lanes.iter().all(|l| l.at[1..] == [0.3, 0.0] && l.dx == [1.0, 0.0, 0.0] && l.dy == [0.0, 0.5, 0.0]), "{asked:?}");
         let got: Vec<f32> = (0..4).map(|t| f32::from_bits(out(&mem.mem, 0, t))).collect();
         assert_eq!(got, [0.5 + 1.0 / 512.0, 0.5, 0.5, 0.5]);
     }
@@ -1226,7 +1705,7 @@ mod tests {
         let mut b = ramp(1, -1.0, 64.25);
         b.extend(ramp(2, 0.0, 0.3));
         b.extend(sample("image_sample_lz", 4, 1, 1, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[64.0; 4]]);
         run_asking(&b, 4, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
@@ -1243,7 +1722,7 @@ mod tests {
         b.extend([vop1("v_rcp_f32", 1, v(1)), vop2("v_add_f32", 1, LIT, 1), 0.25f32.to_bits()]);
         b.extend(ramp(2, 0.0, 0.3));
         b.extend(sample("image_sample_lz", 4, 1, 1, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[0.5; 4]]);
         run_asking(&b, 4, &sharps(&d, &sampler(true, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));
@@ -1266,7 +1745,7 @@ mod tests {
         let mut b = ramp(1, 0.25, 1.0 / 2048.0);
         b.extend(ramp(2, 0.0, 0.3));
         b.extend(sample("image_sample_lz", 4, 1, 1, 1));
-        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new() };
+        let mut mem = Asking { mem: Ranges::default(), asked: Vec::new(), nudge: 0 };
         mem.mem.map(0x10000, vec![0; 16 << 10]);
         let d = floats(&mut mem.mem, image(0x90_0000, 22, 9, 2, 2), &[&[1.0, 2.0, 3.0, 4.0]]);
         run_asking(&b, 4, &sharps(&d, &sampler(false, 2)), &mut mem).unwrap_or_else(|e| panic!("{e}"));

@@ -3,6 +3,7 @@
 //
 // Starting text: the translation of the program patched (its fixed view loaded
 // from the table, not through structure memory), decompiled. Changed from it:
+// - the tile append reserves one range per wave and ranks its writers with WavePrefixCountBits;
 // - each of the two copies of the trace (the structure in the view-heap slot of light record +0x60, and the
 //   pass's fixed view when that slot is 0) is shadow_rays_trace (trace_shadow_rays.hlsli): a ray query with
 //   the console walk's flags and mask whose candidate body is the program's own body code; the include says
@@ -7242,42 +7243,24 @@ void comp_main()
                     bool _22500 = _22333 ? (!_22423) : true;
                     if (!(_15594 ? (_22317 ? (_22319 || _22500) : _22500) : true))
                     {
-                        bool _22513 = _22333 && (_22423 && (_22436 && _22483));
-                        bool _22516 = _15594 && (_22317 ? (_22319 ? false : _22513) : _22513);
-                        uint4 _22517 = WaveActiveBallot(_22516);
-                        uint _22518 = _22517.x;
-                        bool _22521 = !(firstbitlow(_22518) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
-                        uint _22535;
-                        if (_22317 ? (_22319 || _22521) : _22521)
+                        // All active lanes here append one three-word record. Use the
+                        // same active set for the reservation and the exclusive rank.
+                        uint count = WaveActiveCountBits(true);
+                        uint rank = WavePrefixCountBits(true);
+                        uint base = 0;
+                        if (WaveIsFirstLane())
                         {
-                            _22535 = 0u;
+                            uint counters = min(_54.Load<uint>(_22397), NULL_SLOT);
+                            heap_uav_raw(counters).InterlockedAdd(shifted(counters, 16u), count, base);
                         }
-                        else
-                        {
-                            uint _24221;
-                            if (_22487)
-                            {
-                                _24221 = 0u;
-                            }
-                            else
-                            {
-                                uint _22534;
-                                heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (_453 >> 2u) * 4 + 0), countbits(_22518), _22534);
-                                _24221 = _22534;
-                            }
-                            _22535 = _24221;
-                        }
-                        uint4 _22536 = WaveActiveBallot(_22516);
-                        if (!_22487)
-                        {
-                            uint _22547 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                            uint _22553 = min(asuint(asfloat(_54.Load<uint>((_260 >> 2u) * 4 + 0))), NULL_SLOT);
-                            uint _22571 = min(((WaveReadLaneFirst(_22535) + countbits(_22536.x & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))) * 12u), 2147483584u) >> 2u;
-                            heap_uav_raw(_22547).Store<uint>(shifted(_22547, _22571 * 4 + 0), (_22433 | _22434) | _22431);
-                            heap_uav_raw(_22547).Store<uint>(shifted(_22547, (_22571 + 1u) * 4 + 0), _22432);
-                            heap_uav_raw(_22547).Store<uint>(shifted(_22547, (_22571 + 2u) * 4 + 0), 0u);
-                            heap_rwtex2d_float(_22553)[uint2(_287, _286)] = asfloat(1u | asuint(heap_rwtex2d_float(_22553)[uint2(_287, _286)].xxxx.x)).x;
-                        }
+                        uint index = WaveReadLaneFirst(base) + rank;
+                        uint records = min(_54.Load<uint>((_118 + 416u) >> 5u << 2u), NULL_SLOT);
+                        uint mask = min(_54.Load<uint>(_260), NULL_SLOT);
+                        uint offset = min(index * 12u, 2147483584u);
+                        heap_uav_raw(records).Store<uint>(shifted(records, offset), _22433 | _22434 | _22431);
+                        heap_uav_raw(records).Store<uint>(shifted(records, offset + 4u), _22432);
+                        heap_uav_raw(records).Store<uint>(shifted(records, offset + 8u), 0u);
+                        heap_rwtex2d_float(mask)[uint2(_287, _286)] = asfloat(1u | asuint(heap_rwtex2d_float(mask)[uint2(_287, _286)]));
                     }
                     _24220 = _22482;
                 }

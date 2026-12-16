@@ -174,7 +174,11 @@ pub(crate) fn begin(list: &super::HostList, pipeline: usize, groups: Option<[u32
     let mut slots = list.queries().work.slots();
     let stamp = slots.stamp(&host.device, &list.list, frequency(host, list.is_compute()), e);
     // (a compute list takes no statistics query)
-    let stats = if unknown && !list.is_compute() { slots.begin(&host.device, &list.list, e) } else { None };
+    let stats = if unknown && !list.is_compute() && super::prof::pipeline_statistics() {
+        slots.begin(&host.device, &list.list, e)
+    } else {
+        None
+    };
     Some(Sampled { stats, stamp })
 }
 
@@ -411,8 +415,14 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let rows: Vec<_> = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).values().map(|e| (*e, e.take())).collect();
-    for line in times(&rows, frames).into_iter().chain(lines(rows, frames)) {
+    for line in times(&rows, frames) {
         tracing::info!("{line}");
+    }
+    // Without statistics, unknown invocation counts would show up as zeros.
+    if super::prof::pipeline_statistics() {
+        for line in lines(rows, frames) {
+            tracing::info!("{line}");
+        }
     }
     crate::rt::profile(frames);
     crate::barriers::undefined::profile(frames);

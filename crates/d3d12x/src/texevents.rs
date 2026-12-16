@@ -1065,6 +1065,7 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+    planes: std::collections::BTreeMap<usize, VideoPlane>,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -2718,6 +2719,48 @@ mod stall_reduction_tests {
 
     use super::*;
 
+    #[test]
+    fn adjacent_uploads_require_matching_destination_regions() {
+        let mut part = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        part.Footprint.Width = 128;
+        part.Footprint.Height = 72;
+        part.Footprint.Depth = 1;
+        part.Footprint.RowPitch = 512;
+        let original = [(0, part), (1, part)];
+        let mut later = original;
+        later[0].1.Offset = 65536;
+        later[1].1.Footprint.RowPitch = 1024;
+        assert!(same_regions(original.into_iter(), later.into_iter()));
+        assert!(!same_regions(original.into_iter(), later.into_iter().take(1)));
+        assert!(!same_regions(original.into_iter(), later.into_iter().rev()));
+        for change in 0..5 {
+            let mut next = later;
+            let (sub, region) = &mut next[1];
+            match change {
+                0 => *sub += 1,
+                1 => region.Footprint.Width /= 2,
+                2 => region.Footprint.Height /= 2,
+                3 => region.Footprint.Depth += 1,
+                _ => region.Footprint.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT,
+            }
+            assert!(!same_regions(original.into_iter(), next.into_iter()));
+        }
+    }
+
+    #[test]
+    fn video_plane_requires_same_allocation_footprint_and_bytes() {
+        let host = Arc::new(1);
+        let footprint = Arc::new(2);
+        let plane = VideoPlane { host: Arc::downgrade(&host), footprint: footprint.clone(), tiled: vec![1, 2, 3] };
+        assert!(plane.matches(&host, &footprint, &[1, 2, 3]));
+        assert!(!plane.matches(&host, &footprint, &[1, 2, 4]));
+        assert!(!plane.matches(&host, &footprint, &[1, 2]));
+        assert!(!plane.matches(&host, &Arc::new(2), &[1, 2, 3]));
+        drop(host);
+        assert!(plane.host.upgrade().is_none());
+        assert!(!plane.matches(&Arc::new(1), &footprint, &[1, 2, 3]));
+    }
+
     static HOOK_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -2960,6 +3003,22 @@ pub fn video_skipped(why: VideoSkip) {
         },
         1,
     );
+}
+
+/// The last full video upload enqueued for a host texture. The weak
+/// reference pins its allocation identity without keeping GPU memory live.
+/// The footprint belongs to one cached detiling layout. Compare every
+/// source byte, including padding, so a hash collision cannot skip a write.
+struct VideoPlane<H = crate::resource::HostTexture, F = Footprints> {
+    host: std::sync::Weak<H>,
+    footprint: Arc<F>,
+    tiled: Vec<u8>,
+}
+
+impl<H, F> VideoPlane<H, F> {
+    fn matches(&self, host: &Arc<H>, footprint: &Arc<F>, tiled: &[u8]) -> bool {
+        self.host.as_ptr() == Arc::as_ptr(host) && Arc::ptr_eq(&self.footprint, footprint) && self.tiled == tiled
+    }
 }
 
 /// An upload into a title texture object's host copy, which the lists'
@@ -3430,7 +3489,8 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// no host copy (its making fills it), one the host wrote (unless `counts`
 /// takes those: a lock's write), one with no
 /// console layout, a texture made for placed views that does not take its
-/// contents from this memory's events. No event is skipped as a repeat.
+/// contents from this memory's events. An unchanged video plane may reuse
+/// the last full upload when no command list can have changed its contents.
 /// With `from` above 0 only the levels from `from` of each slice go, and
 /// only their runs of the memory are read ([`runs`]; a texture whose slices
 /// are not the title's goes whole). The textures uploaded.
@@ -3534,6 +3594,20 @@ fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
+            let key = Arc::as_ptr(&host) as usize;
+            let source = &tiled[..layout.size as usize];
+            let video = matches!(fill, Fill::Video { .. })
+                && from == 0
+                && f.parts.len() == 1
+                && f.parts[0].footprint.Footprint.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                && source.len() <= 4 * 1024 * 1024
+                && host.video_reusable();
+            // Check in enqueue order. An identical upload still counts as a
+            // content event and must reach the fed and filled bookkeeping.
+            if video && with_queue(|q| q.planes.get(&key).is_some_and(|p| p.matches(&host, &f, source))) {
+                fed.push((resource, host));
+                continue;
+            }
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
@@ -3559,7 +3633,20 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
+            let plane = video.then(|| VideoPlane {
+                host: Arc::downgrade(&host),
+                footprint: f.clone(),
+                tiled: source.to_vec(),
+            });
             with_queue(|q| {
+                // Other fills, including lock writes, replace this snapshot.
+                q.planes.remove(&key);
+                if let Some(plane) = plane {
+                    if q.planes.len() >= 32 {
+                        q.planes.clear();
+                    }
+                    q.planes.insert(key, plane);
+                }
                 q.objects.push(ObjectUpload { host: host.clone(), buffer, copies });
                 HAS_OBJECTS.store(true, Ordering::Release);
             });
@@ -3636,7 +3723,7 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// texture, and detiled into upload memory for every title texture there
 /// that has a host copy (the title's own object, and the textures placed
 /// views of its memory show); the copies go ahead of the next submission's
-/// lists ([`take_objects`]). No event is skipped as a repeat.
+/// lists ([`take_objects`]). Unchanged read-only planes can reuse their upload.
 pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -3702,6 +3789,27 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     })
 }
 
+/// Adjacent writes in a texture upload batch have no intervening reads.
+/// All copies start at the destination origin. Require an exact match for
+/// every subresource and extent. Source offsets and row pitches can differ.
+fn same_regions(
+    a: impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    b: impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+) -> bool {
+    let region = |(sub, p): (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)| {
+        let f = p.Footprint;
+        (sub, f.Format, f.Width, f.Height, f.Depth)
+    };
+    a.map(region).eq(b.map(region))
+}
+
+impl ObjectUpload {
+    pub(crate) fn overwritten_by(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.host, &next.host)
+            && same_regions(self.copies.iter().copied(), next.copies.iter().copied())
+    }
+}
+
 /// An upload a drain records.
 pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
@@ -3713,6 +3821,14 @@ pub(crate) struct Upload {
 unsafe impl Send for Upload {}
 
 impl Upload {
+    pub(crate) fn overwritten_by(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.hosted, &next.hosted)
+            && match (self.copies(), next.copies()) {
+                (Some((_, a)), Some((_, b))) => same_regions(a, b),
+                _ => false,
+            }
+    }
+
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {

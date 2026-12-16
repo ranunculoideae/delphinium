@@ -1281,6 +1281,9 @@ pub(crate) struct HostTexture {
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
     fed: std::sync::atomic::AtomicBool,
+    /// A recorded list can be submitted repeatedly. Once it can change or
+    /// discard this texture, a previous video upload cannot prove its contents.
+    video_invalidated: std::sync::atomic::AtomicBool,
     /// Diagnostics: a list recorded it in a write state since its last
     /// upload at a lock of a texture the host writes (`crate::texevents`
     /// `lock_written`; set in `HostList::uses`).
@@ -2044,6 +2047,7 @@ impl HostTexture {
             flags: desc.Flags.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
+            video_invalidated: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
@@ -2155,6 +2159,17 @@ impl HostTexture {
     pub(crate) fn title_written(&self) -> bool {
         const TARGET_DEPTH_UNORDERED: u32 = 0x7;
         self.flags & TARGET_DEPTH_UNORDERED == 0
+    }
+
+    pub(crate) fn invalidate_video(&self) {
+        if self.flags & 7 == 0 {
+            self.video_invalidated.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(crate) fn video_reusable(&self) -> bool {
+        const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+        self.flags & TARGET_DEPTH_UNORDERED == 0 && !self.video_invalidated.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether its contents go up at the title's events ([`HostTexture::fed`]).

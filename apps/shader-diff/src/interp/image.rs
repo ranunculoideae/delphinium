@@ -75,7 +75,7 @@
 //!   `DMASK` 0, packed (`_pck`) and MSAA forms are refused; atomics but
 //!   those of 32 bits on one 32-bit integer channel too.
 
-use super::{Fault, Fields, Format, Machine, Mem, Num, Operand, R, Ranges, Stop, Wave, dst_select, f16_narrowed, unsupported};
+use super::{Fault, Fields, Format, Machine, Mem, Num, Operand, R, Ranges, Stop, Wave, dst_select, f16_from_f64, unsupported};
 
 /// The fields of a GFX10 image resource (T#), ISA 8.2.6 Table 45 at the
 /// bit positions of PAL's gfx10 `sq_img_rsrc_t`:
@@ -353,13 +353,13 @@ impl ImageFormat {
             let u = self.f.channel(element, c) as f64 / 255.0;
             return Ok(float(srgb_to_linear(u)));
         }
-        self.f.load(element, c, d16, name)
+        self.f.load(element, c, d16, name, f16_from_f64)
     }
 }
 
-/// `x` as a register value: an f32, or (`d16`) an f16 ([`super::Memory::narrowed`]).
+/// `x` as a register value: an f32, or (`d16`) an f16 to nearest even in every run ([`super::narrows`]).
 pub(super) fn float_register(x: f64, d16: bool) -> u32 {
-    if d16 { u32::from(f16_narrowed(x)) } else { (x as f32).to_bits() }
+    if d16 { u32::from(f16_from_f64(x)) } else { (x as f32).to_bits() }
 }
 
 /// The sRGB curve's inverse (IEC 61966-2-1), exactly.
@@ -593,7 +593,16 @@ impl Machine {
                 }
                 let element = u128::from_le_bytes(buf);
                 let inexact = matches!(fmt.f.num, Num::Unorm | Num::Snorm) || fmt.srgb;
-                let channel = |c| fmt.load(element, c, *d16, name).map(|x| if inexact { self.nudged(x, *d16, 0, pc) } else { x });
+                // The translation emits legacyF32ToF16 after the load. On
+                // 1D f32 textures AMD can retain this truncation (3002e73f,
+                // abd982e6). The normal reference still rounds to nearest.
+                let truncate = *dim == 0 && *d16 && name == "image_load" && super::NARROWED.get();
+                let channel = |c| {
+                    if truncate && matches!(fmt.f.num, Num::Float) && fmt.f.widths[c] == 32 {
+                        return fmt.f.load(element, c, true, name, |x| super::f16_round(x, 0.0, true));
+                    }
+                    fmt.load(element, c, *d16, name).map(|x| if inexact { self.nudged(x, *d16, 0, pc) } else { x })
+                };
                 let mut out = Vec::with_capacity(4);
                 for k in (0..4).filter(|k| dmask >> k & 1 == 1) {
                     let sel = d.dst_sel[k];
@@ -621,15 +630,19 @@ impl Machine {
         Ok(())
     }
 
-    /// `image_atomic_*` (12.17) of 32 bits on a texel of one 32-bit integer channel, lane by
-    /// lane as buffer atomics: the texel becomes [`super::atomic`] of it and the data (cmpswap:
-    /// the data, then the value compared), and with GLC the lane gets what it held, 0 out of
-    /// the image, where nothing is written.
+    /// `image_atomic_*` (12.17) of 32 bits on a texel of one 32-bit integer channel, or (a
+    /// `DMASK` of twice the dwords) of 64 on one of two, low dword first, lane by lane as
+    /// buffer atomics: the texel becomes [`super::atomic`] of it and the data (cmpswap: the
+    /// data, then the value compared), and with GLC the lane gets what it held, 0 out of the
+    /// image, where nothing is written.
     fn image_atomic(&self, w: &mut Wave, name: &str, op: &str, f: &Fields, mem: &mut Mem) -> R<()> {
         let Fields::Image { rsrc, dmask, dim, unorm, r128, a16, d16, cache, .. } = f else { unreachable!() };
-        if !*unorm || *d16 || u32::from(*dmask) != if op == "cmpswap" { 3 } else { 1 } {
+        let words = if op == "cmpswap" { 2 } else { 1 };
+        let wide = u32::from(*dmask) == (1 << (2 * words)) - 1;
+        if !*unorm || *d16 || !wide && u32::from(*dmask) != (1 << words) - 1 {
             return unsupported(format!("{name} with dmask {dmask:#x}, d16 {d16} or unorm {unorm}"));
         }
+        let n = 1 + usize::from(wide);
         let (regs, vdata, _) = self.operands(name, f, 0, [1, 2, 3, 3, 2, 3])?;
         if self.probe {
             return Ok(());
@@ -638,22 +651,26 @@ impl Machine {
             return self.null_image(w, vdata, usize::from(cache.glc), false);
         };
         let fmt = image_format(d.format)?;
-        if fmt.channels() != 1 || fmt.bytes() != 4 || !fmt.integer() {
+        if fmt.channels() != n || fmt.bytes() != 4 * n || !fmt.integer() {
             return unsupported(format!("{name} on image format {}", d.format));
         }
         let exec = w.exec(self.lanes);
         for lane in (0..self.lanes).filter(|lane| exec >> lane & 1 == 1) {
             let comp = |k: usize| address(w, &regs, lane, *a16, k);
             let c = coords(*dim, &comp);
-            let mut old = [0u8; 4];
+            let mut old = [0u8; 8];
             if let Some((level, at)) = locate(&d, c, 0)? {
-                mem.texel(d.base, level, at, &mut old)?;
-                let [data, cmp] = [0, 1].map(|k| u64::from(w.vgpr(vdata + k, lane)));
-                let new = super::atomic(op, u64::from(u32::from_le_bytes(old)), data, if op == "cmpswap" { cmp } else { 0 }, false)?;
-                mem.store_texel(d.base, level, at, &(new as u32).to_le_bytes())?;
+                // As for buffer atomics, attribute the read and update to
+                // the same lane without recording an ordinary store.
+                mem.loading(w, Some(lane));
+                mem.texel(d.base, level, at, &mut old[..4 * n])?;
+                let [data, cmp] = [0, n].map(|k| (0..n).fold(0, |x, j| x | u64::from(w.vgpr(vdata + k + j, lane)) << (32 * j)));
+                let new = super::atomic(op, u64::from_le_bytes(old), data, if op == "cmpswap" { cmp } else { 0 }, wide)?;
+                mem.store_texel(d.base, level, at, &new.to_le_bytes()[..4 * n])?;
+                mem.loading(w, None);
             }
             if cache.glc {
-                w.set_vgpr(vdata, lane, u32::from_le_bytes(old));
+                (0..n).for_each(|j| w.set_vgpr(vdata + j, lane, u32::from_le_bytes(old[4 * j..][..4].try_into().unwrap())));
             }
         }
         Ok(())
@@ -750,6 +767,20 @@ pub(super) mod tests {
 
     fn f(x: f64) -> u32 {
         (x as f32).to_bits()
+    }
+
+    #[test]
+    fn only_1d_f32_loads_truncate_in_the_narrowed_run() {
+        for (dim, ty, narrowed, expected) in [(0, 8, true, 0x3c00), (0, 8, false, 0x3c01), (1, 9, true, 0x3c01)] {
+            let desc = image(0x40_0000, 77, ty, 1, 1);
+            let mut mem = Ranges { narrowed, ..Ranges::default() };
+            let texel = f(1.0 + 3.0 / 4096.0).to_le_bytes().repeat(4);
+            mem.map_image(desc.base, ImageLayout::of(&desc).unwrap(), vec![texel]);
+            let mut body = mov(1, 0).to_vec();
+            body.extend(mimg("image_load", 4, 0, 3, dim, UNRM | D16));
+            run_image(&body, 1, &tsharp(desc), &[4], &mut mem).unwrap();
+            assert_eq!(out(&mem, 0, 0), expected | expected << 16);
+        }
     }
 
     #[test]
@@ -963,6 +994,18 @@ pub(super) mod tests {
         b.extend(mimg("image_atomic_cmpswap", 5, 1, 3, 1, UNRM));
         run_image(&b, 1, &tsharp(uint), &[], &mut mem).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(mem.image_bytes(uint.base, 0).unwrap()[4..8], [9, 0, 0, 0]);
+        // Of 64 bits on two 32-bit channels: umax of 2 << 32 | 7 with texels 1 << 32 | 5 and
+        // 3 << 32, each returned low dword first.
+        let wide = image(0x20_0000, 62, 9, 2, 1);
+        mem.map_image(wide.base, ImageLayout::of(&wide).unwrap(), vec![[5u32, 1, 0, 3].iter().flat_map(|x| x.to_le_bytes()).collect()]);
+        let mut b = xy();
+        b.extend(mov(5, 7));
+        b.extend(mov(6, 2));
+        b.extend(mimg("image_atomic_umax", 5, 1, 3, 1, UNRM | GLC));
+        run_image(&b, 2, &tsharp(wide), &[5, 6], &mut mem).unwrap_or_else(|e| panic!("{e}"));
+        let texels: Vec<u32> = mem.image_bytes(wide.base, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(texels, [7, 2, 0, 3]);
+        assert_eq!([0, 1].map(|t| [out(&mem, 0, t), out(&mem, 1, t)]), [[5, 1], [0, 3]]);
     }
 
     #[test]
@@ -1076,6 +1119,18 @@ pub(super) mod tests {
         assert!(mem.texel(0x100, 0, 5, 0, 0, &mut b).is_err());
         assert!(mem.texel(0x100, 1, 0, 0, 0, &mut b).is_err());
         assert!(mem.texel(0x200, 0, 0, 0, 0, &mut b).is_err());
+    }
+
+    /// An image's d16 read is to nearest even in the narrowed run too, as the card's driver
+    /// takes the translation's conversion into the read's own d16 form (PS_Octa_60c60b2c's
+    /// samples): 32_FLOAT 1 and three quarters of a half's unit, 0x3C01.
+    #[test]
+    fn an_images_d16_read_is_to_nearest_even_in_the_narrowed_run_too() {
+        let e = u128::from((1.0f32 + 0.75 / 1024.0).to_bits());
+        crate::interp::NARROWED.set(true);
+        let h = image_format(22).unwrap().load(e, 0, true, "t");
+        crate::interp::NARROWED.set(false);
+        assert_eq!(h.unwrap(), 0x3C01);
     }
 
     #[test]

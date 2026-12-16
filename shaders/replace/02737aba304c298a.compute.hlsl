@@ -1,5 +1,5 @@
 
-// 02737aba304c298a, compute: ComputeClosestDepth. Per thread eight rays from a record's position (or a point
+// 02737aba304c298a, compute: ComputeClosestDepth. Per thread up to eight rays from a record's position (or a point
 // offset along its frame) along directions spread around its normal; the thread stores the largest t of the rays
 // that hit a back face where more than 6 of the 8 did, else 0.
 //
@@ -24,13 +24,10 @@
 //   negative), from t min clamped at 0, as the translator's substitution does; elsewhere a miss. (A host
 //   query's t min must not be negative: NVIDIA misses every triangle for one that is. The console's walk
 //   meets no triangle behind the origin either.)
-//   What the code after X reads of what the walk wrote, and what it became:
-//   - v28, the committed triangle's pointer (0 at E): 1 on a hit, 0 on a miss. Read only as `== 0` (0xfc4).
-//   - v25, the walk's t max that each commit shortens: CommittedRayT() on a hit, else its value at E.
-//   - v18, the hit kind (0xfe front, 0xff back, from the denominator's sign xor the instance's
-//     counter-clockwise bit, 0xdc0-0xde0): 0xfe where CommittedTriangleFrontFace() (whose front face holds
-//     the instance's winding), else 0xff, on a hit; its value at E on a miss (each ray enters with the
-//     previous ray's, 0 before the first). Read as `== 0xfe` (0xfe0): a front face does not count.
+//   After X the console checks v28 for a committed hit and v18 for a
+//   back face. Only a committed back face contributes its v25 distance
+//   to the maximum. A miss leaves v18 stale and contributes nothing.
+//   Stop after two failures because no more than six hits remain possible.
 //   - v33, the walk's node-test count (0 at E): 0. The console stops the bottom level past 0xfffe (0xedc), and
 //     the code after X counts a ray that committed nothing and whose count passed 0xfffe as it counts a
 //     back-face hit (0xfc4: v28 == 0 and v33 > 0xfffe; its t max at E enters the max). A host query has no
@@ -49,10 +46,6 @@
 // show as rays counted there and not here).
 
 #include "view_heap_layout.hlsli"
-
-static bool _3734;
-static uint _3772;
-static int _3866;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
@@ -111,14 +104,9 @@ void comp_main()
     uint4 _141 = asuint(_42_m0[2u]);
     uint _142 = _141.x;
     uint _143 = _141.y;
-    uint _3475;
-    uint _3476;
-    if ((1073741824u > _129) ? false : (!(1073741824u == (3221225472u & _129))))
-    {
-        _3475 = 0u;
-        _3476 = 0u;
-    }
-    else
+    uint backFaces = 0;
+    float farthest = 0.0f;
+    if ((_129 & 0x80000000u) == 0)
     {
         uint _148 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
         uint _156 = asuint(asfloat(view_shifts.Load<uint>((min((min(_148, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -180,24 +168,6 @@ void comp_main()
         float _276 = mad(_254, _233, _275);
         precise float _277 = (-0.0f) - ((_268 || _269) ? 0.0f : _267);
         float _278 = mad(_255, _232, _277);
-        uint _292;
-        uint _288;
-        uint _290;
-        uint _294;
-        uint _3453;
-        uint _3454;
-        uint _3455;
-        bool _3725;
-        uint _3743;
-        uint _3745;
-        uint _279 = 0u;
-        uint _281 = 0u;
-        uint _283 = 0u;
-        uint _285 = 0u;
-        uint _287 = 0u;
-        uint _289 = 0u;
-        uint _291 = 0u;
-        uint _293 = 0u;
         uint _325;
         uint _344;
         uint _364;
@@ -208,7 +178,7 @@ void comp_main()
         float _397;
         uint _398;
         bool _399;
-        for (;;)
+        [loop] for (uint rayIndex = 0; rayIndex < 8; ++rayIndex)
         {
             uint _295 = _108 + 104u;
             uint _301 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
@@ -222,7 +192,7 @@ void comp_main()
             uint _332 = _330 + _309;
             _344 = 3221225472u & asuint(asfloat(heap_ByteAddressBuffer(_313).Load<uint>((min(((_332 < _309) ? _330 : _332), 2147483584u) >> 2u) * 4 + 0)));
             bool _345 = 0u != ((asuint(_323.y) >> 22u) & 1u);
-            _364 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_223 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((_345 ? 1664u : 0u) | (_281 << 14u)) | (_345 ? 5u : 0u)), 134217727u)).x);
+            _364 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_223 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((_345 ? 1664u : 0u) | (rayIndex << 14u)) | (_345 ? 5u : 0u)), 134217727u)).x);
             precise float _372 = 0.5f + float((_364 >> 8u) & 255u);
             _374 = 0.5f + float(_364 & 255u);
             _375 = asuint(_374);
@@ -316,11 +286,11 @@ void comp_main()
                 _572 = _394;
                 _573 = _398;
                 _574 = _344;
-                _575 = _291;
+                _575 = 0u;
             }
             bool _576 = !_399;
             uint _581 = _576 ? asuint(mad(-0.0078125f, asfloat(_570), 1.0f)) : _570;
-            _292 = _576 ? _178 : _575;
+            uint _292 = _576 ? _178 : _575;
             float _582 = asfloat(_581);
             precise float _583 = (-0.0f) - _582;
             uint _586 = _576 ? asuint(mad(_583, _582, 1.0f)) : _571;
@@ -343,9 +313,6 @@ void comp_main()
             float3 site1_origin = float3(asfloat(_292), asfloat(_616), asfloat(_615));
             float3 site1_direction = float3(asfloat(_607), asfloat(_614), asfloat(_581));
             float site1_tmax = asfloat(_638);
-            bool site1_hit = false;
-            float site1_t = 0.0f;
-            bool site1_front = false;
             float site1_tmin = max(_687, 0.0f);
             if ((site1_tmin <= site1_tmax) && !isnan(_687) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
             {
@@ -355,56 +322,25 @@ void comp_main()
                 while (site1_q.Proceed())
                 {
                 }
-                site1_hit = site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                site1_t = site1_q.CommittedRayT();
-                site1_front = site1_q.CommittedTriangleFrontFace();
+                if (site1_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && !site1_q.CommittedTriangleFrontFace())
+                {
+                    ++backFaces;
+                    float distance = site1_q.CommittedRayT();
+                    farthest = distance > farthest ? distance : farthest;
+                }
             }
-            // v28 (committed triangle), v25 (t), v18 (hit kind, its value at E on a miss), v33 (count: 0).
-            _288 = _287;
-            _290 = site1_hit ? (site1_front ? 254u : 255u) : _289;
-            _3453 = site1_hit ? asuint(site1_t) : _638;
-            _3454 = site1_hit ? 1u : 0u;
-            _3455 = 0u;
-            _294 = _293;
-            uint _282 = _281 + 1u;
-            bool _3469 = 254u == _290;
-            bool _3472 = (0u == _3454) ? ((65535u > _3455) || _3469) : _3469;
-            uint _286 = _3472 ? _285 : (1u + _285);
-            uint _284 = _3472 ? _283 : asuint((((_3453 | _283) & 2147483647u) == 0u) ? asfloat(_3453 & _283) : max(asfloat(_3453), asfloat(_283)));
-            uint _280 = _279 + 1u;
-            if ((_282 == 8u) || (_280 >= 4096u))
-            {
-                _3725 = false;
-                _3743 = _284;
-                _3745 = _286;
+            // Seven back faces are required. After two misses or front
+            // faces no remaining ray can change the zero result.
+            if (rayIndex + 1u - backFaces >= 2u)
                 break;
-            }
-            else
-            {
-                _279 = _280;
-                _281 = _282;
-                _283 = _284;
-                _285 = _286;
-                _287 = _288;
-                _289 = _290;
-                _291 = _292;
-                _293 = _294;
-                continue;
-            }
         }
-        if (_3725)
-        {
-            return;
-        }
-        _3475 = _3743;
-        _3476 = _3745;
     }
     uint _3482 = (_103 * 8u) + 4u;
     uint _3487 = asuint(asfloat(table_lists.Load<uint>((min((((_59.y + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _3495 = asuint(asfloat(view_shifts.Load<uint>((min((min(_3487, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _3496 = _3482 + _3495;
     uint _3499 = min(_3487, NULL_SLOT);
-    heap_RWByteAddressBuffer(_3499).Store<uint>((min(((_3496 < _3495) ? _3482 : _3496), 2147483584u) >> 2u) * 4 + 0, (6.0f < float(_3476)) ? _3475 : 0u);
+    heap_RWByteAddressBuffer(_3499).Store<uint>((min(((_3496 < _3495) ? _3482 : _3496), 2147483584u) >> 2u) * 4 + 0, backFaces >= 7u ? asuint(farthest) : 0u);
 }
 
 [WaveSize(32)]

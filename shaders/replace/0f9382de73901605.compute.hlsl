@@ -4,9 +4,8 @@
 // shader-binning record lookup (site 1), then two walks with a facing body (sites 2 and 3).
 //
 // The layer's translation of the console program turned into HLSL with its walks left in (bindings as the translation
-// makes them, README "Bindings"; [WaveSize(32)] [numthreads(64, 1, 1)]: the console's wave of 64 as two host waves,
-// whose exchanges through group-shared words 1024 to 1026 and their barriers are the translation's), with these
-// changes, each marked where it is (`// site N`; offsets are the console listing's):
+// makes them, README "Bindings"). Each 32-lane wave counts matching bins independently.
+// SV_GroupIndex gives each ray its original index without a group-shared counter.
 // - site 1, the walk from E 0x868 to X 0x12f0: a host ray query of structure view 0 (t248, the view at +0x20 of the
 //   table at root parameter 1, 0f9382de73901605.compute.views), RAY_FLAG_CULL_BACK_FACING_TRIANGLES (the walk's
 //   cull multiplier 1 at 0xd90, with the instance's own facing flags), instance mask 0xda (0xc14), t min 0, and the ray
@@ -88,7 +87,6 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
 };
 
-groupshared uint _50[1027];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -101,16 +99,13 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
-void comp_main()
+#include "screen_probe_bins.hlsli"
+
+void comp_main(uint groupIndex)
 {
     uint4 _63 = asuint(_46_m0[2u]);
     uint _65 = gl_WorkGroupID.x + _63.x;
-    _50[1026u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _77;
-    InterlockedAdd(_50[1026u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _77);
-    uint _78 = WaveReadLaneFirst(_77);
-    uint _81 = (_78 + WaveGetLaneIndex()) % 64u;
+    uint _81 = groupIndex;
     uint4 _86 = asuint(_46_m0[1u]);
     uint _87 = _86.y;
     uint _90 = _86.x;
@@ -120,9 +115,7 @@ void comp_main()
     uint4 _96 = asuint(_46_m0[3u]);
     uint _97 = _96.x;
     uint _98 = _96.y;
-    uint _100 = _78 + WaveGetLaneIndex();
-    uint _101 = _100 & 63u;
-    uint _106 = 1024u + ((_100 >> 6u) << 1u);
+    uint _101 = groupIndex;
     uint _11312;
     uint _11313;
     uint _11314;
@@ -3331,92 +3324,13 @@ void comp_main()
     {
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min((_11316 ? ((_65 << 7u) + _81) : _81), 134217727u)] = float4(asfloat(_11312), asfloat(_11316 ? _11312 : _11313), asfloat(_11316 ? _11312 : _11314), asfloat(_11316 ? _11312 : _11315));
     }
-    uint _11344 = _106 + (_101 >> 5u);
-    _50[_11344] = WaveActiveBallot(true).x;
-    GroupMemoryBarrierWithGroupSync();
-    uint _11346 = _106 + 1u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _11353 = min((((_87 + 192u) >> 5u) << 2u), 2147483584u);
-    uint _11357;
-    uint _11354 = 0u;
-    uint _11356 = 1u;
-    bool _11358;
-    for (;;)
-    {
-        _11358 = 0u != _11356;
-        uint _11359 = WaveReadLaneFirst(_11312);
-        uint4 _11360 = WaveActiveBallot(_11358);
-        uint _11361 = _11360.x;
-        uint _11362 = _11360.y;
-        bool _11366 = _11361 != 0u;
-        bool _11368 = _11366 || (_11362 != 0u);
-        uint _11372 = WaveReadLaneAt(_11312, _11368 ? (_11366 ? firstbitlow(_11361) : (firstbitlow(_11362) + 32u)) : WaveGetLaneIndex());
-        _50[_11344] = uint(_11368);
-        GroupMemoryBarrierWithGroupSync();
-        uint _11375 = _50[_106];
-        uint _11376 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        _50[_11344] = _11368 ? _11372 : _11359;
-        GroupMemoryBarrierWithGroupSync();
-        uint _11377 = _50[_106];
-        uint _11378 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11382 = (_11375 != 0u) ? _11377 : ((_11376 != 0u) ? _11378 : _11377);
-        bool _11383 = _11382 == _11312;
-        bool _11385 = _11358 && (_11316 && _11383);
-        _50[_11344] = WaveActiveSum(uint(_11385));
-        GroupMemoryBarrierWithGroupSync();
-        uint _11388 = _50[_106];
-        uint _11389 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11390 = _11388 + _11389;
-        _50[_11344] = WaveActiveBallot(_11385).x;
-        GroupMemoryBarrierWithGroupSync();
-        uint _11400 = _50[_106];
-        uint _11401 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11403 = firstbitlow(_11401);
-        uint _11411 = (_101 < 32u) ? 0u : (_101 - 32u);
-        uint _11419 = _11385 ? (countbits((_11411 >= 32u) ? 4294967295u : ((1u << (_11411 & 31u)) - 1u)) + (_11385 ? countbits((_101 >= 32u) ? 4294967295u : ((1u << (_101 & 31u)) - 1u)) : 0u)) : 0u;
-        uint _11448;
-        if (_11358 ? (_11316 ? (_11383 ? (!(((_11400 != 0u) ? firstbitlow(_11400) : ((_11401 == 0u) ? _11403 : (_11403 + 32u))) == _11419)) : true) : true) : true)
-        {
-            _11448 = _11419;
-        }
-        else
-        {
-            uint _11425 = _11382 * 4u;
-            uint _11430 = asuint(asfloat(table_lists.Load<uint>((_11353 >> 2u) * 4 + 0)));
-            uint _11438 = asuint(asfloat(view_shifts.Load<uint>((min((min(_11430, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-            uint _11439 = _11425 + _11438;
-            uint _11447;
-            heap_RWByteAddressBuffer(min(_11430, NULL_SLOT)).InterlockedAdd((min(((_11439 < _11438) ? _11425 : _11439), 2147483584u) >> 2u) * 4 + 0, _11390, _11447);
-            _11448 = _11390;
-        }
-        _11357 = _11358 ? (1u ^ (_11358 ? uint(_11358 && _11383) : _11448)) : _11448;
-        _50[_11344] = WaveActiveBallot(0u != _11357).x;
-        GroupMemoryBarrierWithGroupSync();
-        uint _11456 = _50[_106];
-        uint _11457 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11355 = _11354 + 1u;
-        if (((countbits(_11456) + countbits(_11457)) != 0u) && (_11355 < 4096u))
-        {
-            _11354 = _11355;
-            _11356 = _11357;
-            continue;
-        }
-        else
-        {
-            break;
-        }
-    }
+    count_probe_hits(_87, _11312);
 }
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
-void main(SPIRV_Cross_Input stage_input)
+void main(SPIRV_Cross_Input stage_input, uint groupIndex : SV_GroupIndex)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    comp_main();
+    comp_main(groupIndex);
 }

@@ -1,6 +1,8 @@
 //! Lightweight opt-in submission/wait profiler (`DELPHINIUM_PROFILE=1`): prints a
 //! per-phase ms/frame and GPU-wait breakdown alongside each 5-second frame line
 //! with near-zero overhead when off.
+//! `DELPHINIUM_PROFILE=timings` retains GPU timestamps and omits per-draw
+//! pipeline statistics queries, which can distort timings under vkd3d.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +47,36 @@ pub(crate) const TBL_MADE: usize = 8;
 pub(crate) const TBL_CONST_AT: usize = 9;
 const TBL_COUNTERS: usize = 10;
 
-static ENABLED: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Timings,
+    Full,
+}
+
+fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    if value.and_then(|s| s.to_str()).is_some_and(|s| s.trim().eq_ignore_ascii_case("timings")) {
+        Mode::Timings
+    } else if crate::switch::value_on("DELPHINIUM_PROFILE", value) {
+        Mode::Full
+    } else {
+        Mode::Off
+    }
+}
+
+#[inline]
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var_os("DELPHINIUM_PROFILE").as_deref()))
+}
+
+#[test]
+fn timing_mode_preserves_profile_switch_words() {
+    assert_eq!(parse_mode(None), Mode::Off);
+    for (word, expected) in [("0 ", Mode::Off), ("on", Mode::Full), ("1", Mode::Full), (" Timings ", Mode::Timings)] {
+        assert_eq!(parse_mode(Some(word.as_ref())), expected);
+    }
+}
 static PHASE_NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static PHASE_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static TBL_COUNT: [AtomicU64; TBL_COUNTERS] = [const { AtomicU64::new(0) }; TBL_COUNTERS];
@@ -69,7 +100,12 @@ pub(crate) fn card_clock_add(us: [u64; 6]) {
 
 #[inline]
 pub(crate) fn on() -> bool {
-    *ENABLED.get_or_init(|| crate::switch::on("DELPHINIUM_PROFILE"))
+    mode() != Mode::Off
+}
+
+#[inline]
+pub(crate) fn pipeline_statistics() -> bool {
+    mode() == Mode::Full
 }
 
 #[inline]

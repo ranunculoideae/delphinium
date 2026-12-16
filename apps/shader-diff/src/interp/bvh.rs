@@ -130,6 +130,17 @@ pub fn node_test<E>(
     sort: bool,
     ray: &Ray,
 ) -> Result<[u32; 4], E> {
+    test_node(read, base, pointer, sort, ray, false)
+}
+
+fn test_node<E>(
+    read: &mut dyn FnMut(u64, &mut [u8]) -> Result<(), E>,
+    base: u64,
+    pointer: u64,
+    sort: bool,
+    ray: &Ray,
+    precise_edges: bool,
+) -> Result<[u32; 4], E> {
     let kind = (pointer & 7) as u32;
     if kind > 5 {
         // (an instance, a procedural primitive: as the lowering, a triangle miss)
@@ -146,7 +157,7 @@ pub fn node_test<E>(
     let dword = |byte: usize| u32::from_le_bytes(node[byte..byte + 4].try_into().expect("4 bytes"));
     let float = |byte: usize| f32::from_bits(dword(byte));
     if kind < 4 {
-        return Ok(triangle(&float, dword(TRIANGLE_IDS_AT), kind, ray).map(f32::to_bits));
+        return Ok(triangle(&float, dword(TRIANGLE_IDS_AT), kind, ray, precise_edges).map(f32::to_bits));
     }
     let coordinate = |n: usize| match kind {
         5 => float(BOXES_AT + 4 * n),
@@ -196,7 +207,7 @@ fn boxes(
 /// The watertight triangle test: the hit distance's numerator, the
 /// denominator and the numerators of I and J, or [`bvh::MISS`]. `float`
 /// reads a float of the node, `ids` its dword of vertex numbers.
-fn triangle(float: &dyn Fn(usize) -> f32, ids: u32, kind: u32, ray: &Ray) -> [f32; 4] {
+fn triangle(float: &dyn Fn(usize) -> f32, ids: u32, kind: u32, ray: &Ray, precise_edges: bool) -> [f32; 4] {
     let id = ids >> (8 * kind);
     let (i, j) = (id & 3, id >> 2 & 3);
     let first = 3u32.wrapping_sub(i).wrapping_sub(j) & 3;
@@ -235,6 +246,25 @@ fn triangle(float: &dyn Fn(usize) -> f32, ids: u32, kind: u32, ray: &Ray) -> [f3
     let (u, v, w) = (cx * by - cy * bx, ax * cy - ay * cx, bx * ay - by * ax);
     let any = |test: &dyn Fn(f32) -> bool| test(u) || test(v) || test(w);
     let inside = !(any(&|x| x < 0.0) && any(&|x| x > 0.0));
+    // Only reconsider hits on an edge in the f32 projection. Evaluate
+    // each oriented edge against the original ray without its rounded
+    // reciprocal. A true shared edge remains inclusive on both triangles.
+    if precise_edges && inside && [u, v, w].contains(&0.0) {
+        let [a, b, c] = [first, i, j].map(|n| {
+            let byte = 12 * (map >> (4 * n) & 15) as usize;
+            std::array::from_fn(|k| f64::from(float(byte + 4 * k)) - f64::from(ray.origin[k]))
+        });
+        let d = ray.direction.map(f64::from);
+        let edge = |a: [f64; 3], b: [f64; 3]| {
+            d[0] * (a[1] * b[2] - a[2] * b[1])
+                + d[1] * (a[2] * b[0] - a[0] * b[2])
+                + d[2] * (a[0] * b[1] - a[1] * b[0])
+        };
+        let edges = [edge(a, b), edge(b, c), edge(c, a)];
+        if edges.iter().all(|e| e.is_finite()) && edges.iter().any(|&e| e < 0.0) && edges.iter().any(|&e| e > 0.0) {
+            return bvh::MISS;
+        }
+    }
     let det = u + (v + w);
     let t = u * az + v * bz + w * cz;
     // (the distance is not negative; a denominator of 0 or a NaN is a miss)
@@ -312,12 +342,14 @@ impl super::Machine {
                 inverse: [r[7], r[8], r[9]],
             };
             mem.inner.ray(base.wrapping_add(node_offset(pointer)), &ray);
-            let out = node_test(
+            let precise_edges = mem.inner.precise_edges();
+            let out = test_node(
                 &mut |at, out| mem.read(at, out),
                 base,
                 pointer,
                 word1 & bvh::BOX_SORT != 0,
                 &ray,
+                precise_edges,
             )?;
             for (k, v) in out.into_iter().enumerate() {
                 w.set_vgpr(dst + k, lane, v);
@@ -410,6 +442,24 @@ mod tests {
         };
         assert_eq!(test(&pair(5.0), 0, true, &flat), MISS);
         assert_ne!(test(&pair(5.0), 0, true, &along_z(0.25, 0.25, 1.0)), MISS);
+    }
+
+    #[test]
+    fn edge_replay_separates_rounded_and_exact_hits() {
+        let vertices = [-3., -1., 4., -3., 1., 4., 3., 0., 4.];
+        let hit = |x: f32, z: f32, precise| {
+            let ray = Ray {
+                direction: [x, 0., z],
+                inverse: [x.recip(), f32::INFINITY, z.recip()],
+                ..along_z(0., 0., 10.)
+            };
+            triangle(&|byte| vertices[byte / 4], 9, 0, &ray, precise) != bvh::MISS
+        };
+        assert!(hit(-0.6, 0.8, false));
+        assert!(!hit(-0.6, 0.8, true));
+        assert!(hit(-0.75, 1., true));
+        assert!(hit((-0.6f32).next_up(), 0.8, true));
+        assert!(!hit((-0.6f32).next_down(), 0.8, true));
     }
 
     #[test]

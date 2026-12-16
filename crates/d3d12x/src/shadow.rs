@@ -43,6 +43,8 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
+mod delta;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -131,6 +133,8 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Only for large CPU-written objects. Held until the piece is queued.
+    previous: Option<Box<Mutex<Option<delta::Snapshot>>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1959,6 +1963,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            previous: None,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2186,6 +2191,12 @@ impl Shadow {
         shadow.owned = true;
         shadow.slab = slab;
         shadow.uploaded = Some(object);
+        static ENABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("DELPHINIUM_DELTA").as_deref() == Ok("1")
+        });
+        if (524288..=4194304).contains(&len) && *ENABLE {
+            shadow.previous = Some(Box::default());
+        }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3899,6 +3910,57 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, range: Option<(usize, usize)>
         return;
     };
     drop(made);
+    // The first upload at creation precedes publication of this shadow and
+    // leaves no baseline. Later updates must queue in comparison order.
+    let mut previous = shadow.previous.as_ref().map(|slot| slot.lock().unwrap());
+    if let Some(slot) = previous.as_deref_mut() {
+        let full = at == 0 && len == shadow.len && shadow.readback.is_none()
+            && shadow.uploaded.as_ref().is_some_and(|o| o.in_class());
+        if delta::Snapshot::prepare(slot, shadow.len as usize, full) {
+            thread_local! {
+                static TEMP: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let range = TEMP.with_borrow_mut(|bytes| {
+                // Keep initialized scratch space across differently sized uploads.
+                // read_title overwrites the active prefix or we clear it on failure.
+                if bytes.len() < len as usize {
+                    bytes.resize(len as usize, 0);
+                }
+                let bytes = &mut bytes[..len as usize];
+                let snapshot = slot.as_mut().unwrap();
+                let src = src_addr as *const u8;
+                let mut skip = 0;
+                let copied = !cfg!(feature = "diagnostics") && crate::safecopy::with_readable(src, bytes.len(), || {
+                    let Some(prefix) = snapshot.read_suffix(bytes, |at, dst| {
+                        crate::safecopy::copy_known(src.wrapping_add(at), dst.as_mut_ptr(), dst.len())
+                    }) else {
+                        return false;
+                    };
+                    skip = prefix;
+                    true
+                });
+                if !copied && !crate::host::read_title(src, bytes) {
+                    bytes.fill(0);
+                }
+                let range = snapshot.update_suffix(skip, &bytes[..bytes.len() - skip]);
+                if !range.is_empty() {
+                    // SAFETY: the piece was cut for the entire upload. Its
+                    // mapped prefix and our private scratch do not overlap.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes[range.clone()].as_ptr(), piece.data, range.len());
+                    }
+                }
+                skip + range.start..skip + range.end
+            });
+            crate::bufobj::sent(crate::bufobj::Sent::Close, range.len());
+            if range.is_empty() {
+                discard_piece(piece);
+            } else {
+                push_owned_send(piece, shadow, range.start as u64, range.len() as u64);
+            }
+            return;
+        }
+    }
     fill_upload(&piece, shadow, why, src_addr, len);
     push_owned_send(piece, shadow, at, len);
 }

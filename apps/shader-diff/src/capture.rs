@@ -7,12 +7,14 @@
 //! (`shaders::emit::bitcode`: LLVM 3.7, unabbreviated records, one function)
 //! and refuses any other. It changes only where the outputs go:
 //!
-//! * `storeVertexOutput`, `storePrimitiveOutput` and `emitIndices` each become
+//! * `storeVertexOutput`, `storePrimitiveOutput` and `emitIndices` each gain
 //!   one `rawBufferStore` of the same values into a structured UAV, element
 //!   the call's vertex or primitive index, at the slot's offset of the
 //!   output's element and column (the indices at theirs);
-//! * `setMeshOutputCounts` takes 0 and 0: nothing is drawn; the counts it was
-//!   given are stored in the dword after the indices, the vertices' in slot 0,
+//! * `emitIndices` sends only degenerate triangles to the rasterizer.
+//!   The buffer receives the original indices.
+//! * The counts given to `setMeshOutputCounts` are also stored in the
+//!   dword after the indices, the vertices' in slot 0,
 //!   the primitives' in slot 1;
 //! * the entry block begins with the UAV's handle: view heap slot `heap_slot`
 //!   plus the group id ([`capture`]), a structured UAV of the slot's stride;
@@ -71,6 +73,7 @@ const CONSTANTS: u64 = 11;
 const FUNCTION: u64 = 12;
 const SYMBOLS: u64 = 14;
 const METADATA: u64 = 15;
+const METADATA_ATTACHMENT: u64 = 16;
 const TYPES: u64 = 17;
 
 struct Bits<'a> {
@@ -493,6 +496,13 @@ fn rewrite(module: &mut Block, slot: u32, (outputs, heap_slot): (u32, u32)) -> R
     // The output calls (old ids).
     let callee = |id: u64| id.checked_sub(g).and_then(|k| m.funcs.get(k as usize)).map(|f| f.1.clone());
     let function = block_mut(&mut module.items, FUNCTION).ok_or("no function body")?;
+    // The emitter puts dx.precise attachments after the last instruction.
+    // Their indices count every instruction, including void calls and
+    // terminators. DECLAREBLOCKS (record 1) has no instruction ordinal.
+    let mut attachments = match function.items.last() {
+        Some(Item::Block(b)) if b.id == METADATA_ATTACHMENT => function.items.pop(),
+        _ => None,
+    };
     let mut calls = Vec::new();
     let mut old_id = old_base;
     for (r, item) in function.items.iter().enumerate() {
@@ -549,16 +559,33 @@ fn rewrite(module: &mut Block, slot: u32, (outputs, heap_slot): (u32, u32)) -> R
     let new_base = old_base + nf + nk;
     let h = new_base + 3;
 
-    // The function: each record's values renumbered, the output calls replaced.
+    // Renumber values and copy the outputs to the capture buffer.
     let function = block_mut(&mut module.items, FUNCTION).expect("read");
     let (mut old_id, mut new_id) = (old_base, new_base + 4);
     let mut out = Vec::with_capacity(function.items.len() + 4);
+    let mut ordinals = Vec::new();
     let mut calls = calls.iter().zip(&offsets).peekable();
     for (r, item) in std::mem::take(&mut function.items).into_iter().enumerate() {
         let Item::Record(code, mut ops) = item else { unreachable!("read") };
+        if attachments.is_some() && code != 1 {
+            ordinals.push(out.len().checked_sub(1).ok_or("missing block count")? as u64);
+        }
         let (values, result) = operands(&m, code, &ops)?;
         let rel = |a: u64| new_id - a;
+        for &i in &values {
+            ops[i] = if code == 16 { signed(new_id as i64 - map((old_id as i64 - unsigned(ops[i])) as u64) as i64) } else { new_id - map(old_id - ops[i]) };
+        }
+        if code == 19 {
+            ops[2] = map(ops[2]);
+        }
         if let Some((c, &offset)) = calls.next_if(|c| c.0.record == r) {
+            // Keep all output declarations live and write the complete
+            // position signature. Emit degenerate triangles so no pixels
+            // are shaded. Capture the original indices from Call below.
+            if c.opcode == EMIT_INDICES {
+                ops[6..9].fill(rel(c0));
+            }
+            out.push(Item::Record(code, ops));
             // A store of `values` (new ids) at element `index`.
             let store = |index: u64, values: &[u64]| {
                 let t = usize::from(!c.float);
@@ -573,19 +600,11 @@ fn rewrite(module: &mut Block, slot: u32, (outputs, heap_slot): (u32, u32)) -> R
             };
             let values: Vec<u64> = c.values.iter().map(|&a| map(a)).collect();
             if c.opcode == SET_COUNTS {
-                // The counts 0 (nothing drawn), and stored: vertices in slot 0, primitives in slot 1.
-                out.push(Item::Record(34, vec![ops[0], ops[1], ops[2], rel(map(old_id - ops[3])), rel(map(old_id - ops[4])), rel(c0), rel(c0)]));
                 out.extend([store(c0, &values[..1]), store(c1, &values[1..])]);
             } else {
                 out.push(store(map(c.index), &values));
             }
             continue;
-        }
-        for &i in &values {
-            ops[i] = if code == 16 { signed(new_id as i64 - map((old_id as i64 - unsigned(ops[i])) as u64) as i64) } else { new_id - map(old_id - ops[i]) };
-        }
-        if code == 19 {
-            ops[2] = map(ops[2]);
         }
         out.push(Item::Record(code, ops));
         if code == 1 {
@@ -601,12 +620,21 @@ fn rewrite(module: &mut Block, slot: u32, (outputs, heap_slot): (u32, u32)) -> R
             new_id += 1;
         }
     }
+    let shift = 2 + u64::from(props_md.is_none());
+    if let Some(Item::Block(ref mut block)) = attachments {
+        for item in &mut block.items {
+            let Item::Record(11, ops) = item else { return Err("unknown instruction attachment".into()) };
+            let [ordinal, _kind, node] = ops.as_mut_slice() else { return Err("unexpected attachment format".into()) };
+            *ordinal = *ordinals.get(*ordinal as usize).ok_or("attachment past last instruction")?;
+            *node = node.checked_add(shift).ok_or("attachment metadata overflow")?;
+        }
+    }
+    out.extend(attachments);
     function.items = out;
 
     // The metadata: values renumbered, then two (three without properties) first: the
     // flags' tag and the flags (and the properties), every other id that many on.
     let metadata = block_mut(&mut module.items, METADATA).expect("read");
-    let shift = 2 + u64::from(props_md.is_none());
     for item in &mut metadata.items {
         match item {
             Item::Record(2, ops) => ops[1] = map(ops[1]),
@@ -749,9 +777,33 @@ mod tests {
         assert_eq!(write(&read(bitcode).unwrap()), bitcode);
     }
 
+    #[test]
+    fn capture_keeps_instruction_attachments_on_the_same_operations() {
+        let (_, _, shader) = crate::diff::tests::mesh_program(128, 128, false);
+        let mut m = module(&shader.dxil);
+        let function = block_mut(&mut m.items, FUNCTION).unwrap();
+        let last = (function.items.len() - 2) as u64;
+        // The final ordinal moves past every added store. Metadata
+        // node IDs move independently of instruction ordinals.
+        function.items.push(Item::Block(Block {
+            id: METADATA_ATTACHMENT, width: 3,
+            items: vec![Item::Record(11, vec![0, 14, 3]), Item::Record(11, vec![last, 14, 3])],
+        }));
+        let nodes = |m: &Block| block(&m.items, METADATA).unwrap().items.iter()
+            .filter(|i| matches!(i, Item::Record(1..=3, _))).count() as u64;
+        let before = nodes(&m);
+        rewrite(&mut m, 64, (1, 5000)).unwrap();
+        let node = 3 + nodes(&m) - before;
+        let function = block(&m.items, FUNCTION).unwrap();
+        let records = &block(&function.items, METADATA_ATTACHMENT).unwrap().items;
+        let end = (function.items.len() - 3) as u64; // exclude the count and attachment records
+        assert!(end > last + 6);
+        assert_eq!(records, &[Item::Record(11, vec![4, 14, node]), Item::Record(11, vec![end, 14, node])]);
+    }
+
     /// The capture is the translation's instructions one for one: the handle's four first,
-    /// each output call a store of what it outputs, the counts 0 and the two counts stored
-    /// after it; every other the same.
+    /// followed by the original calls with degenerate triangle indices.
+    /// Every output has an extra store and the counts have two.
     #[test]
     fn a_capture_is_the_translation_but_where_its_outputs_go() {
         let (_, _, shader) = crate::diff::tests::mesh_program(128, 128, false);
@@ -760,7 +812,7 @@ mod tests {
         let prologue: Vec<String> = new.drain(1..5).collect();
         assert!(prologue[0].contains("dx.op.groupId.i32") && prologue[1].starts_with("2 %-4 ") && prologue[2].contains("createHandleFromHeap") && prologue[3].contains("annotateHandle"), "{prologue:#?}");
         assert!(prologue[1].contains(":4[10000]"), "the heap slot 5000: {}", prologue[1]);
-        assert_eq!(old.len() + 2, new.len());
+
         let mut new = new.iter();
         let mut replaced = [0; 4];
         for o in &old {
@@ -771,15 +823,21 @@ mod tests {
                 continue;
             };
             replaced[kind] += 1;
+            if kind == 2 {
+                assert!(n.contains("emitIndices"));
+                assert_eq!(n.split(' ').take(7).collect::<Vec<_>>(), o.split(' ').take(7).collect::<Vec<_>>());
+                assert!(n.ends_with(&" (7,[32]):4[0]".repeat(3)));
+            } else {
+                assert_eq!(o, n);
+            }
             let args: Vec<&str> = o.split(' ').skip(5).collect();
             // The index and the values the call outputs, stored.
             let stores: Vec<(&String, &str, &[&str])> = match kind {
                 3 => {
-                    assert!(n.contains("setMeshOutputCounts") && n.ends_with(" (7,[32]):4[0] (7,[32]):4[0]"), "{n}");
                     vec![(new.next().unwrap(), "(7,[32]):4[0]", &args[1..2]), (new.next().unwrap(), "(7,[32]):4[2]", &args[2..3])]
                 }
-                2 => vec![(n, args[1], &args[2..5])],
-                _ => vec![(n, args[5], &args[4..5])],
+                2 => vec![(new.next().unwrap(), args[1], &args[2..5])],
+                _ => vec![(new.next().unwrap(), args[5], &args[4..5])],
             };
             for (n, index, values) in stores {
                 assert!(n.contains("dx.op.rawBufferStore") && n.contains(" %-1 "), "{o} -> {n}");
@@ -788,6 +846,7 @@ mod tests {
                 assert_eq!(&stored[4..4 + values.len()], values, "{o} -> {n}");
             }
         }
+        assert!(new.next().is_none());
         assert!(replaced.iter().all(|&r| r > 0), "{replaced:?}");
     }
 }

@@ -25,7 +25,18 @@ pub static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
     match c.part(fourcc) {
-        Some(p) => super::signature(p.data).map_err(|e| e.to_string()),
+        Some(p) => {
+            let mut elements = super::signature(p.data).map_err(|e| e.to_string())?;
+            if fourcc == FourCC::OSG1 {
+                // signature() validates the table but leaves usage for
+                // the emitter. Read the emitted never-written mask here.
+                let base = crate::dxbc::u32_at(p.data, 4).map_err(|e| e.to_string())? as usize;
+                for (i, e) in elements.iter_mut().enumerate() {
+                    e.usage = (!p.data[base + i * 32 + 25] & e.mask()) >> e.col;
+                }
+            }
+            Ok(elements)
+        }
         None => Ok(Vec::new()),
     }
 }
@@ -105,6 +116,23 @@ impl Host {
             }
             Ok(Host { device })
         }
+    }
+
+    /// Whether stream output captures SV_ClipDistance and SV_CullDistance: not on
+    /// vkd3d-proton (a device that answers its `ID3D12DeviceExt`), whose dxil-spirv gives
+    /// the clip and cull builtins no transform feedback offset
+    /// (`emit_stage_output_variables`), so those dwords stay as they were.
+    pub fn streams_distances(&self) -> bool {
+        const ID3D12_DEVICE_EXT: windows::core::GUID = windows::core::GUID::from_u128(0x11ea7a1a_0f6a_49bf_b612_3e30f8e201dd);
+        let mut ext = std::ptr::null_mut();
+        // SAFETY: a plain query; what it hands out is released at once.
+        unsafe {
+            if self.device.query(&ID3D12_DEVICE_EXT, &mut ext).is_err() {
+                return true;
+            }
+            drop(windows::core::IUnknown::from_raw(ext));
+        }
+        false
     }
 
     /// The fewest and most lanes of the device's waves
@@ -352,16 +380,15 @@ impl Host {
         self.pipeline_streaming(root, vs, gs, ps, None)
     }
 
-    /// [`Self::pipeline_with`], the stream output only the `channels` given
-    /// (an element of the last stage's output signature and a column of its
-    /// register each), in that order.
+    /// [`Self::pipeline_with`], the stream output only the `elements` given
+    /// (of the last stage's output signature), in that order.
     pub fn pipeline_streaming(
         &self,
         root: &ID3D12RootSignature,
         vs: &[u8],
         gs: Option<&[u8]>,
         ps: Option<&[u8]>,
-        channels: Option<&[(usize, u8)]>,
+        elements: Option<&[usize]>,
     ) -> Result<ID3D12PipelineState, String> {
         let inputs = sig(vs, FourCC::ISG1)?;
         let names: Vec<CString> = inputs
@@ -385,22 +412,22 @@ impl Host {
         let outputs = ps.map_or(Ok(Vec::new()), |ps| sig(ps, FourCC::OSG1))?;
         let streamed = if ps.is_none() { sig(gs.unwrap_or(vs), FourCC::OSG1)? } else { Vec::new() };
         let streamed_names: Vec<CString> = streamed.iter().map(|e| CString::new(e.name.clone()).unwrap()).collect();
-        let whole: Vec<(usize, u8)> =
-            streamed.iter().enumerate().flat_map(|(k, e)| (e.col..e.col + e.cols).map(move |col| (k, col))).collect();
-        let entries: Vec<D3D12_SO_DECLARATION_ENTRY> = channels
-            .unwrap_or(&whole)
+        let all: Vec<usize> = (0..streamed.len()).collect();
+        // An entry an element, every column of it: vkd3d-proton streams an element whole at
+        // its first entry's offset (`dxil_output_remap`), so another form misplaces dwords there.
+        let entries: Vec<D3D12_SO_DECLARATION_ENTRY> = elements
+            .unwrap_or(&all)
             .iter()
-            .map(|&(k, col)| D3D12_SO_DECLARATION_ENTRY {
+            .map(|&k| D3D12_SO_DECLARATION_ENTRY {
                 Stream: 0,
                 SemanticName: PCSTR(streamed_names[k].as_ptr().cast()),
                 SemanticIndex: streamed[k].index,
-                // Counted from the element's first column.
-                StartComponent: col - streamed[k].col,
-                ComponentCount: 1,
+                StartComponent: 0,
+                ComponentCount: streamed[k].cols,
                 OutputSlot: 0,
             })
             .collect();
-        let stride = [4 * entries.len() as u32];
+        let stride = [4 * entries.iter().map(|e| u32::from(e.ComponentCount)).sum::<u32>()];
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the descriptor never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(root) },
@@ -441,11 +468,12 @@ impl Host {
             },
             ..Default::default()
         };
-        for rt in &mut desc.BlendState.RenderTarget {
-            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        }
+        // A four-channel target can have an RGB-only shader. Preserve
+        // the clear value of every unwritten component in test draws.
+        desc.BlendState.IndependentBlendEnable = true.into();
         for o in outputs.iter().filter(|o| o.kind == 16) {
             let n = o.row.unwrap_or(0) as usize;
+            desc.BlendState.RenderTarget[n].RenderTargetWriteMask |= o.usage << o.col;
             desc.RTVFormats[n] = target_format(o);
             desc.NumRenderTargets = desc.NumRenderTargets.max(n as u32 + 1);
         }

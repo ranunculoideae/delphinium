@@ -281,7 +281,6 @@ void comp_main()
                 if (_554)
                 {
                     heap_RWTexture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_306 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_316, _317)] = 0.0f.xxxx;
-                    uint _569 = WaveGetLaneIndex() & 31u;
                     bool _67439;
                     bool _67469;
                     if ((_297 & 128u) == 0u)
@@ -310,15 +309,9 @@ void comp_main()
                         float _637 = (_298 && (_299 && ((1u == (3u & _603)) || ((2u == (7u & _603)) || (1u == (1u & (_603 >> 6u))))))) ? _636 : _625;
                         uint _638 = asuint(_637);
                         uint _662;
-                        if ((((_297 >> _569) & 1u) != 0u) && (((((WaveGetLaneIndex() < 32u) ? 128u : 0u) >> _569) & 1u) != 0u))
-                        {
-                            precise float _655 = _599 - heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_137 + 1440u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_551, _552), 0u)).x;
-                            _662 = (_298 && (_299 && (9.9999997473787516355514526367188e-06f > abs(_655)))) ? 4294967295u : 0u;
-                        }
-                        else
-                        {
-                            _662 = 0u;
-                        }
+                        // The enclosing scalar branch already tests tile flag 128.
+                        precise float _655 = _599 - heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_137 + 1440u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_551, _552), 0u)).x;
+                        _662 = (_298 && (_299 && (9.9999997473787516355514526367188e-06f > abs(_655)))) ? 4294967295u : 0u;
                         uint _684 = ((7u & (6u + _363)) << 3u) + 114832u;
                         uint _685 = ((7u & (1u + _363)) << 3u) + 114832u;
                         uint _686 = ((7u & (4294967295u + _363)) << 3u) + 114832u;

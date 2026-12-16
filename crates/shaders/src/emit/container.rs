@@ -1,6 +1,6 @@
 //! The PC container around emitted DXIL: feature flags (`SFI0`), the
 //! signatures (`ISG1`, `OSG1`), pipeline state validation (`PSV0`) and the
-//! program (`DXIL`), laid out as validator version 1.6 lays them out, plus
+//! program (`DXIL`), laid out as validator versions 1.6 and 1.7 expect, plus
 //! the container hash that D3D12 checks (`container/hash.rs`).
 
 mod hash;
@@ -87,6 +87,10 @@ impl SigElement {
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+    versioned_signature(elements, input, false)
+}
+
+pub fn versioned_signature(elements: &[SigElement], input: bool, v17: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
@@ -94,14 +98,17 @@ pub fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
     // the rows sorted by register (unallocated last), then by name offset
-    // (element order, not column).
+    // (element order, not column). Validator 1.7 shares all identical names
+    // and pads the signature chunk to a whole number of dwords.
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
     for (i, e) in elements.iter().enumerate() {
-        let shared = (e.kind != 0)
-            .then(|| (0..i).find(|&j| elements[j].kind == e.kind))
-            .flatten();
+        let shared = if v17 {
+            (0..i).find(|&j| elements[j].name == e.name)
+        } else {
+            (0..i).find(|&j| e.kind != 0 && elements[j].kind == e.kind)
+        };
         match shared {
             Some(j) => offsets.push(offsets[j]),
             None => {
@@ -133,6 +140,9 @@ pub fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     for name in names {
         out.extend(name.as_bytes());
         out.push(0);
+    }
+    if v17 {
+        out.resize(out.len().next_multiple_of(4), 0);
     }
     out
 }
@@ -368,6 +378,21 @@ pub fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validator_17_shares_semantic_names_and_pads_signatures() {
+        let tex = |index| SigElement {
+            name: "TEXCOORD".into(), index, kind: 0, comp: 9, interp: 2,
+            row: Some(index), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let rows = [tex(0), tex(1)];
+        let old = signature(&rows, true);
+        let new = versioned_signature(&rows, true, true);
+        assert_eq!(&old[72..], b"TEXCOORD\0TEXCOORD\0");
+        assert_eq!(&new[72..], b"TEXCOORD\0\0\0\0");
+        assert_eq!(&new[12..16], &new[44..48]);
+        assert_ne!(&old[12..16], &old[44..48]);
+    }
 
     /// Original reference implementation (dynamic `sin()` + `Vec` allocations).
     fn hash_reference(data: &[u8]) -> [u8; 16] {

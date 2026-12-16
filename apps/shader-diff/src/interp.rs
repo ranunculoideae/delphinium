@@ -165,7 +165,7 @@ pub trait Memory {
     fn storing(&mut self, _lane: Option<u64>) {}
 
     /// The reads that follow are the plain buffer loads of the lane numbered `lane` in
-    /// the dispatch (`None`: of no lane, from then on).
+    /// the dispatch, or a buffer atomic's read and write (`None`: of no lane, from then on).
     fn loading(&mut self, _lane: Option<u64>) {}
 
     /// The waves that run next are of the group numbered `group` (a number no other group
@@ -177,11 +177,24 @@ pub trait Memory {
     /// a buffer access's descriptor (`None`: of none, from then on).
     fn based(&mut self, _base: Option<u64>) {}
 
+    /// Seed scratch VGPRs before compute thread IDs are assigned. Each register
+    /// occupies 64 consecutive lane slots, including in wave32.
+    fn initialize_vgprs(&self, _regs: &mut [u32]) {}
+
     /// Each byte of a group's LDS as the group starts: what a program reads
     /// there before a lane writes it is not said (the hardware's is what an
     /// earlier group left). The default is 0.
     fn lds_fill(&self) -> u8 {
         0
+    }
+
+    /// Initial contents for a compute group, including nonuniform probes.
+    fn initialize_lds(&self, bytes: &mut [u8]) { bytes.fill(self.lds_fill()); }
+
+    /// Reads are stable between writes, the budget is fixed, and callbacks
+    /// for repeated steps may be omitted on a proven nonterminating wave.
+    fn can_skip_cycles(&self) -> bool {
+        false
     }
 
     /// Wave instructions a dispatch may run before [`Error::Budget`].
@@ -231,12 +244,43 @@ pub trait Memory {
         None
     }
 
+    /// With [`Memory::nudge`], a 32-bit sine's or cosine's result moved a unit, not 2^-22:
+    /// the card's is a unit or two off the exact one, where 2^-22 is four units at its value,
+    /// and what a unit moves four may not (55d0d745 PS_VehicleLivery's cosine near 1, taken
+    /// in two sums of products). The default is no.
+    fn nudge_fine(&self) -> bool {
+        false
+    }
+
+    /// Round a reciprocal at a midpoint after keeping two extra fraction bits.
+    /// A negative direction takes the smaller magnitude, a positive the larger.
+    fn reciprocal_ties(&self) -> i32 {
+        0
+    }
+
+    /// Round reciprocal square roots with three extra bits before
+    /// rounding to f32. Only used in a separate mesh export replay.
+    fn rsq_midpoint(&self) -> bool {
+        false
+    }
+
+    /// Pixel normalization sites to replay with the other nearest
+    /// float when the reciprocal square root is close to a midpoint.
+    fn rsq_sites(&self) -> &'static [usize] {
+        &[]
+    }
+
     /// Whether each fused 32-bit multiply-add (`v_fma_f32`, `v_fmac_f32`,
     /// their constant and legacy forms) is taken as a product, rounded, and
     /// then a sum: not the console's result, but what a host makes of the
     /// translation's `FMad` when it does not fuse it. The default is no.
     fn unfused(&self) -> bool {
         false
+    }
+
+    /// Offsets of f32 multiply-adds to split in a mixed fusion replay.
+    fn split_sites(&self) -> &'static [usize] {
+        &[]
     }
 
     /// Whether the legacy products (`v_mul_legacy_f32`, `v_fma_legacy_f32`,
@@ -270,7 +314,8 @@ pub trait Memory {
     /// result (to nearest even), but the host's; and an f16 NaN made of a
     /// NaN of another type is the default NaN's of the other sign
     /// ([`nan_result`]): the host's conversion makes the NaN it will, so the
-    /// halves this moves take any. The default is no.
+    /// halves this moves take any. CompressLQ packs the bits and keeps
+    /// the converted NaN instead. The default is no.
     fn narrowed(&self) -> bool {
         false
     }
@@ -302,6 +347,17 @@ pub trait Memory {
         false
     }
 
+    /// Truncate implicit and bias-adjusted 2D samples to half in a separate replay.
+    fn sample_rtz(&mut self) -> bool {
+        false
+    }
+
+    /// In a diagnostic replay of a 2D LOD query with stale quad
+    /// coordinates, use the lane's own row and column for differences.
+    fn fine_lod(&mut self) -> bool {
+        false
+    }
+
     /// The channels (x, y, z, w of the image's format, filtered, before
     /// `DST_SEL`) of each lane of `s`, an `image_sample` with implicit
     /// derivatives (or an `image_sample_lz`'s, derivatives 0; or with
@@ -326,6 +382,9 @@ pub trait Memory {
     /// goes on to the one at `to`. For memory that tells what of the program a run took.
     fn step(&mut self, _from: u32, _to: u32, _on: bool) {}
 
+    /// Recheck rounded-zero triangle edges in a separate reference replay.
+    fn precise_edges(&self) -> bool { false }
+
     /// A lane's ray-tracing node test of the node at `node` (an address),
     /// before it runs. For memory that tells apart the rays a walk traces.
     fn ray(&mut self, _node: u64, _ray: &bvh::Ray) {}
@@ -340,6 +399,8 @@ pub trait Memory {
 /// ([`Ranges::map_image`]): the simple [`Memory`] every test uses.
 #[derive(Default, Debug, Clone)]
 pub struct Ranges {
+    #[cfg(test)]
+    narrowed: bool,
     /// By start address, in order, each shared ([`Ranges::share`]) until written.
     ranges: Vec<(u64, Arc<Vec<u8>>)>,
     images: BTreeMap<u64, image::CpuImage>,
@@ -387,6 +448,12 @@ impl Ranges {
 }
 
 impl Memory for Ranges {
+    #[cfg(test)]
+    fn narrowed(&self) -> bool {
+        self.narrowed
+    }
+
+
     fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), Fault> {
         let len = out.len();
         let (k, at) = self.find(addr, len).ok_or(Fault { addr, len, write: false })?;
@@ -497,6 +564,25 @@ pub const DEFAULT_MODE: u32 = 0xC0 | 1 << 8;
 /// interleaved only at `s_barrier`) on the program's patched code
 /// ([`NativeProgram::patched_code`]).
 pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
+    compute::<false>(d, mem, false, &[])
+}
+
+/// Replay two single-wave groups sharing global memory. Each pause
+/// specifies a byte offset and whether group 1 resumes first. The first
+/// visit suspends the wave with its own registers and LDS intact.
+/// A group that bypasses the pause can finish before the other starts.
+pub fn run_pair(
+    d: &Dispatch, mem: &mut dyn Memory, start_backwards: bool, pauses: &[(usize, bool)],
+) -> Result<Stats, Error> {
+    if d.groups != [2, 1, 1] || mem.only().is_some() || !matches!(mem.order(), Order::Forward) {
+        return Err(Error::Unsupported { offset: 0, what: "pair replay requires two forward X groups".into() });
+    }
+    compute::<true>(d, mem, start_backwards, pauses)
+}
+
+fn compute<const PAIR: bool>(
+    d: &Dispatch, mem: &mut dyn Memory, start_backwards: bool, pauses: &[(usize, bool)],
+) -> Result<Stats, Error> {
     let StageIo::Cs(io) = d.program.io else {
         return Err(Error::Unsupported { offset: 0, what: "a program that is not a compute program".into() });
     };
@@ -510,11 +596,7 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
     if io.rsrc2 >> 6 & 1 != 0 {
         return Err(Error::Unsupported { offset: 0, what: "a trap handler (TRAP_PRESENT)".into() });
     }
-    let mut m = Machine::new(d.program.patched_code(), d.program.wave64, false)?;
-    m.modes(d.program, mem);
-    NARROWED.set(mem.narrowed());
-    STEPPED.set(mem.stepped());
-    PICKED.set(mem.picked());
+    let m = Machine::new(d.program, mem)?;
     let mut mem = Mem { inner: mem, code: &m.code };
     let threads = io.threads;
     let total = threads.iter().map(|&t| t as usize).product::<usize>();
@@ -527,6 +609,12 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
     let (ids, info) = io.system_sgprs();
     let tid_vgprs = io.thread_id_vgprs();
     let lds_bytes = io.lds_bytes() as usize;
+    // A pause must never strand another wave at a barrier.
+    if PAIR && waves != 1 {
+        return Err(Error::Unsupported { offset: 0, what: "pair replay requires one wave per group".into() });
+    }
+    let mut pending = Vec::new();
+    let pause = pauses.first().map_or(usize::MAX, |p| p.0);
     let order = mem.inner.order();
     let ordered = |i: u32, n: u32| match order {
         Order::Forward => i,
@@ -538,7 +626,7 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
         for gy in 0..d.groups[1] {
             let gy = ordered(gy, d.groups[1]);
             for gx in 0..d.groups[0] {
-                let gx = ordered(gx, d.groups[0]);
+                let gx = if PAIR && start_backwards { 1 - gx } else { ordered(gx, d.groups[0]) };
                 let groups_before = (u64::from(gz) * u64::from(d.groups[1]) + u64::from(gy)) * u64::from(d.groups[0]) + u64::from(gx);
                 if mem.inner.only().is_some_and(|g| g != groups_before) {
                     continue;
@@ -546,6 +634,7 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
                 let mut group: Vec<Wave> = (0..waves)
                     .map(|wi| {
                         let mut w = Wave::new(lanes);
+                        mem.inner.initialize_vgprs(&mut w.v);
                         w.first_lane = (groups_before * waves as u64 + wi as u64) * 64;
                         for (i, &s) in d.user_sgprs.iter().enumerate() {
                             w.s[i] = s;
@@ -576,44 +665,74 @@ pub fn run_compute(d: &Dispatch, mem: &mut dyn Memory) -> Result<Stats, Error> {
                     })
                     .collect();
                 stats.waves += waves as u64;
-                let mut lds = vec![mem.inner.lds_fill(); lds_bytes];
+                let mut lds = vec![0; lds_bytes];
+                mem.inner.initialize_lds(&mut lds);
                 match order {
                     Order::Rotated if !group.is_empty() => group.rotate_left(1),
                     Order::Reversed => group.reverse(),
                     _ => {}
                 }
                 let mut barriers = 0;
-                loop {
-                    mem.inner.phase(groups_before, barriers);
-                    barriers += 1;
-                    for w in group.iter_mut() {
-                        while w.state == State::Ready {
-                            stats.instructions += 1;
-                            if stats.instructions > mem.inner.budget() {
-                                return Err(m.runaway(w, &mut lds, &mut mem));
-                            }
-                            let pc = w.pc as u32;
-                            m.step(w, &mut lds, &mut mem)?;
-                            if !(w.ran.sent.is_empty() && w.ran.exports.is_empty()) {
-                                let what = "a message or an export of a compute program".into();
-                                return Err(Error::Unsupported { offset: pc, what });
-                            }
-                        }
-                    }
-                    if group.iter().all(|w| w.state == State::Done) {
-                        break;
-                    }
-                    // Every wave left is at the barrier.
-                    for w in group.iter_mut() {
-                        if w.state == State::Barrier {
-                            w.state = State::Ready;
-                        }
-                    }
+                advance::<PAIR>(&m, &mut mem, &mut stats, groups_before, &mut barriers, &mut group, &mut lds, pause)?;
+                if PAIR && group[0].state != State::Done {
+                    pending.push((groups_before, barriers, group, lds));
                 }
             }
         }
     }
+    let mut backwards = start_backwards;
+    for (i, &(_, resume_backwards)) in pauses.iter().enumerate() {
+        if backwards != resume_backwards {
+            pending.reverse();
+            backwards = resume_backwards;
+        }
+        let next = pauses.get(i + 1).map_or(usize::MAX, |p| p.0);
+        for (id, barriers, group, lds) in &mut pending {
+            if group[0].state != State::Done {
+                advance::<true>(&m, &mut mem, &mut stats, *id, barriers, group, lds, next)?;
+            }
+        }
+    }
     m.finish(Ok(stats))
+}
+
+fn advance<const PAUSE: bool>(
+    m: &Machine, mem: &mut Mem<'_>, stats: &mut Stats, groups_before: u64,
+    barriers: &mut u32, group: &mut [Wave], lds: &mut [u8], pause: usize,
+) -> Result<(), Error> {
+    loop {
+        mem.inner.phase(groups_before, *barriers);
+        *barriers += 1;
+        for w in group.iter_mut() {
+            while w.state == State::Ready {
+                if PAUSE && w.pc == pause {
+                    // This phase resumes at the same instruction.
+                    *barriers -= 1;
+                    return Ok(());
+                }
+                stats.instructions += 1;
+                if stats.instructions > mem.inner.budget() {
+                    return Err(m.runaway(w, lds, mem));
+                }
+                let pc = w.pc as u32;
+                m.step(w, lds, mem)?;
+                if !(w.ran.sent.is_empty() && w.ran.exports.is_empty()) {
+                    let what = "a message or an export of a compute program".into();
+                    return Err(Error::Unsupported { offset: pc, what });
+                }
+            }
+        }
+        if group.iter().all(|w| w.state == State::Done) {
+            break;
+        }
+        // Every wave left is at the barrier.
+        for w in group.iter_mut() {
+            if w.state == State::Barrier {
+                w.state = State::Ready;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The registers a wave starts with ([`run_wave`]); the others are 0.
@@ -676,15 +795,19 @@ pub fn halved(i: &Instruction, wave64: bool) -> bool {
 /// Whether `program` narrows an f32 to an f16 anywhere the translation does
 /// it with the host's conversion, toward zero ([`Memory::narrowed`]): the
 /// conversions to f16, the f16 sine and cosine, the mixed-precision
-/// multiply-adds, and d16 reads.
+/// multiply-adds, d16 buffer reads, 1D d16 image loads and 2D
+/// level-zero d16 samples. For the latter two
+/// the host can keep the translation's explicit f32-to-half conversion.
 pub fn narrows(program: &NativeProgram) -> bool {
-    gfx10::decode(&program.patched_code()).is_ok_and(|insts| {
-        insts.iter().any(|i| {
-            i.name().is_some_and(|n| {
-                matches!(n, "v_cvt_f16_f32" | "v_cvt_f16_u16" | "v_cvt_f16_i16" | "v_sin_f16" | "v_cos_f16" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16")
-                    || n.contains("format_d16")
-            }) || matches!(i.fields(program.wave64), Fields::Image { d16: true, .. })
-        })
+    gfx10::decode(&program.patched_code()).is_ok_and(|insts| insts.iter().any(|i| narrows_at(i, program.wave64)))
+}
+
+pub(crate) fn narrows_at(i: &Instruction, wave64: bool) -> bool {
+    i.name().is_some_and(|n| {
+        matches!(n, "v_cvt_f16_f32" | "v_cvt_f16_u16" | "v_cvt_f16_i16" | "v_sin_f16" | "v_cos_f16" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16")
+            || n.contains("format_d16")
+            || n == "image_load" && matches!(i.fields(wave64), Fields::Image { dim: 0, d16: true, .. })
+            || n == "image_sample_lz" && matches!(i.fields(wave64), Fields::Image { dim: 1, d16: true, .. })
     })
 }
 
@@ -704,23 +827,30 @@ pub fn nudged_site(name: &str) -> bool {
 }
 
 /// The code offsets of `program`'s products a host's compiler may regroup ([`Memory::regroup`]):
-/// plain 32-bit products (`v_mul_f32`, and the legacy ones the translation takes plain) of
-/// three factors or more, as products of products, that share a factor with another such
-/// chain neither holds. AMD's compiler takes `s × (t × x)` and `s × (t × y)` as
+/// 32-bit products (`v_mul_f32`, `v_mul_legacy_f32`: a normal result's factors are finite
+/// and not zero, where the legacy rule is not met) of three factors or more, as products of
+/// products, that share a factor with another such chain neither holds. AMD's compiler takes `s × (t × x)` and `s × (t × y)` as
 /// `(s × t) × x` and `(s × t) × y` whatever the DXIL says (no fast-math flags, `precise`), a
-/// unit off either way (`a1f08b8b` PS_BrightPass, a colour's three channels scaled alike).
+/// unit off either way (`a1f08b8b` PS_BrightPass, a colour's three channels scaled alike;
+/// `f5211894` PS_TexturedForward's, of legacy products the translation tests for zero).
+/// And the sums of a constant and a multiply-add of a constant addend, which it takes as one
+/// multiply-add of the two constants' sum, `fma(x, c1, c2) + c3` as `fma(x, c1, c2 + c3)`
+/// (`6d2d9e5e` PS_DeferredTextured_AlphaClip's dither, a unit and a half off).
 pub fn regroupable(program: &NativeProgram) -> Vec<usize> {
+    REGROUP_PRODUCTS.offsets(program)
+}
+
+fn find_regroupable(program: &NativeProgram) -> Vec<usize> {
     use shaders::ir::{Reg, Value};
     use std::collections::HashMap;
     let Ok(p) = shaders::ir::build(&program.patched_code(), program.wave64, program.vgprs) else {
         return Vec::new();
     };
-    let plain = shaders::emit::plain_products(program);
     // Each product's result: where it is and its two factors (values, or constants by their code).
     let mut products: HashMap<Value, (usize, [Result<Value, u64>; 2])> = HashMap::new();
     for i in p.blocks.iter().flat_map(|b| &b.insts) {
         let Fields::Valu(v) = &i.fields else { continue };
-        let product = i.name() == "v_mul_f32" || i.name() == "v_mul_legacy_f32" && plain.binary_search(&i.machine.offset).is_ok();
+        let product = matches!(i.name(), "v_mul_f32" | "v_mul_legacy_f32");
         let Some(Operand::Vector { reg, .. }) = v.dst.filter(|_| product && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none()) else { continue };
         let factor = |o: &Operand| match *o {
             Operand::Vector { reg, .. } => i.read(Reg::V(reg)).ok_or(0),
@@ -757,9 +887,101 @@ pub fn regroupable(program: &NativeProgram) -> Vec<usize> {
         a.3.binary_search(&b.1).is_err() && b.3.binary_search(&a.1).is_err() && a.2.iter().any(|f| b.2.binary_search(f).is_ok())
     };
     let mut at: Vec<usize> = chains.iter().filter(|a| chains.iter().any(|b| shares(a, b))).map(|a| a.0).collect();
+    // Whether operand `o` of `i` is a constant, or of constants only.
+    let writers: HashMap<Value, &shaders::ir::Inst> = p.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.writes.iter().map(move |w| (w.1, i))).collect();
+    fn constant(writers: &HashMap<Value, &shaders::ir::Inst>, i: &shaders::ir::Inst, o: &Operand) -> bool {
+        let v = match *o {
+            Operand::Const(_) | Operand::Literal(_) => return true,
+            Operand::Vector { reg, .. } => i.read(Reg::V(reg)),
+            Operand::Scalar { code, .. } => i.read(Reg::S(code)),
+            _ => None,
+        };
+        v.and_then(|v| writers.get(&v)).is_some_and(|w| match &w.fields {
+            Fields::Valu(f) if f.sdwa.is_none() && f.dpp.is_none() && matches!(w.name(), "v_mov_b32" | "v_bfi_b32" | "v_fma_f32" | "v_mul_f32" | "v_add_f32") => f.src.iter().all(|s| constant(writers, w, s)),
+            Fields::Sop { src, imm: None, .. } if w.name() == "s_mov_b32" => src.iter().all(|s| constant(writers, w, s)),
+            _ => false,
+        })
+    }
+    // Whether operand `o` of `i` is a multiply-add's of a constant addend, unclamped.
+    let folds = |i: &shaders::ir::Inst, o: &Operand| {
+        let Operand::Vector { reg, .. } = *o else { return false };
+        i.read(Reg::V(reg)).and_then(|v| writers.get(&v)).is_some_and(|w| match &w.fields {
+            Fields::Valu(f) if !f.clamp && f.omod == 0 && f.sdwa.is_none() && f.dpp.is_none() => match w.name() {
+                "v_fma_f32" | "v_mad_f32" => f.src.get(2).is_some_and(|c| constant(&writers, w, c)),
+                "v_fmaak_f32" | "v_madak_f32" => true,
+                _ => false,
+            },
+            _ => false,
+        })
+    };
+    for i in p.blocks.iter().flat_map(|b| &b.insts) {
+        if let Fields::Valu(v) = &i.fields
+            && matches!(i.name(), "v_add_f32" | "v_sub_f32" | "v_subrev_f32")
+            && v.omod == 0
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
+            && let [a, b] = &v.src[..]
+            && (constant(&writers, i, a) && folds(i, b) || constant(&writers, i, b) && folds(i, a))
+        {
+            at.push(i.machine.offset);
+        }
+    }
     at.sort_unstable();
     at.dedup();
     at
+}
+
+// A single reciprocal site may see many inputs in a loop. Moving all of
+// them together can cancel out at the final blend. Keep the two extra bits
+// only to decide which quotients are near a midpoint. At most 5/8 ulp
+// separates either candidate from the exact reciprocal.
+fn reciprocal_tie(x: f32, r: f32, direction: i32) -> f32 {
+    if !x.is_normal() || !r.is_normal() {
+        return r;
+    }
+    let next = f32::from_bits(r.to_bits().wrapping_add_signed(direction));
+    if !next.is_normal() {
+        return r;
+    }
+    let step = f64::from(next) - f64::from(r);
+    let offset = (1. / f64::from(x) - f64::from(r)) / step;
+    if (offset * 4.).round() == 2. { next } else { r }
+}
+
+// A diagnostic double rounding. Only an odd significand within
+// 1/16 ulp of a midpoint can change, and only to its even neighbour.
+fn rsq_midpoint(x: f32, r: f32) -> f32 {
+    if r.to_bits() & 1 == 0 { return r; }
+    rsq_neighbor(x, r)
+}
+
+// Both significand parities occur in the pixel probes. Keep the
+// midpoint window of the mesh diagnostic without its even tie rule.
+fn rsq_neighbor(x: f32, r: f32) -> f32 {
+    if x <= 0. || !x.is_normal() || !r.is_normal() {
+        return r;
+    }
+    let exact = 1. / f64::from(x).sqrt();
+    let next = f32::from_bits(r.to_bits().wrapping_add_signed(if exact < f64::from(r) { -1 } else { 1 }));
+    let offset = (exact - f64::from(r)) / (f64::from(next) - f64::from(r));
+    if (offset * 8.).round_ties_even() == 4. { next } else { r }
+}
+
+// An integer remainder sequence scales the reciprocal by 2^32 - 512,
+// truncates, then corrects the underestimate using the high product.
+// A synthetic upward step can make the product exceed 2^32. The
+// unsigned residual then wraps and turns a remainder into a bad index.
+// Recognize the in-place e32 multiply and conversion on the same VGPR.
+fn overshoots_division(code: &[u8], pc: usize, divisor: f32, candidate: f32) -> bool {
+    let Some(bytes) = code.get(pc..pc + 16) else { return false };
+    let [reg, 0x57, dst, 0x7e, 0xff, src, mul, 0x0e, 0xfe, 0xff, 0x7f, 0x4f, arg, 0x0f, cvt, 0x7e] = *bytes else {
+        return false;
+    };
+    if reg >= 128 || dst != 2 * reg || src != dst || mul != dst || arg != reg || cvt != dst {
+        return false;
+    }
+    let estimate = (candidate * f32::from_bits(0x4f7ffffe)) as u32;
+    f64::from(estimate) * f64::from(divisor) > 4294967296.0
 }
 
 /// Whether [`approximate`] opcode `op` (its type cut) gives `r` from `x` as the
@@ -823,11 +1045,21 @@ pub fn run_wave(program: &NativeProgram, start: &Start, lds: &mut [u8], mem: &mu
 /// `starts`, to their end, sharing `lds`: one after another up to each `s_barrier`, in
 /// [`Memory::order`]; what each left, in the order of `starts`.
 pub fn run_group(program: &NativeProgram, starts: &[Start], lds: &mut [u8], mem: &mut dyn Memory) -> Result<Vec<Ran>, Error> {
-    let mut m = Machine::new(program.patched_code(), program.wave64, false)?;
-    m.modes(program, mem);
-    NARROWED.set(mem.narrowed());
-    STEPPED.set(mem.stepped());
-    PICKED.set(mem.picked());
+    let m = Machine::new(program, mem)?;
+    execute_group(&m, starts, lds, mem)
+}
+
+/// A draw uses the same code and arithmetic choices across its independent waves.
+/// Share decoded operations within this replay, keeping all lane state per wave.
+pub(crate) fn draw_waves(program: &NativeProgram, mem: &mut dyn Memory) -> Result<impl FnMut(&Start) -> Result<Ran, Error>, Error> {
+    let m = Machine::new(program, mem)?;
+    Ok(move |start: &Start| {
+        m.cut.set(None);
+        execute_group(&m, std::slice::from_ref(start), &mut [], mem).map(|mut r| r.remove(0))
+    })
+}
+
+fn execute_group(m: &Machine, starts: &[Start], lds: &mut [u8], mem: &mut dyn Memory) -> Result<Vec<Ran>, Error> {
     let mut mem = Mem { inner: mem, code: &m.code };
     let mut waves: Vec<Wave> = starts
         .iter()
@@ -864,6 +1096,10 @@ pub fn run_group(program: &NativeProgram, starts: &[Start], lds: &mut [u8], mem:
         for &k in &order {
             let w = &mut waves[k];
             while w.state == State::Ready {
+                if steps != 0 && steps % 65536 == 0 && mem.inner.can_skip_cycles() {
+                    m.check_cycle(w, lds, &mut mem, &mut steps)?;
+                    if w.state != State::Ready { break; }
+                }
                 steps += 1;
                 if steps > mem.inner.budget() {
                     return Err(m.runaway(w, lds, &mut mem));
@@ -887,26 +1123,7 @@ pub fn run_group(program: &NativeProgram, starts: &[Start], lds: &mut [u8], mem:
 pub fn unmodelled(inst: &Instruction, wave64: bool) -> Option<String> {
     let code: Vec<u8> = inst.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let one = Instruction { offset: 0, ..inst.clone() };
-    let m = Machine {
-        code,
-        fields: vec![one.fields(wave64)],
-        insts: vec![one],
-        at: vec![0],
-        lanes: if wave64 { 64 } else { 32 },
-        probe: true,
-        nudge: 0,
-        flip: None,
-        only: None,
-        unfused: false,
-        plain: Vec::new(),
-        regroup: (0, Vec::new()),
-        zeroed: false,
-        ranks: vec![0],
-        decoded: vec![Default::default()],
-        names: vec![inst.name().unwrap_or("")],
-        limit: u32::MAX,
-        cut: Default::default(),
-    };
+    let m = Machine::start(Instructions::new(code, vec![one], wave64, 0), true);
     let mut w = Wave::new(m.lanes);
     w.set_exec(u64::MAX, m.lanes);
     let mut lds = vec![0u8; 65536];
@@ -1189,72 +1406,157 @@ enum Next {
     End,
 }
 
-struct Machine {
+struct Instructions {
+    vgprs: u16,
+    // Only build the IR if a wave actually reaches the stage limit.
+    counted: std::cell::OnceCell<Vec<(usize, u32)>>,
     code: Vec<u8>,
     insts: Vec<Instruction>,
     fields: Vec<Fields>,
     /// By dword of the code, the index of the instruction that starts there (`u32::MAX`: none).
     at: Vec<u32>,
     lanes: usize,
+    /// Each instruction's rank among the [`nudged_site`]s before it.
+    ranks: Vec<u32>,
+    /// Each instruction's name ("" if it has none).
+    names: Vec<&'static str>,
+}
+
+/// A product analysis builds the whole IR. Keep only its offsets for the
+/// last program. Run it once even when several workers reach the same
+/// mode together. The program's spill layout matters as well as its code.
+struct ProductSites {
+    find: fn(&NativeProgram) -> Vec<usize>,
+    last: std::sync::Mutex<Option<(NativeProgram, Vec<usize>)>>,
+}
+
+impl ProductSites {
+    const fn new(find: fn(&NativeProgram) -> Vec<usize>) -> Self {
+        Self { find, last: std::sync::Mutex::new(None) }
+    }
+
+    fn offsets(&self, program: &NativeProgram) -> Vec<usize> {
+        let mut last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((old, sites)) = &*last && old == program {
+            return sites.clone();
+        }
+        let sites = (self.find)(program);
+        *last = Some((program.clone(), sites.clone()));
+        sites
+    }
+}
+
+static PLAIN_PRODUCTS: ProductSites = ProductSites::new(shaders::emit::plain_products);
+static REGROUP_PRODUCTS: ProductSites = ProductSites::new(find_regroupable);
+
+struct Machine {
+    instructions: std::rc::Rc<Instructions>,
     /// [`unmodelled`]: jumps anywhere are fine.
     probe: bool,
-    /// [`Memory::nudge`], [`Memory::nudge_flip`], [`Memory::unfused`],
+    /// [`Memory::nudge`], [`Memory::nudge_flip`], [`Memory::nudge_fine`], [`Memory::unfused`],
     /// [`Memory::plain`] (the offsets of the products taken plain),
     /// [`Memory::zeroed`].
     nudge: i32,
     flip: Option<u32>,
     only: Option<bool>,
+    fine: bool,
+    reciprocal_ties: i32,
+    rsq_midpoint: bool,
+    rsq_sites: &'static [usize],
     unfused: bool,
+    split_sites: &'static [usize],
     plain: Vec<usize>,
     /// [`Memory::regroup`] and where ([`regroupable`]).
     regroup: (i32, Vec<usize>),
     zeroed: bool,
-    /// Each instruction's rank among the [`nudged_site`]s before it.
-    ranks: Vec<u32>,
     /// Each VALU instruction's [`Decoded`], from its first run on.
     decoded: Vec<std::cell::OnceCell<R<Decoded>>>,
-    /// Each instruction's name ("" if it has none).
-    names: Vec<&'static str>,
     /// The passes of a loop the translation lets a lane make, and the loop a wave passed
     /// most past them and how often ([`Error::Cut`]).
     limit: u32,
+    extended: Option<(usize, u32)>,
     cut: std::cell::Cell<Option<(u32, u32)>>,
 }
 
-impl Machine {
-    fn new(code: Vec<u8>, wave64: bool, probe: bool) -> Result<Self, Error> {
-        let insts = gfx10::decode(&code).map_err(|e| Error::Unsupported { offset: 0, what: format!("undecodable code ({e})") })?;
+impl std::ops::Deref for Machine {
+    type Target = Instructions;
+    fn deref(&self) -> &Instructions {
+        &self.instructions
+    }
+}
+
+impl Instructions {
+    fn new(code: Vec<u8>, insts: Vec<Instruction>, wave64: bool, vgprs: u16) -> std::rc::Rc<Self> {
         let fields = insts.iter().map(|i| i.fields(wave64)).collect();
         let mut at = vec![u32::MAX; code.len() / 4];
+        let mut ranks = Vec::with_capacity(insts.len());
+        let mut rank = 0;
+        let mut names = Vec::with_capacity(insts.len());
         for (k, i) in insts.iter().enumerate() {
             at[i.offset / 4] = k as u32;
+            ranks.push(rank);
+            rank += u32::from(i.name().is_some_and(nudged_site));
+            names.push(i.name().unwrap_or(""));
         }
-        let ranks = insts
-            .iter()
-            .scan(0, |rank, i| {
-                let r = *rank;
-                *rank += u32::from(i.name().is_some_and(nudged_site));
-                Some(r)
-            })
-            .collect();
-        let (decoded, names) = insts.iter().map(|i| (Default::default(), i.name().unwrap_or(""))).collect();
-        Ok(Machine { code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, probe, nudge: 0, flip: None, only: None, unfused: false, plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, ranks, decoded, names, limit: u32::MAX, cut: Default::default() })
+        std::rc::Rc::new(Self { vgprs, counted: Default::default(), code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, ranks, names })
+    }
+
+    fn counts_past(&self, pc: usize, back_edges: u32) -> bool {
+        self.counted.get_or_init(|| {
+            shaders::ir::build(&self.code, self.lanes == 64, self.vgprs)
+                .map(|p| shaders::emit::literal_loop_passes(&p)).unwrap_or_default()
+        }).iter().any(|&(header, passes)| pc == header && back_edges < passes)
+    }
+
+    // Keep one shader per worker. VALU decoding depends on the run's modes, so stays local.
+    fn cached(code: Vec<u8>, wave64: bool, vgprs: u16) -> Result<std::rc::Rc<Self>, Error> {
+        use std::{cell::RefCell, rc::Rc};
+        thread_local!(static LAST: RefCell<Option<Rc<Instructions>>> = const { RefCell::new(None) });
+        LAST.with_borrow_mut(|last| {
+            if let Some(i) = last.as_ref().filter(|i| (i.lanes == 64) == wave64 && i.vgprs == vgprs && i.code == code) {
+                return Ok(i.clone());
+            }
+            let insts = gfx10::decode(&code).map_err(|e| Error::Unsupported { offset: 0, what: format!("undecodable code ({e})") })?;
+            Ok(last.insert(Self::new(code, insts, wave64, vgprs)).clone())
+        })
+    }
+}
+
+impl Machine {
+    fn start(instructions: std::rc::Rc<Instructions>, probe: bool) -> Self {
+        let decoded = instructions.insts.iter().map(|_| Default::default()).collect();
+        Self { instructions, probe, nudge: 0, flip: None, only: None, fine: false, reciprocal_ties: 0, rsq_midpoint: false, rsq_sites: &[], unfused: false, split_sites: &[], plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, decoded, limit: u32::MAX, extended: None, cut: Default::default() }
     }
 
     /// The modes `mem` runs `program` in.
-    fn modes(&mut self, program: &NativeProgram, mem: &dyn Memory) {
-        (self.nudge, self.flip, self.only, self.unfused, self.zeroed) = (mem.nudge(), mem.nudge_flip(), mem.nudge_only(), mem.unfused(), mem.zeroed());
-        self.plain = if mem.plain() { shaders::emit::plain_products(program) } else { Vec::new() };
+    fn new(program: &NativeProgram, mem: &dyn Memory) -> Result<Self, Error> {
+        let mut m = Self::start(Instructions::cached(program.patched_code(), program.wave64, program.vgprs)?, false);
+        (m.nudge, m.flip, m.only, m.fine, m.unfused, m.zeroed) = (mem.nudge(), mem.nudge_flip(), mem.nudge_only(), mem.nudge_fine(), mem.unfused(), mem.zeroed());
+        m.reciprocal_ties = mem.reciprocal_ties();
+        m.rsq_midpoint = mem.rsq_midpoint();
+        m.rsq_sites = mem.rsq_sites();
+        m.split_sites = mem.split_sites();
+        m.plain = if mem.plain() { PLAIN_PRODUCTS.offsets(program) } else { Vec::new() };
         use shaders::HwStage::{Cs, Ps};
-        self.limit = shaders::emit::LOOP_LIMIT[match program.stage {
+        if program.stage == Ps {
+            m.extended = shaders::emit::extended_pixel_loop(&program.code);
+        }
+        m.limit = shaders::emit::LOOP_LIMIT[match program.stage {
             Ps => 0,
             Cs => 2,
             _ => 1,
         }];
-        self.regroup = match mem.regroup() {
+        m.regroup = match mem.regroup() {
             0 => (0, Vec::new()),
             n => (n, regroupable(program)),
         };
+        // CompressLQ packs the half bits as integers. Its RTZ replay
+        // must keep NaN signs and payloads, including negative endpoints.
+        let packed = program.code.get(16..24) == Some(&0x09e5e59703ffe9fau64.to_le_bytes()[..]);
+        set_narrowing(mem.narrowed(), packed);
+        STEPPED.set(mem.stepped());
+        PICKED.set(mem.picked());
+        Ok(m)
     }
 
     /// The index of the instruction that starts at byte `pc`, if one does.
@@ -1271,13 +1573,46 @@ impl Machine {
         }
     }
 
+    fn loop_limit(&self, offset: usize) -> u32 {
+        self.extended.filter(|&(header, _)| header == offset).map_or(self.limit, |(_, limit)| limit)
+    }
+
     /// `r`, the end of a run, or [`Error::Cut`] if it ended and a loop's passes reached the
     /// limit.
     fn finish<T>(&self, r: Result<T, Error>) -> Result<T, Error> {
         match (self.cut.get(), r) {
-            (Some((offset, passes)), Ok(_)) => Err(Error::Cut { offset, limit: self.limit, passes }),
+            (Some((offset, passes)), Ok(_)) => Err(Error::Cut { offset, limit: self.loop_limit(offset as usize), passes }),
             (_, r) => r,
         }
+    }
+
+    // Alpha prepasses can follow cyclic lists in synthetic input. Sample
+    // a short stretch of the actual execution, never a speculative replay.
+    // Only register operations and stable loads can prove a cycle. Skip
+    // whole periods so runaway still reports the PC at the original budget.
+    fn check_cycle(&self, w: &mut Wave, lds: &mut [u8], mem: &mut Mem, steps: &mut u64) -> Result<(), Error> {
+        let budget = mem.inner.budget();
+        let start = *steps;
+        let (pc, s, scc, mode, v) = (w.pc, w.s, w.scc, w.mode, w.v.clone());
+        while *steps < budget && *steps - start < 1024 {
+            let Some(k) = self.index(w.pc) else { break };
+            match self.insts[k].encoding {
+                Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk | Encoding::Sopp
+                | Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p
+                | Encoding::Smem => {}
+                Encoding::Mubuf if self.names[k].starts_with("buffer_load_dword") => {}
+                _ => break,
+            }
+            self.step(w, lds, mem)?;
+            *steps += 1;
+            if w.state != State::Ready { break; }
+            if w.pc == pc && w.s == s && w.scc == scc && w.mode == mode && w.v == v {
+                let period = *steps - start;
+                *steps += (budget - *steps) / period * period;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// [`Error::Budget`] of wave `w`, past its budget: run on, at most 2^16
@@ -1353,7 +1688,7 @@ impl Machine {
                 });
                 w.passes[k].1 += 1;
                 let n = w.passes[k].1;
-                if n >= self.limit && self.cut.get().is_none_or(|c| n > c.1) {
+                if n >= self.limit && n >= self.loop_limit(w.pc) && self.cut.get().is_none_or(|c| n > c.1) && !self.counts_past(w.pc, n) {
                     self.cut.set(Some((w.pc as u32, n)));
                 }
             }
@@ -1680,8 +2015,10 @@ impl Machine {
                 "s_setreg_b32" | "s_setreg_imm32_b32" => {
                     let (id, offset, size) = hwreg(imm);
                     // FLAT_SCRATCH_LO/HI: scratch is not modelled; its
-                    // instructions are Unsupported.
-                    if id == 20 || id == 21 {
+                    // instructions are Unsupported. POPS_PACKER: the packer whose earlier
+                    // overlapping waves a primitive-ordered section waits for, which waves
+                    // run one at a time here never are (8c5ae9ea PS_PedTexturedCutOutTint_Zero).
+                    if matches!(id, 20 | 21 | 25) {
                         return Ok(Next::Step);
                     }
                     if id != 1 {
@@ -2220,6 +2557,11 @@ fn f16_round(x: f64, rest: f64, rtz: bool) -> u16 {
     sign | bits as u16
 }
 
+fn set_narrowing(narrowed: bool, packed: bool) {
+    NARROWED.set(narrowed);
+    CANONICAL_HALF_NAN.set(narrowed && !packed);
+}
+
 pub fn f16_from_f64(x: f64) -> u16 {
     f16_round(x, 0.0, ROUND16.get())
 }
@@ -2227,6 +2569,8 @@ pub fn f16_from_f64(x: f64) -> u16 {
 thread_local! {
     /// [`Memory::narrowed`] of the run on this thread.
     static NARROWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether to vary converted half NaNs as well as finite results.
+    static CANONICAL_HALF_NAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`Memory::stepped`] of the run on this thread.
     static STEPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// [`Memory::picked`] of the run on this thread, and whether a run made a NaN of two
@@ -2428,7 +2772,7 @@ fn nan_result(ty: Ty, srcs: &[(u64, Ty)]) -> u64 {
     PICKS.set(PICKS.get() || last.is_some());
     match if PICKED.get() { last.or(first) } else { first } {
         Some(&(b, t)) if t == ty => b,
-        Some(_) if ty == Ty::F16 && NARROWED.get() => 0x7E00,
+        Some(_) if ty == Ty::F16 && CANONICAL_HALF_NAN.get() => 0x7E00,
         Some(&(b, t)) => nan_as(b, t, ty),
         None => match ty {
             Ty::F16 => 0xFE00,
@@ -2700,7 +3044,7 @@ impl Machine {
         let turned = self.flip.is_some() && (name.starts_with("v_sin_") || name.starts_with("v_cos_"));
         let nudge = if self.nudge != 0 && approximate(name) && !turned { self.nudge_at(pc) } else { 0 };
         let host = if self.plain.binary_search(&pc).is_ok() { plain(name) } else { name };
-        let op = if self.unfused { unfused(host) } else { host };
+        let op = if self.unfused || self.split_sites.contains(&pc) { unfused(host) } else { host };
         let alu = match alu(op) {
             Ok(plain) if host != name => alu(name).map(|legacy| where_finite(plain, legacy, pc as u32)),
             alu => alu,
@@ -2854,8 +3198,25 @@ impl Machine {
                 // radians back to turns rounded, a unit of the turns off for 1 in 6 (vs_stars
                 // `6e750a37`: 1.75 × 2^-23).
                 r if nudge != 0 && matches!(class(r, dt), 3 | 8) && !exact(op, typed[0], (r, dt)) => {
-                    let units = if matches!(op, "v_sin" | "v_cos") && dt == Ty::F32 { 128u64.saturating_sub(r >> 23 & 0xFF).min(23) } else { 0 };
-                    float_out(r.wrapping_add_signed(i64::from(nudge) << units), dt, v, &typed[..n])
+                    let units = if matches!(op, "v_sin" | "v_cos") && dt == Ty::F32 && !self.fine { 128u64.saturating_sub(r >> 23 & 0xFF).min(23) } else { 0 };
+                    let candidate = r.wrapping_add_signed(i64::from(nudge) << units);
+                    let invalid = nudge > 0 && name == "v_rcp_iflag_f32" && overshoots_division(
+                        &self.code, inst.offset, f32::from_bits(typed[0].0 as u32), f32::from_bits(candidate as u32),
+                    );
+                    float_out(if invalid { r } else { candidate }, dt, v, &typed[..n])
+                }
+                r if name == "v_rsq_f32" && self.rsq_sites.contains(&inst.offset) => {
+                    let alt = rsq_neighbor(f32::from_bits(typed[0].0 as u32), f32::from_bits(r as u32));
+                    float_out(u64::from(alt.to_bits()), dt, v, &typed[..n])
+                }
+                r if self.rsq_midpoint && name == "v_rsq_f32" => {
+                    let alt = rsq_midpoint(f32::from_bits(typed[0].0 as u32), f32::from_bits(r as u32));
+                    float_out(u64::from(alt.to_bits()), dt, v, &typed[..n])
+                }
+                r if self.reciprocal_ties != 0 && name == "v_rcp_f32" => {
+                    let x = f32::from_bits(typed[0].0 as u32);
+                    let alt = reciprocal_tie(x, f32::from_bits(r as u32), self.reciprocal_ties);
+                    float_out(u64::from(alt.to_bits()), dt, v, &typed[..n])
                 }
                 // A normal product a host may regroup, off by `regroup`.
                 r if regroup && matches!(class(r, dt), 3 | 8) => float_out(r.wrapping_add_signed(self.regroup.0.into()), dt, v, &typed[..n]),
@@ -3362,13 +3723,12 @@ fn alu(name: &str) -> R<Alu> {
             v32(rtz(l.fx()) | rtz(l.fy()) << 16)
         }),
         "v_cvt_pk_u8_f32" => each(|l| {
-            // Integral values in range are exact; how the hardware rounds
-            // and clamps others is not documented.
-            if l.fx().fract() != 0.0 || !(0.0..=255.0).contains(&l.fx()) {
-                return unsupported(format!("v_cvt_pk_u8_f32 of {}", l.fx()));
-            }
+            // Rounded by MODE's FP_ROUND (to nearest even, the only one of f32 results here),
+            // as measured on gfx1030 (ROCm rocm-systems#13873), and saturated, 0xFF past 255
+            // (Mesa's revert of v_cvt_u32_f32 with an insert as it, !20829); NaN 0, as the
+            // conversions to integers take it.
             let shift = 8 * (l.y32() & 3);
-            v32(l.z32() & !(0xFF << shift) | (l.fx() as u32) << shift)
+            v32(l.z32() & !(0xFF << shift) | (f64::from(l.fx()).round_ties_even().clamp(0.0, 255.0) as u32) << shift)
         }),
         "v_pack_b32_f16" => each(|l| v32(l.x32() & 0xFFFF | (l.y32() & 0xFFFF) << 16)),
         // f16
@@ -3902,12 +4262,12 @@ impl Format {
         (element >> shift) as u64 & if w == 64 { u64::MAX } else { (1u64 << w) - 1 }
     }
 
-    /// Channel `c` as a 32-bit register value, or (`d16`) a 16-bit one.
-    fn load(&self, element: u128, c: usize, d16: bool, name: &str) -> R<u32> {
+    /// Channel `c` as a 32-bit register value, or (`d16`) a 16-bit one, a float `half` makes.
+    fn load(&self, element: u128, c: usize, d16: bool, name: &str, half: fn(f64) -> u16) -> R<u32> {
         let w = self.widths[c];
         let raw = self.channel(element, c);
         let sext = |x: u64| if x >> (w - 1) & 1 == 1 { (x | !0u64 << w) as i64 } else { x as i64 };
-        let float = |x: f64| -> u32 { if d16 { u32::from(f16_narrowed(x)) } else { (x as f32).to_bits() } };
+        let float = |x: f64| -> u32 { if d16 { u32::from(half(x)) } else { (x as f32).to_bits() } };
         Ok(match self.num {
             Num::Unorm => {
                 let d = ((1u64 << w) - 1) as f64;
@@ -4149,7 +4509,7 @@ impl Machine {
                             None if k < fc => 4 + k as u8,
                             None => 0,
                         };
-                        *v = dst_select(name, sel, fc, fmt.one(d16), |c| fmt.load(element, c, d16, name))?;
+                        *v = dst_select(name, sel, fc, fmt.one(d16), |c| fmt.load(element, c, d16, name, f16_narrowed))?;
                     }
                 }
                 self.typed_write(w, reg, lane, &values[..channels], d16, hi);
@@ -4336,6 +4696,7 @@ impl Machine {
             };
             let data = read(sreg);
             let cmp = if aop.contains("cmpswap") { read(sreg + dw) } else { 0 };
+            mem.loading(w, Some(lane));
             let old = match locate(lane, 0, size as u64) {
                 Some(at) => {
                     let mut b = [0u8; 8];
@@ -4347,6 +4708,7 @@ impl Machine {
                 }
                 None => 0,
             };
+            mem.loading(w, None);
             if glc {
                 let (dreg, _) = Self::vreg(&dst)?;
                 w.set_vgpr(dreg, lane, old as u32);
@@ -4594,6 +4956,68 @@ pub mod tests {
     }
 
     #[test]
+    fn deferred_normals_replay_only_near_midpoint_reciprocal_roots() {
+        for (input, host) in [(0x2e344a11, 0x481886c0), (0x3e5dd463, 0x4009816a), (0x3d021d66, 0x40b38acd), (0x38e2ddd5, 0x42c04a95)] {
+            let x = f32::from_bits(input);
+            let r = (1. / f64::from(x).sqrt()) as f32;
+            assert_eq!(r.to_bits(), host + 1);
+            assert_eq!(rsq_neighbor(x, r).to_bits(), host);
+        }
+        for x in [1f32, 2., 4., f32::INFINITY] {
+            let r = (1. / f64::from(x).sqrt()) as f32;
+            assert_eq!(rsq_neighbor(x, r), r);
+        }
+    }
+
+    #[test]
+    fn a_mesh_normalization_near_a_midpoint_can_round_to_even() {
+        let x = f32::from_bits(0x3d0903a2);
+        let r = (1. / f64::from(x).sqrt()) as f32;
+        assert_eq!(r.to_bits(), 0x40aef6a1);
+        assert_eq!(rsq_midpoint(x, r).to_bits(), 0x40aef6a0);
+        for x in [0.0f32, 1., 2., 4., f32::INFINITY] {
+            let r = (1. / f64::from(x).sqrt()) as f32;
+            assert_eq!(rsq_midpoint(x, r), r);
+        }
+    }
+
+    #[test]
+    fn reciprocal_ties_change_only_the_near_midpoint_input() {
+        let x = f32::from_bits(0x3f4d2c7a);
+        for sign in [1., -1.] {
+            let r = sign / x;
+            assert_eq!(reciprocal_tie(sign * x, r, -1), sign * f32::from_bits(0x3f9fb563));
+            assert_eq!(reciprocal_tie(sign * x, r, 1), r);
+        }
+        for x in [2., 3., 0., f32::INFINITY] {
+            for direction in [-1, 1] {
+                assert_eq!(reciprocal_tie(x, 1. / x, direction), 1. / x);
+            }
+        }
+    }
+
+    #[test]
+    fn product_sites_share_one_build_across_workers_and_observe_program_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        let sites = ProductSites::new(|p| {
+            BUILDS.fetch_add(1, Ordering::Relaxed);
+            vec![usize::from(p.vgprs)]
+        });
+        let mut p = native(&[ENDPGM], false, [1, 1, 1], 0);
+        let first = usize::from(p.vgprs);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(sites.offsets(&p), [first]));
+            }
+        });
+        assert_eq!(BUILDS.load(Ordering::Relaxed), 1);
+        p.vgprs ^= 1;
+        assert_eq!(sites.offsets(&p), [first ^ 1]);
+        assert_eq!(BUILDS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn buffer_descriptors_round_trip() {
         let words = vsharp(0x1234_5678_9ABC, 48, 1000, [4, 5, 0, 1], 77, 3);
         let d = decode_buffer_descriptor(words);
@@ -4641,6 +5065,25 @@ pub mod tests {
         assert_eq!(f16_from_f64(f64::from(x)), 0x3C01, "the mode is the instruction's alone");
         toward.extend(vop3("v_add_f64", 6, [v(1), v(1), 0]));
         assert!(run_in(&toward, false, 1, &[], &mut Ranges::default()).is_err());
+    }
+
+    #[test]
+    fn a_pops_packer_set_is_no_change() {
+        let mut b = vec![sop1("s_mov_b32", 10, LIT), 5, sopk("s_setreg_b32", 10, 25 | 2 << 11), vop1("v_mov_b32", 3, 10)];
+        b.extend(store(3, 0));
+        assert_eq!(out(&run(&b, false, 1), 0, 0), 5);
+    }
+
+    #[test]
+    fn packed_rtz_keeps_the_sign_and_payload_of_a_half_nan() {
+        let nan = || nan_result(Ty::F16, &[(0xff9e8000, Ty::F32)]);
+        let finite = || f16_narrowed(f64::from(f32::from_bits(0x3fa4de68)));
+        set_narrowing(true, true);
+        assert_eq!((nan(), finite()), (0xfef4, 0x3d26));
+        set_narrowing(true, false);
+        assert_eq!((nan(), finite()), (0x7e00, 0x3d26));
+        set_narrowing(false, true);
+        assert_eq!((nan(), finite()), (0xfef4, 0x3d27));
     }
 
     #[test]
@@ -4765,6 +5208,29 @@ pub mod tests {
         assert_eq!(got, [0xF, 6, 1, 0, 0, 0, 0xF, 9]);
     }
 
+    #[test]
+    fn a_pixel_loop_extension_is_finite_and_specific_to_the_backward_branch() {
+        let run = |n, target| {
+            let body = [
+                sop1("s_mov_b32", 10, k(0)),
+                sop2("s_add_u32", 10, 10, k(1)),
+                sopc("s_cmp_lt_u32", 10, 4),
+                sopp("s_cbranch_scc1", -3),
+                ENDPGM,
+            ];
+            let code = body.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut m = Machine::start(Instructions::cached(code, false, 1).unwrap(), false);
+            m.limit = shaders::emit::LOOP_LIMIT[0];
+            m.extended = Some((target, 256));
+            let start = Start { exec: 1, sgprs: vec![(4, n)], ..Start::default() };
+            execute_group(&m, &[start], &mut [], &mut Ranges::default())
+        };
+        assert!(run(128, 8).is_ok());
+        assert!(matches!(run(129, 8), Err(Error::Cut { offset: 4, limit: 128, passes: 128 })));
+        assert!(run(256, 4).is_ok());
+        assert!(matches!(run(257, 4), Err(Error::Cut { offset: 4, limit: 256, passes: 256 })));
+    }
+
     /// A loop a wave branches back to as many times as the translation lets a compute lane
     /// pass it ([`shaders::emit::LOOP_LIMIT`]) or more is cut, its passes all told; one it
     /// comes to anew between passes (an inner loop, three quarters of that each time the
@@ -4773,24 +5239,26 @@ pub mod tests {
     fn a_loop_passed_as_often_as_the_translation_lets_a_lane_is_cut() {
         let limit = shaders::emit::LOOP_LIMIT[2];
         // (at byte 4) s12 = 0; outer: s10 = 0; inner: s10 += 1, back while s10 < n; s12 += 1, back while s12 < outer.
-        let looped = |n: u32, outer: u32| {
+        let looped = |n: u32, outer: u32, literal: bool| {
             let b = [
                 sop1("s_mov_b32", 12, k(0)),
                 sop1("s_mov_b32", 10, k(0)),
                 sop2("s_add_u32", 10, 10, k(1)),
-                sopc("s_cmp_lt_u32", 10, LIT),
-                n,
+                sopc("s_cmp_lt_u32", 10, if literal { LIT } else { 4 }),
+                if literal { n } else { sopp("s_nop", 0) },
                 sopp("s_cbranch_scc1", -4),
                 sop2("s_add_u32", 12, 12, k(1)),
                 sopc("s_cmp_lt_u32", 12, LIT),
                 outer,
                 sopp("s_cbranch_scc1", -9),
             ];
-            run_in(&b, false, 1, &[], &mut Ranges::default())
+            run_in(&b, false, 1, &[n], &mut Ranges::default())
         };
-        assert!(looped(limit / 4 * 3, 2).is_ok());
+        assert!(looped(limit / 4 * 3, 2, false).is_ok());
+        // The lowering omits the limit when the trip count is proven.
+        assert!(looped(limit + 2, 1, true).is_ok());
         // (every pass counted, the loop run to its end)
-        assert!(matches!(looped(limit + 2, 1), Err(Error::Cut { offset: 12, limit: l, passes }) if l == limit && passes == limit + 1), "{:?}", looped(limit + 2, 1));
+        assert!(matches!(looped(limit + 2, 1, false), Err(Error::Cut { offset: 12, limit: l, passes }) if l == limit && passes == limit + 1), "{:?}", looped(limit + 2, 1, false));
     }
 
     #[test]
@@ -5096,6 +5564,57 @@ pub mod tests {
     }
 
     #[test]
+    fn stable_read_cycles_keep_the_budget_pc_and_leave_counters_running() {
+        struct Trace { fast: bool, steps: usize, budget: u64 }
+        impl Memory for Trace {
+            fn can_skip_cycles(&self) -> bool { self.fast }
+            fn budget(&self) -> u64 { self.budget }
+            fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Fault> { unreachable!() }
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Fault> { unreachable!() }
+            fn step(&mut self, _: u32, _: u32, _: bool) { self.steps += 1; }
+        }
+        let start = Start { exec: 1, ..Start::default() };
+        for (op, k, repeats) in [("s_and_b32", 0, true), ("s_add_u32", 1, false)] {
+            let p = native(&[sop2(op, 0, 0, 128 + k), sopp("s_branch", -2), ENDPGM], false, [1; 3], 0);
+            for budget in [131073, 131074] {
+                let run = |fast| {
+                    let mut mem = Trace { fast, steps: 0, budget };
+                    let err = run_wave(&p, &start, &mut [], &mut mem).unwrap_err();
+                    (err, mem.steps)
+                };
+                let (slow, full) = run(false);
+                let (fast, sampled) = run(true);
+                assert!(matches!(fast, Error::Budget { looping } if looping.is_some() == repeats));
+                let (Error::Budget { looping: a }, Error::Budget { looping: b }) = (fast, slow) else { panic!("expected budget errors") };
+                assert_eq!(a, b);
+                assert_eq!(sampled < full, repeats);
+            }
+        }
+    }
+
+    #[test]
+    fn upward_division_probe_must_keep_the_fixed_point_underestimate() {
+        let mut code = [14, 0x57, 28, 0x7e, 0xff, 28, 28, 0x0e, 0xfe, 0xff, 0x7f, 0x4f, 14, 0x0f, 28, 0x7e];
+        for x in [48.0f32, 112.0] {
+            assert!(overshoots_division(&code, 0, x, x.recip().next_up()));
+            assert!(!overshoots_division(&code, 0, x, x.recip()));
+        }
+        assert!(!overshoots_division(&code, 0, 5., 5.0f32.recip().next_up()));
+        code[12] = 13;
+        assert!(!overshoots_division(&code, 0, 48., 48.0f32.recip().next_up()));
+    }
+
+    #[test]
+    fn instruction_reuse_requires_the_same_code_and_wave_size() {
+        let machine = |word: u32, wide| Instructions::cached(word.to_le_bytes().to_vec(), wide, 16).unwrap();
+        let a = machine(ENDPGM, false);
+        let b = machine(ENDPGM, false);
+        assert!(std::rc::Rc::ptr_eq(&a, &b));
+        assert_eq!(machine(ENDPGM, true).lanes, 64);
+        assert_eq!(machine(sopp("s_branch", -1), true).names[0], "s_branch");
+    }
+
+    #[test]
     fn divergent_branches_and_per_lane_loops_in_wave32_and_wave64() {
         for wave64 in [false, true] {
             let mut b = divergent(wave64);
@@ -5325,6 +5844,19 @@ pub mod tests {
         match run_in(body, false, threads, &[], mem) {
             Err(Error::Unsupported { what, .. }) => what,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_byte_packed_from_a_float_is_it_rounded_to_nearest_even_and_saturated() {
+        let body = |x: f32| {
+            let mut b = vec![vop1("v_mov_b32", 1, LIT), x.to_bits(), vop1("v_mov_b32", 2, LIT), 0xAABB_CCDD];
+            b.extend(vop3("v_cvt_pk_u8_f32", 3, [v(1), k(1), v(2)]));
+            b.extend(store(3, 0));
+            b
+        };
+        for (x, byte) in [(225.00002, 225), (6.5, 6), (7.5, 8), (255.5, 255), (300.0, 255), (-1.0, 0), (f32::NAN, 0)] {
+            assert_eq!(out(&run(&body(x), false, 1), 0, 0), 0xAABB_00DD | byte << 8, "{x}");
         }
     }
 

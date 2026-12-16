@@ -1122,9 +1122,14 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     precise float enc_x = mad(h18, ox2, 0.5f);   // v4
 
     // 0x31b0-0x3344: the six targets, read and written in place.
-    RWTexture2D<float4> t160 = rwtex(s_gb_160);
-    precise float4 s_col = float4(to_srgb(out_r), to_srgb(out_g), to_srgb(out_b), col.w);
-    t160[xy] = s_col;
+    // Preserve the encoded color when the decal leaves RGB unchanged.
+    // Repeated sRGB round trips can otherwise darken untouched pixels.
+    if (any(float3(out_r, out_g, out_b) != col.xyz))
+    {
+        RWTexture2D<float4> t160 = rwtex(s_gb_160);
+        precise float4 s_col = float4(to_srgb(out_r), to_srgb(out_g), to_srgb(out_b), col.w);
+        t160[xy] = s_col;
+    }
     RWTexture2D<float4> t140 = rwtex(s_gb_140);
     precise float4 l = t140[xy];
     l.x = mad(o11 - l.x, pv5, l.x);

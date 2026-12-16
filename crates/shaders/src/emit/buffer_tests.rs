@@ -938,7 +938,18 @@ pub mod gpu {
             b.extend_from_slice(extra);
             b
         };
+        // Seed the dependent chain with half a turn. Keep the initial
+        // addition outside the loop so the pair shares its argument.
+        let angles = |body: &[u32]| {
+            let mut code = vec![vop2(3, 0, 240, 0)];
+            code.extend(looped(body));
+            code
+        };
+        let cos = vop1(0x36, 0, vgpr(0));
         vec![
+            ("sine_loop", false, angles(&[vop1(0x35, 0, vgpr(0))])),
+            ("cosine_loop", false, angles(&[cos])),
+            ("sincos_loop", false, angles(&[vop1(0x35, 1, vgpr(0)), cos, vop2(3, 0, vgpr(1), 0)])),
             ("alu_loop", false, looped(&alu)),
             ("alu_loop_wave64", true, looped(&alu)),
             ("guarded_loop", false, looped(&guarded)),
@@ -954,6 +965,10 @@ pub mod gpu {
             let bytes: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
             crate::gfx10::decode(&bytes).expect("decode").iter().map(|i| i.text(wave64)).collect()
         };
+        let (_, wave64, pair) = timed_patterns().into_iter().find(|p| p.0 == "sincos_loop").unwrap();
+        let pair = text(&pair, wave64);
+        assert_eq!(pair[0], "v_add_f32 v0, 0.5, v0");
+        assert_eq!(pair[2..5], ["v_sin_f32 v1, v0", "v_cos_f32 v0, v0", "v_add_f32 v0, v1, v0"]);
         let loop_text = text(&looped(&[v_add_nc_u32(0, vgpr(1), 0)]), false);
         assert_eq!(loop_text[0], "s_mov_b32 s20, 0");
         assert_eq!(loop_text[1], "v_add_nc_u32 v0, v1, v0");
@@ -1120,6 +1135,30 @@ pub mod gpu {
             }
         });
         assert!(fused.is_empty(), "{}", fused.join("\n"));
+    }
+
+    /// The five footage dissolves disagreed on coverage at these angles.
+    /// Check the rounded cosine *before* fract(127507 * cosine) amplifies it.
+    #[test]
+    fn dissolve_cosine_preserves_the_fraction_at_the_discard_boundary() {
+        use crate::emit::by_hash::{enter_lowering, lowering};
+
+        let shader = {
+            let _lowering = enter_lowering(lowering(0x5214cf552d1db684));
+            build_valu_cs(&[vop1(0x36, 0, vgpr(1))])
+        };
+        let cases = [0x3f361ee9, 0x3eef5b8d, 0x3eaa66a0, 0x3f23c4c6, 0xbe61720e, 0, 0x3e800000, 0xbf000000]
+            .map(|a| [a, 0, 0, 0]);
+        run_cases(&shader, &cases, |backend, [a, ..], got| {
+            let turns = f64::from(f32::from_bits(a));
+            let expected = if turns == 0.25 { 0.0 } else { (turns * std::f64::consts::TAU).cos() as f32 };
+            // WARP can evaluate FMad without fusion.
+            if backend == "warp" {
+                assert!((f32::from_bits(got) - expected).abs() <= 2.0 * f32::EPSILON);
+            } else {
+                assert_eq!(f32::from_bits(got), expected, "cosine of {turns} turns");
+            }
+        });
     }
 
     /// The card's sine and cosine of turns (`v_sin_f32`, `v_cos_f32`) are within 2^-23 of
@@ -1448,8 +1487,15 @@ pub mod gpu {
     /// (0xFF, 0x00) as the halves (1.0, 0.0).
     #[test]
     fn d16_tbuffer_loads_pack_two_halves_per_vgpr() {
-        // (format, stored, loaded): 16_16_FLOAT, 16_16_UINT, 8_8_UNORM.
-        let cases = [(29u8, 0x4000_3C00u32, 0x4000_3C00u32), (27, 0xBEEF_1234, 0xBEEF_1234), (14, 0x00FF, 0x3C00)];
+        let cases = [
+            (29u8, 0x4000_3C00u32, 0x4000_3C00u32), // 16_16_FLOAT
+            (27, 0xBEEF_1234, 0xBEEF_1234),        // 16_16_UINT
+            (14, 0x00FF, 0x3C00),                  // 8_8_UNORM
+            (15, 0x807F, 0xBC00_3C00),             // 8_8_SNORM
+            (16, 0x0201, 0x4000_3C00),             // 8_8_USCALED
+            (17, 0xFE01, 0xC000_3C00),             // 8_8_SSCALED
+            (22, 0x3FC0_0000, 0x3E00),             // 32_FLOAT, missing Y
+        ];
         for (format, stored, want) in cases {
             let shader = tbuffer_load_of_v1(0x9, format);
             run_cases(&shader, &[[stored, 0, 0, 0]], |backend, _, got| {
@@ -1654,6 +1700,17 @@ pub mod gpu {
         let (handles, widened) = translated(&per_lane_skip64(), 64, true, false);
         assert_eq!(widened, 1, "{handles:?}");
         assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// A descriptor at an offset a first-lane read gave, in a wave32 group of two console
+    /// waves on a host of 64-lane waves: each half reads its own first lane, so the two
+    /// waves' descriptors may differ in one host wave, and the handle is non-uniform.
+    #[test]
+    fn a_descriptor_at_a_first_lanes_offset_in_a_host_wave_of_two_is_non_uniform() {
+        let mut body = vec![vop1(0x002, 16, 256)]; // v_readfirstlane_b32 s16, v0
+        body.extend_from_slice(&s_load_dwordx4_at(8, 4, 16));
+        let (handles, _) = translated(&body, 64, false, false);
+        assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
     /// The same joins in groups of several console waves (four of 32 lanes, on either host;
@@ -2511,12 +2568,16 @@ pub mod gpu {
     /// Root constants of the runs of [`sparse_half_sum`]: the lanes that sum (from the first,
     /// below the second, with their bit set in the third) and what a term adds to the lane's
     /// number. From 512 up the partial sums round, so that the order of the additions counts.
-    pub const SPARSE_HALF_SUM_CASES: [[u32; 4]; 10] = [
+    pub const SPARSE_HALF_SUM_CASES: [[u32; 4]; 13] = [
         [0, 64, !0, 0],
         [0, 64, !0, 512],
         [1, 64, !0, 512],
         [0, 1, !0, 512],
         [33, 64, !0, 512],
+        // The last lane alone in either half, and a pair across the boundary.
+        [31, 32, !0, 512],
+        [63, 64, !0, 512],
+        [31, 33, !0, 512],
         [5, 40, 0x5555_5555, 512],
         [3, 61, 0x8000_0001, 1000],
         [0, 64, 0xF0F0_0F0F, 512],

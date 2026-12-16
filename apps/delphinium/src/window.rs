@@ -1,7 +1,7 @@
 //! Win32 presenter window, shell visuals, DPI queries, Alt+Enter, and
 //! borderless fullscreen management.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -25,6 +25,21 @@ static OVERSIZED_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: AtomicUsize = AtomicUsize::new(0);
 
+/// Fixed-size windowed client dimensions (`w | (h << 32)`), or `0` for borderless fullscreen.
+static START_WINDOW_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Sets whether the game starts in borderless fullscreen (`None`) or a
+/// fixed-size (non-resizable) window of client dimensions `Some((w, h))`.
+pub fn set_startup_window(size: Option<(u32, u32)>) {
+    let packed = size.map_or(0, |(w, h)| u64::from(w) | (u64::from(h) << 32));
+    START_WINDOW_SIZE.store(packed, Ordering::Release);
+}
+
+fn startup_window_size() -> Option<(u32, u32)> {
+    let packed = START_WINDOW_SIZE.load(Ordering::Acquire);
+    (packed != 0).then_some((packed as u32, (packed >> 32) as u32))
+}
+
 impl d3d12x::WindowHost for DelphiniumWindow {
     fn acquire_window(&self, width: u32, height: u32) -> windows::core::Result<HWND> {
         match title_window() {
@@ -47,23 +62,18 @@ impl d3d12x::WindowHost for DelphiniumWindow {
         // SAFETY: plain asynchronous posts to the presentation window's thread.
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_APP_SHELL_VISUALS, WPARAM(0), LPARAM(0));
-            // Apply startup display mode (`DELPHINIUM_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("DELPHINIUM_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "" | "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+            // Apply startup display mode (`window_size` in `settings.ini`) asynchronously
+            // via PostMessageW to the window thread so we never deadlock the Win32 message
+            // loop from the render thread (Issue #31 & Wine PR #23).
+            match startup_window_size() {
+                None => {
                     let _ = PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0));
-                    tracing::info!(
-                        mode = if display_mode.is_empty() { "borderless" } else { display_mode.as_str() },
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
+                    tracing::info!("display mode: borderless fullscreen queued on window thread");
                 }
-                _ => {}
+                Some((width, height)) => {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_FIXED_WINDOW, WPARAM(0), LPARAM(0));
+                    tracing::info!(width, height, "display mode: fixed window queued on window thread");
+                }
             }
         }
     }
@@ -353,10 +363,11 @@ extern "system" fn window_proc(
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
-/// The window back as it was, if it is borderless ([`set_borderless`]).
-const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
-
 const WM_APP_SHELL_VISUALS: u32 = 0x8000 + 0x4E;
+
+/// Private message posted from the render thread to enforce a fixed-size
+/// (non-resizable) window matching `START_WINDOW_SIZE`.
+const WM_APP_FIXED_WINDOW: u32 = 0x8000 + 0x4F;
 
 // One title per process. Keep the name and both icon handles valid for every
 // window created during that run, including swap-chain recreation.
@@ -401,38 +412,6 @@ pub fn set_window_visuals(
     });
 }
 
-/// What the layer does after Alt+Enter switched the shown window, given
-/// whether it is now borderless (`loader::hle`'s settings keep the mode, so the
-/// menu's row shows it and the next start opens in it). Only the key calls
-/// it: the menu's own switch ([`set_borderless`]) and the start's do not.
-static ON_ALT_ENTER: OnceLock<fn(bool)> = OnceLock::new();
-
-/// Sets what Alt+Enter's switch is followed by.
-pub fn on_alt_enter(switched: fn(bool)) {
-    let _ = ON_ALT_ENTER.set(switched);
-}
-
-/// Makes the shown window borderless over its monitor (`on`) or puts it
-/// back as it was, as Alt+Enter does, on the window's own thread. False if
-/// no window is shown yet.
-pub fn set_borderless(on: bool) -> bool {
-    let hwnd = SHOWN_IN.load(Ordering::Acquire);
-    if hwnd == 0 {
-        return false;
-    }
-    let message = if on { WM_APP_BORDERLESS } else { WM_APP_WINDOWED };
-    // SAFETY: a plain post to the window the swap chain was made for.
-    unsafe {
-        PostMessageW(
-            Some(HWND(hwnd as *mut std::ffi::c_void)),
-            message,
-            WPARAM(0),
-            LPARAM(0),
-        )
-        .is_ok()
-    }
-}
-
 /// For the procedure of a window (the title's, through `loader::hle`, or
 /// ours), before anything else sees `message`: true if it is Alt+Enter in
 /// the window the picture is shown in, which then goes no further. The key
@@ -473,9 +452,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return true;
     }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
+    if message == WM_APP_FIXED_WINDOW {
+        if let Some((w, h)) = startup_window_size() {
+            apply_fixed_window(HWND(hwnd), w, h);
         }
         return true;
     }
@@ -520,23 +499,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
         // On the window's own thread and synchronous: the style and place
-        // are changed and `WINDOWED` updated before it returns (only the
-        // menu's and the start's switches are posted, as `WM_APP_*`).
+        // are changed and `WINDOWED` updated before it returns.
         switch_borderless(HWND(hwnd));
-        report_key_switch(ON_ALT_ENTER.get());
     }
     true
-}
-
-/// Gives `switched` what the window is after the key's switch: borderless
-/// while [`WINDOWED`] keeps how it was before. A switch that could not be
-/// made leaves `WINDOWED` as it was, so the mode reported is the unchanged
-/// one and nothing new is kept.
-fn report_key_switch(switched: Option<&fn(bool)>) {
-    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if let Some(switched) = switched {
-        switched(borderless);
-    }
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.
@@ -673,8 +639,72 @@ fn switch_borderless(hwnd: HWND) {
     }
 }
 
+fn fixed_style(style: u32) -> u32 {
+    (style | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0)
+        & !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0 | WS_POPUP.0)
+}
+
+fn fit_to_work(area: RECT, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+    let (w, h) = if width > 0 && height > 0 && aw > 0 && ah > 0 && (width > aw || height > ah) {
+        let scale = f64::min(f64::from(aw) / f64::from(width), f64::from(ah) / f64::from(height));
+        ((f64::from(width) * scale) as i32, (f64::from(height) * scale) as i32)
+    } else {
+        (width, height)
+    };
+    let left = area.left + (aw - w) / 2;
+    let top = area.top + (ah - h) / 2;
+    (left, top, w, h)
+}
+
+/// Locks `hwnd` to a centered, non-resizable framed window with exact client
+/// dimensions `width x height` (scaled down only if it exceeds the monitor work area).
+fn apply_fixed_window(hwnd: HWND, width: u32, height: u32) {
+    let _ = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // SAFETY: our caller's window, on its own thread; plain Win32 style/pos calls.
+    unsafe {
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let style = fixed_style(cur_style);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        let mut rect = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+        let _ = AdjustWindowRectEx(&mut rect, WINDOW_STYLE(style), false, WINDOW_EX_STYLE(ex_style));
+        let (ow, oh) = (rect.right - rect.left, rect.bottom - rect.top);
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            let (left, top, w, h) = fit_to_work(monitor.rcWork, ow, oh);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                left,
+                top,
+                w,
+                h,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                ow,
+                oh,
+                SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("delphinium");
+    let (client_w, client_h, style) = match startup_window_size() {
+        Some((w, h)) => (w, h, WINDOW_STYLE(fixed_style(WS_OVERLAPPEDWINDOW.0))),
+        None => (width, height, WS_OVERLAPPEDWINDOW),
+    };
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -690,15 +720,15 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: width as i32,
-            bottom: height as i32,
+            right: client_w as i32,
+            bottom: client_h as i32,
         };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        AdjustWindowRect(&mut rect, style, false)?;
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("Delphinium"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            style | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             rect.right - rect.left,
@@ -758,62 +788,29 @@ fn presenter_skips_visible_helpers_and_selects_the_game_client() {
 }
 
 #[cfg(test)]
-mod alt_enter_tests {
-    use std::sync::atomic::{AtomicU8, Ordering};
+mod fixed_window_tests {
+    use super::{
+        RECT, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME, fit_to_work, fixed_style,
+    };
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
-
-    /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
-    static GIVEN: AtomicU8 = AtomicU8::new(0);
-
-    fn record(borderless: bool) {
-        GIVEN.store(if borderless { 2 } else { 1 }, Ordering::SeqCst);
-    }
-
-    fn set_windowed(was: Option<Windowed>) {
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = was;
-    }
-
-    fn a_window_before() -> Windowed {
-        Windowed {
-            hwnd: 1,
-            style: 0,
-            ex_style: 0,
-            placement: WINDOWPLACEMENT::default(),
-            topmost: false,
-        }
-    }
-
-    /// The callback gets the mode the window ended in: borderless after a
-    /// switch to it, windowed after the way back, the unchanged mode after a
-    /// switch that could not be made, and nothing is called without one.
     #[test]
-    fn the_key_switch_reports_the_resulting_mode() {
-        let switched: fn(bool) = record;
-        // Windowed -> borderless succeeded: `WINDOWED` keeps how it was.
-        set_windowed(Some(a_window_before()));
-        report_key_switch(Some(&switched));
-        let to_borderless = GIVEN.load(Ordering::SeqCst);
-        // Borderless -> windowed succeeded: `WINDOWED` is empty again.
-        set_windowed(None);
-        report_key_switch(Some(&switched));
-        let to_windowed = GIVEN.load(Ordering::SeqCst);
-        // Windowed -> borderless failed (place or monitor unknown): still empty.
-        GIVEN.store(0, Ordering::SeqCst);
-        report_key_switch(Some(&switched));
-        let after_failure = GIVEN.load(Ordering::SeqCst);
-        // No callback registered: nothing to call.
-        GIVEN.store(0, Ordering::SeqCst);
-        report_key_switch(None);
-        let unregistered = GIVEN.load(Ordering::SeqCst);
-        set_windowed(None);
-        assert_eq!(to_borderless, 2);
-        assert_eq!(to_windowed, 1);
-        assert_eq!(
-            after_failure, 1,
-            "a failed switch reports the unchanged (windowed) mode"
-        );
-        assert_eq!(unregistered, 0);
+    fn fixed_style_strips_resize_and_maximize_and_keeps_chrome() {
+        let s = fixed_style(WS_OVERLAPPEDWINDOW.0);
+        assert_eq!(s & WS_THICKFRAME.0, 0);
+        assert_eq!(s & WS_MAXIMIZEBOX.0, 0);
+        assert_eq!(s & WS_POPUP.0, 0);
+        assert_ne!(s & WS_CAPTION.0, 0);
+        assert_ne!(s & WS_SYSMENU.0, 0);
+        assert_ne!(s & WS_MINIMIZEBOX.0, 0);
+    }
+
+    #[test]
+    fn fit_to_work_centers_fitting_window_and_scales_oversized_window() {
+        let work = RECT { left: 0, top: 0, right: 3440, bottom: 1392 };
+        assert_eq!(fit_to_work(work, 1926, 1235), (757, 78, 1926, 1235));
+        let (l, t, w, h) = fit_to_work(work, 3446, 1475);
+        assert!(w <= 3440 && h <= 1392 && l >= 0 && t >= 0);
     }
 }
 

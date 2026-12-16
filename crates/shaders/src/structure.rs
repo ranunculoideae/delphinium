@@ -65,6 +65,12 @@ pub enum Atom {
     Opaque(Value, Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// The lane is not a pixel program's helper lane: EXEC as a program that enters
+    /// whole-quad mode (`s_wqm` of EXEC) starts, which a copy of it tells apart from the
+    /// helper lanes whole-quad mode adds (`s_andn2 exec, saved`, which 909d7b7af414d9e0
+    /// PS_DeferredTextured counts in each quad). Read as data only: guards and branches
+    /// take it as true, as a host helper lane's side effects are dropped.
+    NotHelper,
 }
 
 impl Atom {
@@ -74,7 +80,7 @@ impl Atom {
         let (a, b) = match self {
             Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::QuadLive(v) => (Some(v), None),
             Atom::Opaque(lo, hi) => (Some(lo), (hi != lo).then_some(hi)),
-            Atom::Constant(_) => (None, None),
+            Atom::Constant(_) | Atom::NotHelper => (None, None),
         };
         a.into_iter().chain(b)
     }
@@ -680,6 +686,14 @@ impl Bools {
         }
     }
 
+    /// `b` with every lane taken as no helper lane ([`Atom::NotHelper`]).
+    fn unhelped(&mut self, b: Bool) -> Bool {
+        match self.ids.get(&Atom::NotHelper) {
+            Some(&v) => self.restrict_many(b, &[(v, true)], &mut Map::default()),
+            None => b,
+        }
+    }
+
     fn restrict_many(&mut self, b: Bool, forced: &[(u32, bool)], memo: &mut Map<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || forced.is_empty() || bv > forced[forced.len() - 1].0 {
@@ -910,7 +924,63 @@ fn a_panic_inside_without_live_quads_restores_the_setting_before() {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_wide(program, &HashSet::new())
+    let mut st = structure_wide(program, &HashSet::new())?;
+    let wide = helper_branches(program, &mut st);
+    if wide.is_empty() {
+        return Ok(st);
+    }
+    structure_wide_from(program, &wide, Some(&st))
+}
+
+/// The blocks of a pixel program closed by a branch on a lane mask made from values that
+/// tell its helper lanes apart ([`Atom::NotHelper`]): the way the console wave goes hangs
+/// on whether some quad of it has helper lanes (909d7b7af414d9e0 PS_DeferredTextured sums
+/// its values across each quad where no quad of the wave has any), so the host wave takes
+/// it as one too ([`structure_wide`]), not each lane its own way.
+fn helper_branches(p: &Program, st: &mut Structured) -> HashSet<usize> {
+    let Some(&nh) = st.bools.ids.get(&Atom::NotHelper) else {
+        return HashSet::new();
+    };
+    // (EXEC, which every vector instruction reads, holds the lanes that run, not data)
+    let exec = |r: &Reg| matches!(*r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    // The masks that tell a helper lane apart: its bit may be set, and not as another
+    // lane's (not a mask made from EXEC past whole-quad mode, whose helper lanes are out).
+    let helpers: HashSet<Value> = (st.masks.iter())
+        .filter(|&(_, &m)| {
+            let helper = st.bools.restrict_many(m, &[(nh, false)], &mut Map::default());
+            helper != Bool::FALSE && helper != st.bools.restrict_many(m, &[(nh, true)], &mut Map::default())
+        })
+        .map(|(&v, _)| v)
+        .collect();
+    let helped = |v: &Value| helpers.contains(v);
+    let mut made: HashSet<Value> = HashSet::new();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for b in &p.blocks {
+            for phi in &b.phis {
+                if phi.args.iter().any(|a| made.contains(a)) {
+                    grew |= made.insert(phi.value);
+                }
+            }
+            for i in &b.insts {
+                let ops = crate::ir::operand_reads(p, i);
+                let vector = matches!(i.fields, Fields::Valu(_));
+                let from = |(r, v): &(Reg, Value)| {
+                    !exec(r) && ops.contains(r) && (made.contains(v) || vector && helped(v))
+                };
+                if i.reads.iter().any(from) {
+                    for (_, v) in i.writes.iter().filter(|w| !exec(&w.0)) {
+                        grew |= made.insert(*v);
+                    }
+                }
+            }
+        }
+    }
+    let on_made = |i: &Inst| i.name().starts_with("s_cbranch") && i.reads.iter().any(|r| made.contains(&r.1));
+    (0..p.blocks.len())
+        .filter(|&b| st.wave_any[b].is_some() && p.blocks[b].insts.last().is_some_and(on_made))
+        .collect()
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -1148,7 +1218,13 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            // A pixel program (one that exports) entering whole-quad mode.
+            let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+            let wqm =
+                |i: &Inst| i.name().starts_with("s_wqm_b") && i.reads.iter().any(|r| r.1 == lo);
+            let pixel = insts().any(wqm) && insts().any(|i| matches!(i.fields, Fields::Exp { .. }));
+            let entry = if pixel { self.b.atom(Atom::NotHelper, 0) } else { Bool::TRUE };
+            self.masks.insert((lo, hi), entry);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
@@ -1289,6 +1365,14 @@ impl<'a> Lanes<'a> {
         let mut joined: Vec<(Value, usize, Vec<Bool>)> = Vec::new();
         let mut forced_buf = Vec::new();
         let mut restrict_memo: Map<Bool, Bool> = Map::default();
+        // Guards, branches and the lanes joins bring take every lane as no helper lane
+        // ([`Atom::NotHelper`]).
+        let helper = self.b.ids.get(&Atom::NotHelper).map(|&v| [(v, true)]);
+        let mut host_memo = Map::default();
+        let mut host = |b: &mut Bools, x: Bool| match &helper {
+            Some(f) => b.restrict_many(x, f, &mut host_memo),
+            None => x,
+        };
         for pj in phi_joins {
             let mut brought = Vec::new();
             let incoming: Vec<Bool> = pj
@@ -1299,6 +1383,7 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
+                    let m = host(&mut self.b, m);
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));
                     }
@@ -1317,7 +1402,7 @@ impl<'a> Lanes<'a> {
             .iter()
             .enumerate()
             .map(|(n, block)| {
-                let cn = cond[n];
+                let cn = host(b, cond[n]);
                 block
                     .insts
                     .iter()
@@ -1329,13 +1414,16 @@ impl<'a> Lanes<'a> {
                         {
                             None
                         }
-                        (&Some(e), _) => *gcache.entry((e, cn)).or_insert_with(|| {
-                            if b.implies(cn, e) {
-                                None
-                            } else {
-                                Some(b.given_in(e, cn, &mut forced_buf, &mut restrict_memo))
-                            }
-                        }),
+                        (&Some(e), _) => {
+                            let e = host(b, e);
+                            *gcache.entry((e, cn)).or_insert_with(|| {
+                                if b.implies(cn, e) {
+                                    None
+                                } else {
+                                    Some(b.given_in(e, cn, &mut forced_buf, &mut restrict_memo))
+                                }
+                            })
+                        }
                     })
                     .collect()
             })
@@ -1349,8 +1437,8 @@ impl<'a> Lanes<'a> {
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => {
-                    let w = self.when[n].unwrap_or(Bool::FALSE);
-                    let cn = cond[n];
+                    let w = host(b, self.when[n].unwrap_or(Bool::FALSE));
+                    let cn = host(b, cond[n]);
                     let when = *when_cache
                         .entry((w, cn))
                         .or_insert_with(|| b.given_in(w, cn, &mut forced_buf, &mut restrict_memo));
@@ -1459,6 +1547,15 @@ impl<'a> Lanes<'a> {
         }
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
+        }
+        // A quad's live lanes, which its lowering takes the helper lanes out of.
+        let quads: Vec<Key> = (self.masks.keys())
+            .filter(|k| self.b.ids.contains_key(&Atom::QuadLive(k.0)))
+            .copied()
+            .collect();
+        for k in quads {
+            let m = host(&mut self.b, self.masks[&k]);
+            self.masks.insert(k, m);
         }
         Ok(Structured {
             settled: (self.unresolved.clone(), self.derived_phis.clone()),
@@ -1897,7 +1994,11 @@ impl<'a> Lanes<'a> {
                 }
             }
             Fields::Valu(v) => {
+                // A compare's bit is 0 in a lane EXEC leaves out. For a helper lane out of
+                // EXEC (past whole-quad mode) the host takes the compare's own result: no
+                // derivative reads it there.
                 let exec = self.exec(inst);
+                let exec = self.b.unhelped(exec);
                 let lane = |l: &mut Self, k: Key| {
                     let born = l.born(k.0);
                     let a = l.b.atom(Atom::Lane(k.0), born);

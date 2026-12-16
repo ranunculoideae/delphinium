@@ -210,6 +210,7 @@ pub const USER_VIEW_AT: u32 = 0x10c;
 pub mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    pub const DOUBLE_EXTENSIONS: u64 = 1 << 6;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -699,7 +700,9 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         {
-            self.m.optimise(super::bitcode::opt::MODULE);
+            use super::bitcode::opt::{MODULE, REUSE};
+            let passes = if super::by_hash::current_lowering().recompute { MODULE & !REUSE } else { MODULE };
+            self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
@@ -720,6 +723,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.double_fma {
+                self.flags |= flags::DOUBLE_EXTENSIONS;
             }
             if used.halves {
                 self.flags |= flags::NATIVE_HALVES;
@@ -1021,7 +1027,10 @@ impl Shader {
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
         let six = i32c(&mut self, 6);
-        let version = self.m.md_node(vec![Some(one), Some(six)]);
+        // WaveOpsIncludeHelperLanes requires shader model 6.7.
+        let minor = if self.pixel && self.m.include_quad_helpers() { 7u32 } else { 6 };
+        let revision = if minor == 7 { i32c(&mut self, 7) } else { six };
+        let version = self.m.md_node(vec![Some(one), Some(revision)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
@@ -1033,7 +1042,7 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
+        let sm = self.m.md_node(vec![Some(name), Some(six), Some(revision)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
@@ -1045,12 +1054,29 @@ impl Shader {
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
+        // Combining symmetric Gaussian taps before multiplying loses
+        // the rounding after the first half-precision multiply-add.
+        // Reassociation before the star hash changes the twinkle phase.
+        // Factoring the shared multiplier out of two WaterSim FMAs
+        // changes the fractional part used for the particle seed on RADV.
+        // Native AMD fuses the original operations but splits precise FMads.
+        let rules = super::by_hash::current_lowering();
+        // Otherwise RADV can combine the high and low terms before
+        // forming the inverse square root residual in the Octa passes.
+        // Trail readback sums four clamped samples with an exact 1/4
+        // weight. Reassociation changes the result even without fusion.
+        if rules.occlusion_depth || rules.ray_prepass || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || rules.trail_readback || rules.alpha_blur || rules.star_hash || rules.spline_estimate || (rules.water_seed && super::lower::under_wine()) || rules.pre_skin_hit || (rules.interior_color && super::lower::under_wine()) || rules.ray_miss || rules.volumetric_miss || rules.octa_projection {
+            // For pre-skin hits, keep the two fused subtractions forming
+            // the third barycentric weight (1 - u/4095 - v/4095).
+            let factor = rules.pre_skin_hit.then_some((-1.0f32 / 4095.0).to_bits());
+            self.m.precise_mads(rules.alpha_blur, factor);
+        }
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
+        dxil.extend((kind << 16 | 0x60 | minor).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend((0x100 | minor).to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
@@ -1058,6 +1084,9 @@ impl Shader {
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
+        }
+        if self.flags & flags::DOUBLE_EXTENSIONS != 0 {
+            features |= 0x20;
         }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
@@ -1096,8 +1125,8 @@ impl Shader {
             features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        let isg1 = container::versioned_signature(&self.inputs, true, minor == 7);
+        let osg1 = container::versioned_signature(&self.outputs, false, minor == 7);
         let flag = if self.pixel {
             self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
@@ -1180,6 +1209,37 @@ impl Shader {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    #[test]
+    fn pixel_wave_reads_feeding_quad_reads_include_helpers() {
+        for helper in [false, true] {
+            let mut s = Shader::new(true);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let col = s.m.i8(0);
+            let i32t = s.t.i32;
+            let x = if helper {
+                let h = s.op(b, "isHelperLane.i1", Attr::ReadOnly, s.t.i1, 221, &[]);
+                s.m.select(b, h, one, zero)
+            } else {
+                s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+            };
+            let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+            let value = s.m.bin(b, Bin::Add, first, x);
+            let across = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[value, one]);
+            s.outputs.push(SigElement {
+                name: "SV_Target".into(), index: 0, kind: 16, comp: 5, interp: 0,
+                row: Some(0), col: 0, cols: 1, usage: 1, half: false,
+            });
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, across]);
+            s.m.terminate(b, Term::Ret);
+            let bytes = s.finish();
+            let at = bytes.windows(4).position(|p| p == b"DXIL").unwrap();
+            assert_eq!(bytes[at + 8], if helper { 0x67 } else { 0x66 });
+            assert_eq!(bytes[at + 20], if helper { 7 } else { 6 });
+        }
+    }
 
     fn slow_op(
         s: &mut Shader,

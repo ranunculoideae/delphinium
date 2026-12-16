@@ -542,6 +542,7 @@ dependencies = [
  "shaders",
  "walkdir",
  "windows",
+ "windows-sys",
 ]
 
 [[package]]

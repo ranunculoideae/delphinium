@@ -336,6 +336,24 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// Fits a 16:9 overlay plane cleanly inside a non-16:9 native output viewport:
+/// pillarboxed on wider outputs (e.g. 21:9), letterboxed on taller outputs (e.g. 16:10).
+fn native_overlay_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2], source: (u64, u32)) -> D3D12_VIEWPORT {
+    if size[0] > 0 && size[1] > 0 && source.1 > 0 && source.0 * 9 == u64::from(source.1) * 16 {
+        let share = (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+        if share < 1.0 {
+            let width = vp.Width * share;
+            vp.TopLeftX += (vp.Width - width) * 0.5;
+            vp.Width = width;
+        } else if share > 1.0 {
+            let height = vp.Height / share;
+            vp.TopLeftY += (vp.Height - height) * 0.5;
+            vp.Height = height;
+        }
+    }
+    vp
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -383,11 +401,7 @@ pub(crate) fn record(
         });
         if blend && crate::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            vp = native_overlay_viewport(vp, size, (source.Width, source.Height));
         }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -404,6 +418,24 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_overlay_viewport_pillarboxes_ultrawide_and_letterboxes_16_10() {
+        let base = |w: u32, h: u32| D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: w as f32,
+            Height: h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let uw = native_overlay_viewport(base(3440, 1440), [3440, 1440], (3840, 2160));
+        assert!((uw.Width - 2560.0).abs() < 1e-2 && (uw.TopLeftX - 440.0).abs() < 1e-2);
+        assert!((uw.Height - 1440.0).abs() < 1e-2 && uw.TopLeftY.abs() < 1e-2);
+        let tall = native_overlay_viewport(base(1920, 1200), [1920, 1200], (1920, 1080));
+        assert!((tall.Width - 1920.0).abs() < 1e-2 && tall.TopLeftX.abs() < 1e-2);
+        assert!((tall.Height - 1080.0).abs() < 1e-2 && (tall.TopLeftY - 60.0).abs() < 1e-2);
+    }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)

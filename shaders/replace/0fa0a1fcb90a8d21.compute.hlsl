@@ -71,8 +71,8 @@
 //   came in with) are its guard on the walks' loops, which the queries do not have;
 // - the title memory by address (t254, t255, u253), which only the walks and the reads above used, is not
 //   declared: no memory_copy_* call is left.
-// The rest is the translation as it came: every name is a number of the decompile; the program's stores,
-// their targets and their count are the translation's.
+// Each ray increments its selected bins directly. The wave loop in the translation
+// combined these increments by ID. Only the final counts are consumed.
 //
 // Not established:
 // - that the host's facing (CandidateTriangleFrontFace, with the instance's flags) and back-face culling
@@ -105,33 +105,7 @@ RWByteAddressBuffer rt_instances0 : register(u248, space1);
 // The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 site 2) at dword 3b lanes at its
 // position test, 3b + 1 lanes with positions, 3b + 2 normals of length 0; dword 12 lanes at the
 // facing test, 13 lanes passing it.
-RWByteAddressBuffer rt_counts : register(u252, space1);
-#define RT_NONE 4294967295u
-#define RT_COUNTS_AT 34000u
-// The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
-// RT_NONE (no copy, or no such triangle in it).
-uint rt_triangle(uint copy, uint geometry, uint primitive)
-{
-    if (copy == RT_NONE)
-        return RT_NONE;
-    uint geometries = rt_pool.Load(copy);
-    if (geometry >= geometries)
-        return RT_NONE;
-    uint2 first = rt_pool.Load2(copy + 4u + 4u * geometry);
-    if (primitive >= first.y - first.x)
-        return RT_NONE;
-    return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
-}
-// Adds the active lanes where `lanes` holds to counter `i`, once a wave.
-void rt_count(uint i, bool lanes)
-{
-    uint n = WaveActiveCountBits(lanes);
-    if (WaveIsFirstLane() && n != 0u)
-    {
-        uint was;
-        rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
-    }
-}
+#include "rt_triangle.hlsli"
 cbuffer _63_65 : register(b0, space0)
 {
     float4 _65_m0[5] : packoffset(c0);
@@ -6056,95 +6030,27 @@ void comp_main()
         _18656 = 65535u;
         _18657 = 65535u;
     }
-    uint _18662 = min((((_172 + 320u) >> 5u) << 2u), 2147483584u);
-    uint _18666;
-    uint _18663 = 0u;
-    uint _18665 = 1u;
-    bool _18667;
-    for (;;)
+    // Each valid ray contributes once to each selected bin. Neither
+    // counter returns an offset used by the shader.
+    if (_18657 != 65535u)
     {
-        _18667 = 0u != _18665;
-        if (_18667)
-        {
-            uint _18668 = WaveReadLaneFirst(_18657);
-            bool _18669 = 65535u != _18657;
-            bool _18670 = _18668 == _18657;
-            if (!(_18669 ? (!_18670) : true))
-            {
-                bool _18673 = _18669 && _18670;
-                uint _18675 = WaveActiveSum(uint(_18673));
-                if (firstbitlow(WaveActiveBallot(_18673).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18687 = _18668 * 4u;
-                    uint _18692 = asuint(asfloat(table_lists.Load<uint>((_18662 >> 2u) * 4 + 0)));
-                    uint _18700 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18692, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18701 = _18687 + _18700;
-                    uint _18709;
-                    heap_RWByteAddressBuffer(min(_18692, NULL_SLOT)).InterlockedAdd((min(((_18701 < _18700) ? _18687 : _18701), 2147483584u) >> 2u) * 4 + 0, _18675, _18709);
-                }
-            }
-            _18666 = 1u ^ uint(_18670);
-        }
-        else
-        {
-            _18666 = 0u;
-        }
-        uint _18664 = _18663 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18666).x) != 0u) && (_18664 < 4096u))
-        {
-            _18663 = _18664;
-            _18665 = _18666;
-            continue;
-        }
-        else
-        {
-            break;
-        }
+        uint tableOffset = min((((_172 + 320u) >> 5u) << 2u), 2147483584u);
+        uint byteOffset = _18657 * 4u;
+        uint descriptor = asuint(asfloat(table_lists.Load<uint>((tableOffset >> 2u) * 4 + 0)));
+        uint shift = asuint(asfloat(view_shifts.Load<uint>((min((min(descriptor, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint shifted = byteOffset + shift;
+        uint unused;
+        heap_RWByteAddressBuffer(min(descriptor, NULL_SLOT)).InterlockedAdd((min(((shifted < shift) ? byteOffset : shifted), 2147483584u) >> 2u) * 4 + 0, 1u, unused);
     }
-    uint _18723 = min((((_172 + 448u) >> 5u) << 2u), 2147483584u);
-    uint _18727;
-    uint _18724 = 0u;
-    uint _18726 = 1u;
-    bool _18728;
-    for (;;)
+    if (_18656 != 65535u)
     {
-        _18728 = 0u != _18726;
-        if (_18728)
-        {
-            uint _18729 = WaveReadLaneFirst(_18656);
-            bool _18730 = 65535u != _18656;
-            bool _18731 = _18729 == _18656;
-            if (!(_18730 ? (!_18731) : true))
-            {
-                bool _18734 = _18730 && _18731;
-                uint _18736 = WaveActiveSum(uint(_18734));
-                if (firstbitlow(WaveActiveBallot(_18734).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18748 = _18729 * 4u;
-                    uint _18753 = asuint(asfloat(table_lists.Load<uint>((_18723 >> 2u) * 4 + 0)));
-                    uint _18761 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18753, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18762 = _18748 + _18761;
-                    uint _18770;
-                    heap_RWByteAddressBuffer(min(_18753, NULL_SLOT)).InterlockedAdd((min(((_18762 < _18761) ? _18748 : _18762), 2147483584u) >> 2u) * 4 + 0, _18736, _18770);
-                }
-            }
-            _18727 = 1u ^ uint(_18731);
-        }
-        else
-        {
-            _18727 = 0u;
-        }
-        uint _18725 = _18724 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18727).x) != 0u) && (_18725 < 4096u))
-        {
-            _18724 = _18725;
-            _18726 = _18727;
-            continue;
-        }
-        else
-        {
-            break;
-        }
+        uint tableOffset = min((((_172 + 448u) >> 5u) << 2u), 2147483584u);
+        uint byteOffset = _18656 * 4u;
+        uint descriptor = asuint(asfloat(table_lists.Load<uint>((tableOffset >> 2u) * 4 + 0)));
+        uint shift = asuint(asfloat(view_shifts.Load<uint>((min((min(descriptor, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint shifted = byteOffset + shift;
+        uint unused;
+        heap_RWByteAddressBuffer(min(descriptor, NULL_SLOT)).InterlockedAdd((min(((shifted < shift) ? byteOffset : shifted), 2147483584u) >> 2u) * 4 + 0, 1u, unused);
     }
 }
 

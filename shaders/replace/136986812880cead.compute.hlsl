@@ -453,10 +453,14 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                     precise float kk = sat(mad_legacy(20.0f, -(hn - s91), 1.0f));
                     gw = mul_legacy(k.a9c, mul_legacy(kk, g));
                 }
-                precise float rx2 = cx + qx, ry2 = cy + qy, rz2 = cz + qz;
-                gxn = sat(mad(mul_legacy(s83, rx2), 0.5f, 0.5f));
-                gyn = sat(mad(mul_legacy(s83, ry2), 0.5f, 0.5f));
-                gzn = sat(mad(mul_legacy(s83, rz2), 0.5f, 0.5f));
+                // 0xd2c-0xd34 update v20-v22 in place. Both the grid lookup and
+                // the light transforms use this position relative to the eye.
+                qx = cx + qx;
+                qy = cy + qy;
+                qz = cz + qz;
+                gxn = sat(mad(mul_legacy(s83, qx), 0.5f, 0.5f));
+                gyn = sat(mad(mul_legacy(s83, qy), 0.5f, 0.5f));
+                gzn = sat(mad(mul_legacy(s83, qz), 0.5f, 0.5f));
                 sg = float3(mad(k.c3a0.x, gw, sg.x), mad(k.c3a0.y, gw, sg.y), mad(k.c3a0.z, gw, sg.z));
             }
 

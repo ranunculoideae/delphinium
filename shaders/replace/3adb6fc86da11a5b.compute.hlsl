@@ -2772,48 +2772,15 @@ void comp_main()
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_81 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min(((_144 << 7u) + _143), 134217727u)] = asfloat(_12035).xxxx;
     }
     uint _12058 = min((((_81 + 256u) >> 5u) << 2u), 2147483584u);
-    uint _12062;
-    uint _12059 = 0u;
-    uint _12061 = 1u;
-    bool _12063;
-    for (;;)
+    // The counter at table 1 entry 8 only needs the total. Skip misses.
+    if (_12035 != 65535u)
     {
-        _12063 = 0u != _12061;
-        if (_12063)
-        {
-            uint _12064 = WaveReadLaneFirst(_12035);
-            bool _12065 = _12064 == _12035;
-            if (!(_12036 ? (!_12065) : true))
-            {
-                bool _12068 = _12036 && _12065;
-                uint _12070 = WaveActiveSum(uint(_12068));
-                if (firstbitlow(WaveActiveBallot(_12068).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _12082 = _12064 * 4u;
-                    uint _12087 = asuint(asfloat(table_lists.Load<uint>((_12058 >> 2u) * 4 + 0)));
-                    uint _12095 = asuint(asfloat(view_shifts.Load<uint>((min((min(_12087, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _12096 = _12082 + _12095;
-                    uint _12104;
-                    heap_RWByteAddressBuffer(min(_12087, NULL_SLOT)).InterlockedAdd((min(((_12096 < _12095) ? _12082 : _12096), 2147483584u) >> 2u) * 4 + 0, _12070, _12104);
-                }
-            }
-            _12062 = 1u ^ uint(_12065);
-        }
-        else
-        {
-            _12062 = 0u;
-        }
-        uint _12060 = _12059 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _12062).x) != 0u) && (_12060 < 4096u))
-        {
-            _12059 = _12060;
-            _12061 = _12062;
-            continue;
-        }
-        else
-        {
-            break;
-        }
+        uint offset = _12035 * 4u;
+        uint slot = asuint(asfloat(table_lists.Load<uint>((_12058 >> 2u) * 4 + 0)));
+        uint shift = asuint(asfloat(view_shifts.Load<uint>((min((min(slot, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint address = offset + shift;
+        uint previous;
+        heap_RWByteAddressBuffer(min(slot, NULL_SLOT)).InterlockedAdd((min(((address < shift) ? offset : address), 2147483584u) >> 2u) * 4 + 0, 1u, previous);
     }
 }
 

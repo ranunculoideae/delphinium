@@ -29,12 +29,15 @@
 // max z and min z decide: the same band gives that band's class (1 in (H0, H3], 2 in (H3, H2] or (H1, H0], 0 at
 // or below H1), different bands 2.
 //
-// The append (0xf68-0xfb0): an atomic add of 1 at byte class * 64 + 32 of table +0x20's buffer, the old value o; the
+// Console append (0xf68-0xfb0): an atomic add of 1 at byte class * 64 + 32 of table +0x20's buffer, the old value o; the
 // word (y << 16) | x stored at element c6 * class + o of table +0x40's typed buffer (all four channels).
 //
-// Lanes. No wave operation and no group-shared memory. The group is one console wave of 32 (0x84; wave32: exec_lo,
-// vcc_lo), so the console lane is the thread's index in its group, and nothing here depends on how the host makes
-// waves. What the console moves between lanes, each lane loads for itself: the header's heights, which thread 0
+// On larger grids a wave whose active lanes agree on the class reserves
+// consecutive slots with one atomic add. The active prefix gives each
+// tile a distinct offset, including in a partial last group. Mixed waves
+// and single-group grids keep the individual adds.
+//
+// What the console moves between lanes, each lane loads for itself: the header's heights, which thread 0
 // loads by scalar loads at fixed bytes (0x3c, 0x48) and writes to LDS dwords 0 to 3 (0x5c, 0x70) for every lane
 // to read (0x314 on); the reciprocal's first-lane read (0xec), of a value made by per-lane arithmetic from c2
 // alone (0xa8-0xd0) under the exec it runs under; and the record of each pass of the two record loops, which the
@@ -92,8 +95,7 @@
 //   form, kept, is the host's division;
 // - the stride of table +0x0's view the console's indexed loads use in mode 2 (the view's own; the translation
 //   takes the used-resource entry's 44).
-// - the order of the tiles within a class's list: that of the atomic adds (0xf9c), which nothing in the program
-//   fixes, on the console or here.
+// - the order of the tiles within a class's list: different waves can reserve slots in any order.
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
@@ -335,8 +337,18 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // 0xf68-0xfb0: the append.
     uint ae = table_entry(0x20u);                                // 0xf68
     RWByteAddressBuffer args = ResourceDescriptorHeap[min(ae, NULL_SLOT)];
-    uint old;
-    args.InterlockedAdd((cls << 6u) + 32u + view_shift(ae), 1u, old);
+    uint counter = (cls << 6u) + 32u + view_shift(ae);
+    uint old = 0u;
+    if (cb0.w * cb0.z > 32u && WaveActiveAllEqual(cls))
+    {
+        uint count = WaveActiveCountBits(true);
+        if (WaveIsFirstLane()) args.InterlockedAdd(counter, count, old);
+        old = WaveReadLaneFirst(old) + WavePrefixCountBits(true);
+    }
+    else
+    {
+        args.InterlockedAdd(counter, 1u, old);
+    }
     RWBuffer<float4> list = ResourceDescriptorHeap[min(table_entry(0x40u), NULL_SLOT)];   // 0xf78
     list[min(cb1.z * cls + old, MAX_ELEMENT)] = asfloat((ty << 16u) | tx).xxxx;
 }
