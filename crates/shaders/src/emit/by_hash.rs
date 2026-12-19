@@ -3,7 +3,7 @@
 //! code never changes and a rule here is for good. A rule belongs here when only that program
 //! needs it; what many programs need is a rule of the translation itself.
 //!
-//! Three kinds of rule, each with the key available where it is consulted:
+//! Two kinds of rule, each with the key available where it is consulted:
 //!
 //! - Replaced code ([`CODE`]): a stretch of the program's GFX10 code is swapped for other
 //!   GFX10 code before the program is decoded (a program may have several such stretches),
@@ -12,26 +12,19 @@
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
 //!   that path holds.
-//! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
-//!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
-//!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
-//!   data): the 16 hex digits whose first 8 the `translate` tool prints as `~code` beside a
-//!   container's `#hash`.
-//!
-//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
-//!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
-//!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
+//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], and the
+//!   lowering lists [`ALIKE`],
+//!   [`OWN_BARRIERS`], [`EXCHANGED_ADDS`],
 //!   [`STRIPPED_GONE`]): a
-//!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
+//!   form chosen for the program in `emit`, or a lowering detail ([`rule`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
-//! Containers that differ only around the code share either of the first two keys, so such a
-//! rule holds for each of them; a rule of the third kind is for the one container.
+//! Containers with identical code share code replacements. The second
+//! kind of rule applies to a single container.
 
-use crate::dxbc::{Container, FourCC};
-use crate::ir::Reg;
+use crate::dxbc::Container;
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -61,10 +54,13 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    // Most programs have no candidate of this length. Hash the original
+    // code at most once, even when several patches apply to it.
+    let mut key = None;
     CODE.iter()
+        .filter(move |r| r.len == code.len())
         .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(move |r| r.fnv == *key.get_or_insert_with(|| code_key(code)))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -85,102 +81,6 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
-}
-
-/// A longer finite limit for one pixel loop, keyed by the unpatched
-/// code and the destination of its backward branch. Only these headers
-/// have reproduced terminating runs of 129 to 240 passes. Keep the
-/// normal bound for other loops, including others in the same shader.
-pub fn extended_pixel_loop(code: &[u8]) -> Option<(usize, u32)> {
-    const LOOPS: &[(usize, u64, usize)] = &[
-        (7872, 0x9eae4d80fd6bdcf4, 0x3a0), // 1e9c686eb2a4a178
-        (14656, 0x324b41aa97ea2a52, 0x2cf8), // 2d688b3b582b8352
-        (7424, 0x3a39dc1c2807bd11, 0x1108), // 41199df1fa943ef4
-        (832, 0x8dcbda3bf141feb8, 0x1d0), // 467e87cc8691a377
-        (1216, 0x72a096e0709b0eda, 0x280), // 497bb737ca8f97a6
-        (6336, 0xd08684ddf352d0c1, 0xcb8), // 791a92afb55bdaf6
-        (7680, 0x0300a5eac1d5396c, 0x11c8), // 80c81625ed7b681d
-        (1216, 0x298a0dd0497bff97, 0x280), // 9c3ef7535f6276e9
-        (12160, 0x611527a2edf60359, 0x2a0), // 9ffd73352d4b7f71
-        (832, 0x8ef316e9ad1b1c54, 0x1d0), // a8c15d25bd5372b5
-        (15168, 0x846a2fdd040395a9, 0x2eb8), // b0b1393933688a5a
-        (7872, 0xc34fbf5a23bbbcce, 0x3a0), // bd3765b1e7caa91f
-        (7232, 0xaee86e2c6d22a086, 0x398), // d9b95f2e50d28746
-        (7296, 0x057b555df9a61ca4, 0x1068), // f9c8ce960c057cf3
-    ];
-    let mut candidates = LOOPS.iter().filter(|&&(len, _, _)| len == code.len()).peekable();
-    candidates.peek()?;
-    let key = code_key(code);
-    let &(_, _, header) = candidates.find(|&&(_, hash, _)| hash == key)?;
-    Some((header, 256))
-}
-
-/// What is overridden for one program. The default overrides nothing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Rules {
-    /// Registers whose values coming into a join over one of its edges the console never
-    /// reads ([`Unread`]): the lowering takes those edges for dead (`Lower::live_edges`), so a
-    /// value without a host form there stops nothing. The entry's comment says why no lane
-    /// that comes that way reads them.
-    pub unread: &'static [Unread],
-}
-
-/// Registers no lane carries to a read over one edge into a join: the join's and the
-/// predecessor's block, each by the offset of its first instruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Unread {
-    pub join: usize,
-    pub from: usize,
-    pub regs: &'static [Reg],
-}
-
-/// (code hash, the saved container and the program's name, what is overridden).
-const TABLE: &[(u64, &str, Rules)] = include!("by_hash/rules.rs");
-
-/// The key of the program in `c`: see the module notes. None without a `DXIL` part.
-fn key(c: &Container) -> Option<u64> {
-    let code = c.part(FourCC::DXIL)?.data;
-    let hash = blake3::hash(code);
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&hash.as_bytes()[..8]);
-    Some(u64::from_be_bytes(first))
-}
-
-/// The rules of the program in `c`.
-pub(super) fn rules(c: &Container) -> Rules {
-    let Some(key) = key(c) else {
-        return Rules::default();
-    };
-    let Some(row) = TABLE.iter().find(|row| row.0 == key) else {
-        return Rules::default();
-    };
-    row.2
-}
-
-thread_local! {
-    /// The rules of the program being emitted on this thread ([`enter`]).
-    static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { unread: &[] }) };
-}
-
-/// Restores the rules that held before [`enter`] when dropped.
-pub(super) struct Entered(Rules);
-
-impl Drop for Entered {
-    fn drop(&mut self) {
-        CURRENT.set(self.0);
-    }
-}
-
-/// Makes `rules` the current ones on this thread until the result is dropped: the lowering
-/// reads them ([`current`]) for every form of the program it tries.
-pub(super) fn enter(rules: Rules) -> Entered {
-    Entered(CURRENT.replace(rules))
-}
-
-/// The rules of the program being emitted on this thread; none outside [`enter`].
-pub(super) fn current() -> Rules {
-    CURRENT.get()
 }
 
 /// What is done differently for a program.
@@ -241,21 +141,6 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
-/// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
-/// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
-/// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
-/// accesses need; the lanes the console keeps out of a region then stand at its `ds_read`s
-/// with whatever their address registers last held (the places of each program with its
-/// entries).
-// The same holds for every program that reads LDS under a guard; the rule is by hash only so
-// that the other programs' translations stay as they are.
-const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
-
-/// Whether the program with hash `h` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h)
-}
-
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -263,30 +148,6 @@ pub(super) fn idle_lds_reads(h: u64) -> bool {
 /// lane's own value (no exchange), and a branch on such values is one the wave takes
 /// together (the two host waves can meet behind it).
 const ALIKE: &[u64] = include!("by_hash/alike.rs");
-
-/// Programs whose LDS is read and written in one lane-branch region that only lanes of one
-/// half of the console wave enter (`lower::lds_meetings` with the lane's number): one host wave
-/// holds all of them, and the halves meet before and after the region.
-const HALF_WAVE_LDS: &[u64] = include!("by_hash/half_wave_lds.rs");
-
-/// Programs whose lane reads (`v_readlane_b32` at a lane of the other host wave, in a block
-/// every lane runs) that stand together in one block share their two group barriers, one LDS
-/// dword each (`Lower::lane_reads`).
-const BATCHED_LANE_READS: &[u64] = include!("by_hash/batched_lane_reads.rs");
-
-/// Programs that load a 4-dword buffer view from their table only to read its record count
-/// (dword 2) as a number, and use the view for nothing else (`Lower::descriptor_data`): the
-/// count is the host view's size over the stride of the program's used-resource entry, as for
-/// a view an instruction uses.
-const COUNTED_VIEWS: &[u64] = include!("by_hash/counted_views.rs");
-
-/// Programs whose immediate sampler is one of two constants by the branch the wave took
-/// (`Lower::chosen_samplers`): each constant gets a static sampler of its own, the sample is made
-/// with each at the same place and coordinates, and each channel is taken from the sample of the
-/// edge the wave came into the join by. The host has no sampler handle that control flow picks
-/// (neither a phi nor a select of handles), so the program does not translate otherwise. What
-/// the console code does, and the places of each program: with the entries.
-const CHOSEN_SAMPLERS: &[u64] = include!("by_hash/chosen_samplers.rs");
 
 /// Programs of several console waves per group, on a host of 32-lane waves, whose LDS needs no
 /// barrier beyond the console's own when each host wave runs as a wave of its own (local waves,
@@ -304,13 +165,6 @@ const CHOSEN_SAMPLERS: &[u64] = include!("by_hash/chosen_samplers.rs");
 /// inside the 32 KiB a host group may have. Every form of the program gets its LDS cut to that
 /// number, so the program must not reach past it: say in the entry what bounds its addresses.
 const OWN_BARRIERS: &[(u64, u32)] = include!("by_hash/own_barriers.rs");
-
-/// Pixel programs whose unordered views are all rasterizer ordered on the console (its
-/// primitive-ordered section, which waits for the earlier overlapping waves before it reads
-/// and writes them): every UAV handle of the program is declared rasterizer ordered
-/// (`Shader::heap_handle`). What in the console code shows which views the section orders:
-/// with the entries.
-const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 
 /// Compute programs whose LDS atomic adds (`ds_add_u32`, `ds_add_rtn_u32`) are emitted as a
 /// compare-exchange loop on the dword (`lower::Lower::lds_exchanged_add`) instead of an
@@ -343,18 +197,31 @@ const FLOAT_JOINS: &[u64] = &[
     0xff2afa5e9a460ff0,
 ];
 
-/// A vote assigns the two full host waves their halves of one console wave.
-/// Both translations passed the 16-seed console comparison on a wave32 target.
-const TWO_WAVE_VOTE: &[u64] = &[
-    0x2f03a2df10503cef,
-    0x660814153af43185,
-    0xa64f464c720ebaed,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MirrorScale {
+pub(super) enum TransformScale {
+    /// Normalize directions and project them onto the Octa tile grid.
+    Octa { reciprocals: &'static [usize], inverse_roots: &'static [usize] },
     Wide([usize; 2]),
     Float([usize; 2]),
+    Single(usize),
+    /// Lit transforms rotate a tangent basis. Some also normalize a
+    /// direction and export its clamped length.
+    Lit { reciprocals: &'static [usize], inverse_roots: &'static [usize], length: Option<usize> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TemporalStatic {
+    Base,
+    EntityMask,
+}
+
+impl TemporalStatic {
+    pub(super) fn alpha_load(self, offset: usize) -> bool {
+        match self {
+            Self::Base => (0x424..=0x49c).contains(&offset),
+            Self::EntityMask => matches!(offset, 0x108 | 0x120 | 0x128 | 0x14c | 0x158 | 0x17c | 0x1e8 | 0x1f4 | 0x328),
+        }
+    }
 }
 
 /// The lowering details switched on for one program. The default switches nothing on.
@@ -364,30 +231,38 @@ pub(super) struct Lowering {
     pub alike: bool,
     /// Use the two-wave form for water transmission even on wave64 adapters.
     pub water_wave32: bool,
+    /// Reduce the local-light tile in a single wave on native Windows.
+    pub water_extrema: bool,
     /// Preserve the four-tap history sum in PS_WaterUpdateWet.
     pub wet_sum: bool,
+    /// Preserve the sum of per-sample contributions to glass opacity.
+    pub glass_sum: bool,
     /// Keep the last two products in ptfx param5.y separate.
     pub particle_sum: bool,
     /// Round normalized shadow samples to nearest before filtering.
     pub shadow_mask_rne: bool,
-    /// Keep packed half texture coordinates through sampling in pedestrian prepasses.
-    pub ped_uv_rtz: bool,
+    /// Exponent feeding the volume weight 1 - exp2(x).
+    pub volume_weight: Option<usize>,
+    /// RGB material paths that only need the logarithm refined.
+    pub color_logs: Option<[u32; 3]>,
+    /// Log2 sites in a uniform RGB material decode.
+    pub deferred_srgb: Option<[u32; 3]>,
+    /// Pixel program that may pack two half conversions into a texture address.
+    pub packed_uv: bool,
     /// Refine the two viewport reciprocals used to address the depth image.
-    pub histogram_depth: bool,
+    pub histogram_depth: Option<[usize; 2]>,
     /// Correct occlusion bounds and projected depths before pyramid reduction.
     pub occlusion_depth: bool,
     /// Keep luminance bin centers and the final log ratio from drifting low.
     pub histogram_luminance: bool,
-    /// Refine the timestep reciprocal that limits shallow-water velocity.
-    pub water_timestep: bool,
+    /// Start of the shared ACES LUT color transform before range normalization.
+    pub aces_transform: Option<usize>,
     /// Round the packed state fed back by CS_UpdateProjDecalTrails.
     pub decal_trail_rne: bool,
     /// Preserve input rounding and the order of the Gaussian blur taps.
     pub alpha_blur: bool,
     /// Round the packed probe coefficients consumed by another spatial pass.
     pub probe_filter_rne: bool,
-    /// Guard the six dependent samples in the two heat haze passes.
-    pub heat_haze: bool,
     /// Clamp negative trail-map neighbor coordinates before conversion to uint.
     pub trail_coords: bool,
     /// Keep the four clamped gather samples in console addition order.
@@ -404,12 +279,14 @@ pub(super) struct Lowering {
     pub dynamic_particle: bool,
     /// Preserve the projected coordinates of two mirrored mesh variants.
     pub mirror_frame: bool,
-    /// Matrix rows with mixed fusion on native Windows mesh draws.
+    /// Projection multiply-adds with mixed fusion on native Windows draws.
     pub mesh_projection: &'static [usize],
-    /// Reciprocal scales for the two projected mirror coordinates.
-    pub mirror_scale: Option<MirrorScale>,
+    /// Preserve the local position before subtracting the instance transform.
+    pub pose_terms: bool,
+    /// Projection and tangent basis operations on native D3D.
+    pub transform_scale: Option<TransformScale>,
     /// Tangent sine and cosine, then the two deformation cosines on Wine.
-    pub skin_frame: Option<[usize; 4]>,
+    pub skin_frame: Option<super::feedback::SkinFrame>,
     /// Schedule vertex exports inside the active vertex branch.
     pub pedestrian: bool,
     /// Scope bin loads and increments share R32_UINT views.
@@ -421,17 +298,24 @@ pub(super) struct Lowering {
     /// Luminance-based weights in the 13-tap bloom filter.
     pub bloom_weights: bool,
     /// Refine temporal filter weights and protect the native alpha neighborhood.
-    pub temporal_static: bool,
+    pub temporal_static: Option<TemporalStatic>,
     /// Use explicit quad reads for the early composite downsample.
     pub composite_quad: bool,
     /// Refine a square root feeding a color or distance on Wine.
     pub length_sqrt: Option<usize>,
     /// The two square roots encoding strand material on G-buffer target 2.
     pub hair_sqrt: Option<[usize; 2]>,
+    /// Paired square roots encoding RGB for the third deferred target.
+    /// Some materials share one pair across all three channels.
+    pub deferred_roots: bool,
+    /// Sine and cosine of the packed tangent rotation.
+    pub tangent_rotation: bool,
+    /// Refine the frame and reconstructed normal in direct normal maps.
+    pub normal_frame: bool,
     /// Preserve the multiply-add order for projected decal hit interpolation.
     pub pre_skin_hit: bool,
     /// Preserve the WaterSim seed hash and refine its input coordinates.
-    pub water_seed: bool,
+    pub water_seed: Option<[usize; 2]>,
     /// A cube-coordinate reciprocal feeds the star twinkle hash.
     pub star_hash: bool,
     /// Refine the reciprocal feeding the packed dust normal.
@@ -440,18 +324,30 @@ pub(super) struct Lowering {
     pub wet_normal: bool,
     /// Refine the reciprocal before the wet underwater skin blend.
     pub wet_skin: bool,
+    /// Keep the alpha-clipped mirror normal stable.
+    pub mirror_normal: bool,
+    /// Refine the frame used to pack the BVH tangent angle on native Windows.
+    pub bvh_velocity: bool,
+    /// Normalize the underwater dust skin normal before packing it to 12 bits.
+    pub underwater_dust_skin: bool,
     /// Refine the wet decal view and surface normalization.
     pub wet_decal: bool,
     /// Keep the underwater dust decal projection stable on skin.
     pub dust_skin: bool,
+    /// Log2 locations of a complete sRGB decode and encode in a pixel pass.
+    pub srgb_round_trip: Option<super::feedback::RoundTrip>,
     /// Projection near zero selects the full default weathering decal.
     pub default_decal: bool,
+    /// Keep half sample results and conversions truncated in Octa and SLODFire pixels.
+    pub octa_pixel_rtz: bool,
+    /// Byte offset of the high-half green export conversion in OctaTint.
+    pub octa_tint_green: Option<usize>,
     /// Preserve the small projection residual in Octa parameter six.
     pub octa_projection: bool,
     /// Preserve small VFX texture rotations near a whole turn.
     pub vfx_rotation: bool,
     /// Preserve the direction and distance in reflection ray prepasses.
-    pub ray_prepass: bool,
+    pub ray_prepass: Option<super::feedback::RayPrepass>,
     /// Refine the interior color reciprocal and preserve FMad order on Wine.
     pub interior_color: bool,
     /// Preserve the miss shader's FMads and refine its ray direction and attenuation.
@@ -465,38 +361,29 @@ pub(super) struct Lowering {
     /// Keep the cutscene water patch decoder f32 FMAs fused.
     pub patch_decode: bool,
     /// Refine the logarithm and preserve NaN signs in packed probe endpoints.
-    pub probe_endpoints: bool,
+    pub probe_endpoints: Option<super::feedback::ProbeEndpoints>,
+    /// Reciprocals used to select packed partition indices.
+    pub probe_indices: Option<[u16; 4]>,
     /// Normalization and constraint projection in the spline estimate.
     pub spline_estimate: bool,
-    /// The footage dissolve compares the fractional part of 127507 times a cosine.
-    /// Refine its color reciprocals too. The original draws showed a shift toward zero.
-    pub dissolve: bool,
-    /// [`HALF_WAVE_LDS`].
-    pub halves: bool,
-    /// [`BATCHED_LANE_READS`].
-    pub batch: bool,
+    /// Preserve hue angles in the Hue and Color footage blends.
+    pub footage_hue: Option<[usize; 2]>,
+    /// Start of the RGB or hue blend following averaged samples.
+    pub blend_start: Option<usize>,
     /// Track both sides of nested pixel branches before the fire normal swizzles.
     pub fire_swizzle: bool,
-    /// [`COUNTED_VIEWS`].
-    pub counted: bool,
-    /// [`CHOSEN_SAMPLERS`].
-    pub chosen_samplers: bool,
     /// [`OWN_BARRIERS`]: the dwords of LDS the program's own arrays take.
     pub own_barriers: Option<u32>,
-    /// [`ORDERED_VIEWS`].
+    /// The pixel shader waits for overlapping waves before accessing its UAVs.
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
     /// [`FLOAT_JOINS`].
     pub float_joins: bool,
-    /// [`TWO_WAVE_VOTE`].
-    pub two_wave_vote: bool,
     /// Recompute expressions to shorten live ranges and reduce register pressure.
     pub recompute: bool,
     /// Keep the raw load types chosen during lowering.
     pub keep_raw_types: bool,
-    /// Refine shadow square roots for wave32 translations.
-    pub shadow_sqrt: bool,
     /// Share per-factor zero checks and refine material resolve square roots.
     pub material_resolve: bool,
     /// Flush subnormal scalar material flags in the two-layer resolve.
@@ -521,6 +408,35 @@ pub(super) struct Cascade {
     pub exchanges: u32,
 }
 
+/// A zero hit distance is valid. The Newton update divides by the
+/// root and can turn sqrt(0) into NaN on wave32 Wine even with the
+/// fallback select. The native instruction preserves zero.
+pub(super) fn native_material_sqrt() -> bool {
+    super::host_uses_wave32() && super::lower::under_wine()
+}
+
+impl Lowering {
+    // The optional transform starts at the load of the enable flag.
+    // The subsequent subtraction of the lower bound amplifies small
+    // errors near black, especially before the luminance power.
+    pub(super) fn in_aces_transform(&self, offset: usize) -> bool {
+        let Some(pc) = self.aces_transform else { return false };
+        // Refine the three color channels in each direction, leaving
+        // the two auxiliary channels and the blend weight native.
+        // The final pair raises normalized luminance to the configured power.
+        matches!(offset.wrapping_sub(pc),
+            0x134 | 0x148 | 0x14c | 0x170 | 0x17c | 0x194 |
+            0x244 | 0x260 | 0x274 | 0x290 | 0x2a4 | 0x2c0 |
+            0x404..=0x4c8 | 0x5dc | 0x5f4)
+    }
+
+    // Static model and box emitters need the compensated f32 root and
+    // angle paths. Keep the dynamic mesh rotation on its existing path.
+    pub(super) fn static_particle(&self) -> bool {
+        self.particle_roots && !self.dynamic_particle
+    }
+}
+
 static NVIDIA_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set alongside the host wave width before translating or opening shader caches.
@@ -529,19 +445,145 @@ pub fn set_nvidia_wine(enabled: bool) {
     NVIDIA_WINE.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether translations target NVIDIA through Wine. Include this in the shader cache key.
+pub fn nvidia_wine() -> bool {
+    NVIDIA_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn pedestrian_mesh(h: u64, nvidia_wine: bool, wave32: bool) -> bool {
     h == 0xf1b5cf2ca8935bc7 && nvidia_wine && wave32
 }
 
+/// Apply the same code-dependent decisions for emission and the shader cache.
+pub(super) fn program_lowering(h: u64, program: Option<&crate::native::NativeProgram>) -> Lowering {
+    let mut rules = lowering(h);
+    if let Some(p) = program
+        && matches!(p.io, crate::native::StageIo::Cs(io) if io.threads == [32, 32, 1])
+    {
+        rules.scope_bins = super::feedback::scope_bins(&p.code);
+    }
+    if let Some(p) = program
+        && matches!(p.io, crate::native::StageIo::Cs(io) if io.threads == [64, 1, 1] && io.lds_bytes() == 0)
+    {
+        rules.water_seed = super::feedback::particle_seed(&p.code);
+    }
+    rules.ordered_views = program.is_some_and(|p| p.ordered_wait().is_some());
+    let refine = super::host_uses_wave32() && super::lower::under_wine();
+    if let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+        && !p.wave64 && io.threads == [32, 1, 1] && io.lds_bytes() == 0
+        && super::lower::under_wine()
+    {
+        rules.skin_frame = super::feedback::skin_frame(&p.code);
+    }
+    if let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+        && p.wave64 && io.threads == [8, 8, 1] && io.lds_bytes() == 0
+    {
+        rules.probe_endpoints = super::feedback::probe_endpoints(&p.code);
+        if refine {
+            rules.probe_indices = super::feedback::probe_indices(&p.code);
+        }
+        // One wave reduces the tile directly into multiple mip outputs.
+        if p.used.iter().filter(|r| r.kind == crate::native::ResourceType::Uav).nth(1).is_some() {
+            rules.occlusion_depth = super::feedback::occlusion_depth(&p.code);
+        }
+    }
+    if let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+        && p.wave64 && io.threads == [8, 8, 1] && io.lds_bytes() == 512
+    {
+        let (prepass, mask) = super::feedback::shadow_tile(&p.code);
+        rules.shadow_mask_rne = mask;
+        if super::lower::under_wine() {
+            rules.ray_prepass = prepass;
+        }
+    }
+    if let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+        && p.wave64 && io.threads == [64, 1, 1] && io.lds_bytes() >= 512
+    {
+        let dynamic = io.lds_bytes() > 512;
+        rules.particle_roots = super::feedback::particle_emitter(&p.code, dynamic, super::lower::under_wine());
+        rules.dynamic_particle = dynamic && rules.particle_roots;
+    }
+    if let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+        && io.threads == [64, 1, 1] && io.lds_bytes() == 0
+        && super::feedback::pose_records(&p.code)
+    {
+        rules.pose_terms = !super::lower::under_wine();
+        if let Some(pc) = super::feedback::rotation_scale(&p.code) {
+            rules.transform_scale = Some(TransformScale::Single(pc));
+        }
+    }
+    if let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+    {
+        match (io.threads, io.lds_bytes()) {
+            ([16, 16, 1], 2048) => rules.histogram_depth = super::feedback::histogram_depth(&p.code),
+            ([256, 1, 1], 8192) if super::lower::under_wine() => {
+                rules.histogram_luminance = super::feedback::histogram_luminance(&p.code);
+            }
+            _ => {}
+        }
+    }
+    if refine && let Some(p) = program
+        && let crate::native::StageIo::Cs(io) = &p.io
+        && io.threads == [16, 16, 1]
+    {
+        rules.aces_transform = super::feedback::aces_transform(&p.code);
+    }
+    if (rules.wet_decal || rules.dust_skin || refine)
+        && let Some(p) = program.filter(|p| p.stage == crate::native::HwStage::Ps)
+    {
+        if refine && p.wave64 && matches!(&p.io, crate::native::StageIo::Ps { patches, .. } if patches.len() == 1) {
+            rules.footage_hue = super::feedback::footage_hue(&p.code);
+            rules.blend_start = super::feedback::blend_start(&p.code);
+        }
+        let features = super::feedback::pixel_features(&p.code);
+        rules.packed_uv = refine && super::feedback::may_pack_uv(&p.code, &features);
+        if features.srgb {
+            rules.srgb_round_trip = super::feedback::round_trip(&p.code);
+        }
+        // The alpha prepass exports volume weight in the third render target.
+        if refine && let crate::native::StageIo::Ps { patches, .. } = &p.io
+            && let Some(patch) = patches.iter().find(|patch| patch.mrt == 2)
+        {
+            if features.volume {
+                rules.volume_weight = super::feedback::volume_weight(&p.code);
+            }
+            if let Some(end) = rules.volume_weight
+                && let Some(pc) = super::feedback::alpha_ramp(&p.code[..end])
+            {
+                rules.transform_scale = Some(TransformScale::Single(pc));
+            }
+            // The IR resolves the reaching definitions during emission.
+            rules.deferred_roots = matches!(patch.code.as_slice(), [.., 0xf800002f, _]);
+            if features.srgb && patches.len() == 3 {
+                rules.color_logs = super::feedback::vector_srgb(&p.code, false)
+                    .or_else(|| super::feedback::deferred_srgb(&p.code));
+            }
+            if patches.iter().any(|p| p.mrt == 4) {
+                rules.normal_frame = features.frame && rules.deferred_roots && super::feedback::may_normalize_frame(&p.code);
+                rules.tangent_rotation = features.tangent && super::feedback::may_rotate_tangent(&p.code);
+                if features.srgb {
+                    rules.deferred_srgb = super::feedback::deferred_srgb(&p.code);
+                    if rules.deferred_srgb.is_none() {
+                        rules.color_logs = super::feedback::vector_srgb(&p.code, true);
+                    }
+                }
+            }
+        }
+    }
+    rules
+}
+
 /// The lowering details of the program with hash `h`.
 pub(super) fn lowering(h: u64) -> Lowering {
-    let dynamic_particle = matches!(h,
-        0x18d957e62926ed3e | 0x407eca669212d400 | 0x57f1b81de55c2842
-        | 0x5e3dd99e0f067aee | 0x9fe711566bec0d0a | 0xae0deeafe219c15c
-    );
     let pedestrian = pedestrian_mesh(
         h,
-        NVIDIA_WINE.load(std::sync::atomic::Ordering::Relaxed),
+        nvidia_wine(),
         super::host_uses_wave32(),
     );
     Lowering {
@@ -550,49 +592,29 @@ pub(super) fn lowering(h: u64) -> Lowering {
         // wave64 form. The wave32 lowering synchronizes the two halves
         // around the LDS depth reduction and the subsequent lane reads.
         particle_sum: matches!(h, 0x44a6539ff8525b85 | 0x980d5878e50db14d),
-        ped_uv_rtz: matches!(h,
-            0x052a80146cc1b286
-            | 0x05db8a177bb66526
-            | 0x0c599e61fa4582ab
-            | 0x192c80f67b746956
-            | 0x1e44c0cc2ee23081
-            | 0x22e569172a071c2f
-            | 0x255521fd05391ece
-            | 0x2a41d0f8d45ecfc1
-            | 0x2e051b57acc689d1
-            | 0x2e08a590fb9b7748
-            | 0x321c06c964d563a0
-            | 0x35c7e4da770a7405
-            | 0x49f21687300c63e4
-            | 0xd2aa6845b5aa168e
-            | 0xd31e97fde671abe0
-            | 0xdc71b12deb1427cd
-            | 0xe4c62b64e7214e8c
-            | 0xe513b24aeaae6aeb
-            | 0xe6e3b0d21343808e
-            | 0xeabc072e4b4f32ae
-            | 0xf2870c65cf916da2
-            | 0xf4813c7f045a7900
-            | 0xfa7e7cc07a9e4136
-            | 0xfcaa91a837300204
-        ) && super::lower::under_wine() && super::host_uses_wave32(),
-        shadow_mask_rne: matches!(h, 0xa7ea75e2653e54d1 | 0x0ea6fac38d096770),
-        histogram_luminance: matches!(h, 0x647d1f745d5a8a3a | 0xe622b718b6d9b057)
-            && super::lower::under_wine(),
-        histogram_depth: h == 0x214cae4f6e1ef745,
-        occlusion_depth: matches!(h,
-            0x142dd782c6bed4ac | 0x42683eebec081520 | 0x446b7f0228988447 |
-            0x5c2a6b23f101c148 | 0x9364301927f489d0 | 0xb2fbb4bf83182e3c |
-            0xb7ce97cc1bcf6e5b | 0xc2a5c61008f8c2aa | 0xc2feb7c3d36d4eff |
-            0xd7321db45f9b9ec5 | 0xde460401bbd12c39 | 0xec68a4e805ecba26),
-        water_timestep: matches!(h, 0x4548cef90aedb117 | 0xa90923c87088d4db),
+        color_logs: None,
+        deferred_srgb: None,
+        volume_weight: None,
+        packed_uv: false,
+        shadow_mask_rne: false,
+        aces_transform: None,
+        histogram_luminance: false,
+        histogram_depth: None,
+        occlusion_depth: false,
         decal_trail_rne: h == 0x42b9793b4aab6445,
-        dissolve: matches!(h, 0x007e40d70587a1b1 | 0x01fa5b1074b01cb5 | 0x1136c06c01ccc8d2 | 0x5214cf552d1db684 | 0x91a682a820e3c128),
+        blend_start: None,
+        footage_hue: None,
         // All three average horizontal pairs, then vertical pairs, and
         // only the top-left pixel writes the quarter-scaled result.
         composite_quad: matches!(h, 0x648649ea01675fc3 | 0x1965252b040ab7a1 | 0x6866a329e6c04b06)
             && !super::lower::under_wine(),
         length_sqrt: match h {
+            // The transformed distance controls the quantized weight
+            // in byte 30 of CS_InitSimBuffer records.
+            0xdbfb6f9d172b3a43 if super::host_uses_wave32() && super::lower::under_wine() => Some(0x9a0),
+            0xfe71a5c67edd3d84 if super::host_uses_wave32() && super::lower::under_wine() => Some(0x9b0),
+            // Mesh Octa subtracts three nearly equal projected distances from this length.
+            0x45f081396c2c59ba if !super::lower::under_wine() => Some(4316),
             // Interior resolves export the length alongside packed radiance.
             0x631d7f5bc2692fd2 => Some(104768),
             0xe82463dae16a79ee => Some(104864),
@@ -605,16 +627,23 @@ pub(super) fn lowering(h: u64) -> Lowering {
             0xc12ca3ba812789a5 | 0xf19d891fc6c59c34 => Some(33764),
             _ => None,
         },
+        deferred_roots: false,
+        tangent_rotation: false,
+        normal_frame: false,
         hair_sqrt: match h {
             0x0ce887704e52e51d => Some([3960, 4236]),
             0x4454eab1bf64eca9 => Some([4396, 4716]),
             _ => None,
         },
         pre_skin_hit: h == 0xa00c43b1ea2a7955 && super::lower::under_wine(),
-        water_seed: h == 0x1ca2cb0b96ae8daf,
+        water_seed: None,
+        underwater_dust_skin: h == 0x635fb84587970774 && !super::lower::under_wine(),
+        bvh_velocity: h == 0x3cf39f4495b908d0 && !super::lower::under_wine(),
+        mirror_normal: h == 0x7f0aad8f878f0f5b,
         wet_skin: h == 0x32b625e06f106d8c,
         wet_decal: h == 0x33076f25f1436137,
         dust_skin: h == 0xbc4241ef52a0fcea,
+        srgb_round_trip: None,
         default_decal: h == 0xb3fab6a7f39d1a6a,
         wet_normal: h == 0x979be1a39ef9a780,
         dust_normal: h == 0x19b016f8eefc8642,
@@ -623,34 +652,131 @@ pub(super) fn lowering(h: u64) -> Lowering {
         voxel_resolve: h == 0x3257f01e42c55983 && super::lower::under_wine(),
         interior_color: h == 0x9aa61fc93f91d095
             || (h == 0x5dc7c4abc75d1545 && super::lower::under_wine()),
-        ray_prepass: matches!(h,
-            0x7168dd781ca7efb9 | 0xd2b169b82f67ec5b | 0xedb8e66237fc38e6
-            | 0x049459e0c78e0d50 | 0x11276d0c8bbe180a
-        ) && super::lower::under_wine(),
+        ray_prepass: None,
         vfx_rotation: matches!(h, 0x5688b9f5564497f0 | 0x9c1c4d2e5a85fb46),
+        octa_pixel_rtz: matches!(h, 0x7115e46a79c78f98 | 0x659fe9cae59dbd88 | 0xb8ca32a6899b87fb | 0xea98bc1ec4cdf863) && !super::lower::under_wine(),
+        octa_tint_green: match h {
+            0x3dd324679c102356 if !super::lower::under_wine() => Some(0xe50),
+            0xafbd83c8d3eb99c3 if !super::lower::under_wine() => Some(0xc88),
+            _ => None,
+        },
         octa_projection: matches!(h, 0x2c4d89e197c8d862 | 0x6177c7e549659db2 | 0x6298b7be286f8d88 | 0x3e7798eea89d629b | 0x45f081396c2c59ba) && super::lower::under_wine(),
         patch_decode: h == 0x13bb8f0b03f87385 && !super::lower::under_wine(),
-        probe_endpoints: h == 0x5f371dd102a2f5da,
+        probe_endpoints: None,
+        probe_indices: None,
         glare_jitter: matches!(h, 0x691ab0d539b9f51e | 0x1fce7acf22f4114c | 0x09232bae5a0a5570 | 0x33752667e35cad09 | 0x357225cb9dbd788c | 0x839fde69821ee364 | 0x736a6cca2e05cb59 | 0x5760126ef26add10),
         star_hash: h == 0x6e750a37b1da6949,
         spline_estimate: h == 0xdeec5fb86d9cc5f3,
         transmission_weight: matches!(h, 0x1253722eb1910893 | 0x816603f9afe82213),
         bloom_weights: h == 0xc50fa56473d9f0cc,
-        temporal_static: h == 0xefbcf9dafcf131b4,
+        temporal_static: match h {
+            0xefbcf9dafcf131b4 => Some(TemporalStatic::Base),
+            0x5a9a7654ebd91aa1 => Some(TemporalStatic::EntityMask),
+            _ => None,
+        },
         weather_depth: h == 0x30be1c5169fd2b15,
-        scope_bins: matches!(h, 0x9db68c456da0163f | 0xd1cdaec01e134e40 | 0xe4a6014f583d79c2),
+        scope_bins: false,
         unpack_normal: h == 0x64fe9fa3cb71d57f && super::lower::under_wine(),
         bvh_angles: matches!(h, 0x81dc252c4d183e30 | 0x6b39336022e5e663 | 0x72f552f4553fb5f9)
             && super::lower::under_wine(),
-        dynamic_particle,
-        mirror_scale: match h {
-            0xe88c2d331b2376e1 if !super::lower::under_wine() => Some(MirrorScale::Wide([0x558, 0x56c])),
-            0xa3f4ebd9b4493142 | 0xedba2c5eef751fb0 if !super::lower::under_wine() => Some(MirrorScale::Wide([0x608, 0x61c])),
-            0xfe14a1f16ccff2d8 if !super::lower::under_wine() => Some(MirrorScale::Float([0x7b4, 0x7d0])),
+        dynamic_particle: false,
+        transform_scale: match h {
+            // Pose normalization and inverse weight both feed the packed position.
+            0xda1656ad2910e4c7 if super::host_uses_wave32() && super::lower::under_wine() =>
+                Some(TransformScale::Float([0x338, 0x6e8])),
+            0x45f081396c2c59ba if !super::lower::under_wine() =>
+                Some(TransformScale::Octa { reciprocals: &[2432, 4568, 4596, 4640], inverse_roots: &[1572, 1644, 2308, 2396, 3084, 3124, 3140, 4212] }),
+            0x2c4d89e197c8d862 if !super::lower::under_wine() => Some(TransformScale::Octa { reciprocals: &[1240], inverse_roots: &[352, 428, 608, 1104, 1204] }),
+            0x6177c7e549659db2 if !super::lower::under_wine() => Some(TransformScale::Octa { reciprocals: &[1252], inverse_roots: &[352, 428, 616, 1116, 1216] }),
+            0x3e7798eea89d629b if !super::lower::under_wine() => Some(TransformScale::Octa { reciprocals: &[1428], inverse_roots: &[452, 500, 600, 1272, 1392] }),
+            0x6298b7be286f8d88 if !super::lower::under_wine() => Some(TransformScale::Octa { reciprocals: &[1396], inverse_roots: &[460, 464, 728, 1272, 1360] }),
+            0xa2f4c380998f6582 if !super::lower::under_wine() => Some(TransformScale::Float([3048, 3068])),
+            0xc774e4edbd8e2f5e if !super::lower::under_wine() => Some(TransformScale::Float([3852, 3876])),
+            0xd906df088c16b334 if !super::lower::under_wine() => Some(TransformScale::Float([3780, 3804])),
+            0xd3c3b87a3c1d5702 if !super::lower::under_wine() => Some(TransformScale::Float([6324, 6344])),
+            0xe5face8b7b81929a if !super::lower::under_wine() => Some(TransformScale::Float([6324, 6344])),
+            0xe90fe05c7ae36da0 if !super::lower::under_wine() => Some(TransformScale::Float([6324, 6344])),
+            0xda5386c8a24f0916 if !super::lower::under_wine() =>
+                Some(TransformScale::Lit { reciprocals: &[876], inverse_roots: &[820, 1176, 1180, 2048], length: Some(2088) }),
+            0xdfe6f571c581cc23 | 0xe328a5035f143eab if !super::lower::under_wine() =>
+                Some(TransformScale::Lit { reciprocals: &[888], inverse_roots: &[832, 1188, 1192, 1900], length: Some(1880) }),
+            0xd0515370a5eb2123 | 0xf0f24c3237d3e89e if !super::lower::under_wine() =>
+                Some(TransformScale::Lit { reciprocals: &[880, 2036, 2220], inverse_roots: &[824, 1180, 1184], length: None }),
+            0xf4e1111b105e3a6a if !super::lower::under_wine() =>
+                Some(TransformScale::Lit { reciprocals: &[880, 2184, 2288], inverse_roots: &[824, 1180, 1184, 2028], length: Some(2048) }),
+            0xe88c2d331b2376e1 if !super::lower::under_wine() => Some(TransformScale::Wide([0x558, 0x56c])),
+            0xa3f4ebd9b4493142 | 0xedba2c5eef751fb0 if !super::lower::under_wine() => Some(TransformScale::Wide([0x608, 0x61c])),
+            0xfe14a1f16ccff2d8 if !super::lower::under_wine() => Some(TransformScale::Float([0x7b4, 0x7d0])),
             _ => None,
         },
+        pose_terms: false,
         mesh_projection: match h {
             _ if super::lower::under_wine() => &[],
+            0x45f081396c2c59ba => &[
+                // Decode and transform the Octa basis.
+                1380, 1392, 1564, 1568, 1604, 1616, 1628, 1636, 1640, 1840, 1852, 1876,
+                1900, 1904, 1908, 1940, 1956, 1972, 1992, 2000,
+                // Resolve the tile before rounding to its integer coordinates.
+                2300, 2304, 2340, 2344, 2348, 2352, 2356, 2360, 2388, 2392, 2428, 2436,
+                2444, 2452, 2460,
+                // Normalize and rotate the three tile directions.
+                2884, 2896, 2924, 2988, 2992, 2996, 3008, 3020, 3024, 3056, 3060, 3064,
+                3232, 3236, 3240, 3248, 3252, 3256, 3264, 3268, 3272, 3288, 3292, 3296,
+                3300, 3304, 3308, 3312, 3316, 3320,
+                // Keep the squared length and the three final subtractions fused.
+                4196, 4208, 4620, 4660, 4692,
+            ],
+            // Octa normalizes the three axes and clamps the camera height
+            // before selecting tiles. A split multiply-add can move a UV
+            // across a floor boundary even when the clip position agrees.
+            // The first two variants also project the unnormalized position
+            // onto the third axis. Splitting that dot product doubles the
+            // residual in parameter 6.z on draw 65.
+            0x2c4d89e197c8d862 => &[
+                304, 332, 364, 376, 384, 404, 796, 800, 812, 1096, 1100, 1148,
+                1152, 1156, 1160, 1164, 1168, 1184, 1200, 1236, 1244, 1252, 1260, 1268, 3312, 3332,
+            ],
+            0x6177c7e549659db2 => &[
+                304, 332, 376, 380, 404, 424, 796, 800, 812, 1108, 1112, 1160,
+                1164, 1168, 1172, 1176, 1180, 1196, 1212, 1248, 1256, 1264, 1272, 1280, 3220, 3228,
+            ],
+            0x3e7798eea89d629b => &[
+                412, 432, 440, 476, 540, 572, 964, 972, 980, 1264, 1268, 1316,
+                1320, 1324, 1348, 1352, 1356, 1372, 1388, 1424, 1432, 1440, 1448, 1456,
+            ],
+            0x6298b7be286f8d88 => &[
+                412, 420, 424, 432, 444, 448, 972, 980, 988, 1264, 1268, 1304,
+                1308, 1312, 1316, 1320, 1324, 1340, 1356, 1392, 1400, 1408, 1416, 1424,
+            ],
+            // Vertex decode and the matrix rows feeding the clip position.
+            0xb19899fa004770c4 => &[
+                580, 592, 600, 1780, 1784, 1788, 1792, 1800, 1804, 1808, 1812, 1864, 1868, 1872,
+                1876, 1884, 1888, 1892, 1896, 1904, 1908, 1912, 1916,
+            ],
+            0xba7904b0503f7c06 | 0xbf06a0c480212c47 => &[
+                628, 640, 648, 2132, 2172, 2176, 2192, 2196, 2232, 2244, 2248, 2328, 2332, 2336,
+                2340, 2348, 2352, 2356, 2360, 2364, 2368, 2372, 2376,
+            ],
+            0xc1016a59561bf81b => &[
+                548, 560, 568, 1328, 1336, 1344, 1360, 1364, 1368, 1380, 1384, 1388, 1420, 1424,
+                1428, 1432, 1440, 1444, 1448, 1452,
+            ],
+            0xd4914ab8801212eb => &[
+                604, 612, 620, 2112, 2144, 2152, 2192, 2196, 2204, 2256, 2272, 2312, 2316, 2320,
+                2324, 2328, 2340, 2356, 2368, 2372,
+            ],
+            0xddb540d68d5213bf => &[
+                724, 736, 744, 1992, 2124, 2156, 2192, 2212, 2228, 2232, 2236, 2248, 2252, 2320,
+                2324, 2328, 2332, 2340, 2344, 2348, 2352,
+            ],
+            0xefc42f899249f886 => &[
+                628, 640, 648, 2120, 2140, 2476, 2516, 2544, 2564, 2568, 2628, 2652, 2656, 2660,
+                2664, 2724, 2728, 2732, 2736, 2936, 2940, 2944, 2948,
+            ],
+            0xf9ff103b00507598 => &[
+                724, 736, 744, 2264, 2284, 2300, 2312, 2316, 2320, 2332, 2804, 2824, 2852, 2936,
+                2940, 2944, 2948, 3036, 3052, 3056, 3060,
+            ],
             0x3f102cae1c241ae5 => &[
                 1240, 1248, 1256, 2328, 2360, 2372, 2420, 2432, 2464, 2556, 2572, 2580,
                 2588, 2608, 2640, 2700, 2704, 2708, 2712, 2736, 2740, 2744, 2748, 2888, 2916,
@@ -670,9 +796,7 @@ pub(super) fn lowering(h: u64) -> Lowering {
             _ => &[],
         },
         mirror_frame: matches!(h, 0xc471b8f4967d296a | 0xe87d225c40a2134f) && !super::lower::under_wine(),
-        particle_roots: dynamic_particle || (super::lower::under_wine() && matches!(h,
-            0x06cf47dbd76827cd | 0x9662515112a3f961 | 0xcd5aaf9ca7c2d8ee | 0xdf3cf10a274e26ca
-        )),
+        particle_roots: false,
         // In these mirror transforms a split product can cancel a
         // direction before normalization or perturb the projected
         // position on native D3D. The two VFX skin shaders can
@@ -704,32 +828,23 @@ pub(super) fn lowering(h: u64) -> Lowering {
             | 0xd3022ba8427bc72c | 0xdd24ff46af3ae6ee | 0xe06a21f3cea46973 | 0xf16876929fa64f9f
         )),
         pedestrian,
-        skin_frame: match h {
-            _ if pedestrian => Some([0x69c, 0x6a8, 0x4798, 0x5508]),
-            0xfb332f777bae57fb => Some([0x9b40, 0x9b4c, 0xb5a0, 0xc258]),
-            0xebe4e53f031f5249 => Some([0x9f10, 0x9f1c, 0xbac4, 0xc774]),
-            0x512416d975ace48b => Some([0x8f3c, 0x8f48, 0xe2d0, 0xef88]),
-            0xaf2fa61072fabb44 => Some([0x930c, 0x9318, 0xe804, 0xf4b4]),
-            0xa31407f77c16d796 => Some([0x5e04, 0x5e10, 0x1061c, 0x112e0]),
-            _ => None,
-        }.filter(|_| pedestrian || super::lower::under_wine()),
+        skin_frame: pedestrian.then_some(super::feedback::SkinFrame {
+            rotation: [0x69c, 0x6a8, 0x4798, 0x5508],
+            falloff: None,
+        }),
         trail_readback: h == 0x4123439386c806cb,
         trail_coords: h == 0xd5cb9b9e4bae6429,
-        heat_haze: matches!(h, 0x2c2075d881142585 | 0x731a39171b568298),
         probe_filter_rne: h == 0x09b5889f51b2bf19,
         alpha_blur: matches!(h, 0x3d002bca51069e01 | 0xf753697c1c03772b),
+        glass_sum: h == 0x033ad459d9f03fa7 && !super::lower::under_wine(),
         wet_sum: h == 0x3a006d62d81ca297,
+        water_extrema: h == 0x6f225b641c5b0708 && !super::lower::under_wine(),
         water_wave32: matches!(h, 0x6871d6e4b3ac9a10 | 0x5dc3b25986622949 | 0xa10179ab7eda0dc3),
-        halves: HALF_WAVE_LDS.contains(&h),
-        batch: BATCHED_LANE_READS.contains(&h),
         fire_swizzle: h == 0xef3c26559cad6bc2,
-        counted: COUNTED_VIEWS.contains(&h),
-        chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
-        ordered_views: ORDERED_VIEWS.contains(&h),
+        ordered_views: false,
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         float_joins: FLOAT_JOINS.contains(&h),
-        two_wave_vote: TWO_WAVE_VOTE.contains(&h),
         // CS_GenerateShadowMasks_HairOnly on RTX 5090 uses 168 registers instead of 214.
         // One ray resolve also benefits (220 to 195). In another, keeping raw
         // load types saves registers (196 to 168) and recomputing does little.
@@ -744,7 +859,6 @@ pub(super) fn lowering(h: u64) -> Lowering {
         mesh_depth: h == 0x7558b9ba071bd644,
         material_resolve: h == 0x230256e20bfd61ab,
         layered_resolve: h == 0x9a6eb0b35e956927,
-        shadow_sqrt: h == 0x922e1d0ee1e19a85,
         keep_raw_types: matches!(h, 0x9a6eb0b35e956927 | 0x230256e20bfd61ab),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
@@ -757,17 +871,21 @@ thread_local! {
     static LOWERING: std::cell::Cell<Lowering> =
         const { std::cell::Cell::new(Lowering {
             alike: false,
+            water_extrema: false,
             water_wave32: false,
             wet_sum: false,
+            glass_sum: false,
             particle_sum: false,
             shadow_mask_rne: false,
-            ped_uv_rtz: false,
-            histogram_depth: false,
+            volume_weight: None,
+            color_logs: None,
+            deferred_srgb: None,
+            packed_uv: false,
+            histogram_depth: None,
             occlusion_depth: false,
             histogram_luminance: false,
-            water_timestep: false,
+            aces_transform: None,
             decal_trail_rne: false,
-            heat_haze: false,
             trail_coords: false,
             trail_readback: false,
             skin_frame: None,
@@ -777,7 +895,8 @@ thread_local! {
             dynamic_particle: false,
             mirror_frame: false,
             mesh_projection: &[],
-            mirror_scale: None,
+            pose_terms: false,
+            transform_scale: None,
             bvh_angles: false,
             unpack_normal: false,
             probe_filter_rne: false,
@@ -787,43 +906,48 @@ thread_local! {
             composite_quad: false,
             length_sqrt: None,
             hair_sqrt: None,
+            deferred_roots: false,
+            tangent_rotation: false,
+            normal_frame: false,
             pre_skin_hit: false,
-            water_seed: false,
+            water_seed: None,
             dust_normal: false,
             wet_normal: false,
+            underwater_dust_skin: false,
+            bvh_velocity: false,
+            mirror_normal: false,
             wet_skin: false,
             wet_decal: false,
             dust_skin: false,
+            srgb_round_trip: None,
             default_decal: false,
             ray_miss: false,
             volumetric_miss: false,
             voxel_resolve: false,
             interior_color: false,
-            ray_prepass: false,
+            ray_prepass: None,
             vfx_rotation: false,
+            octa_pixel_rtz: false,
+            octa_tint_green: None,
             octa_projection: false,
             glare_jitter: false,
             patch_decode: false,
-            probe_endpoints: false,
+            probe_endpoints: None,
+            probe_indices: None,
             star_hash: false,
             spline_estimate: false,
             transmission_weight: false,
             bloom_weights: false,
-            temporal_static: false,
-            dissolve: false,
-            halves: false,
-            batch: false,
+            temporal_static: None,
+            blend_start: None,
+            footage_hue: None,
             fire_swizzle: false,
-            counted: false,
-            chosen_samplers: false,
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
             float_joins: false,
-            two_wave_vote: false,
             recompute: false,
             keep_raw_types: false,
-            shadow_sqrt: false,
             material_resolve: false,
             layered_resolve: false,
             skinning: false,
@@ -850,7 +974,6 @@ pub(super) fn enter_lowering(mut l: Lowering) -> EnteredLowering {
     if !wave32 {
         l.serial_cascade = None;
     }
-    l.shadow_sqrt &= wave32;
     l.layered_resolve &= wave32;
     l.material_resolve |= l.layered_resolve;
     l.float_joins |= l.layered_resolve;
@@ -930,23 +1053,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
-    if let Some((header, limit)) = program.as_ref().and_then(|p| extended_pixel_loop(&p.code)) {
+    if let Some((header, limit)) = program.as_ref()
+        .filter(|p| p.stage == crate::native::HwStage::Ps)
+        .and_then(|p| super::extended_pixel_loop(&p.code)) {
         f.u64(30);
         f.usize(header);
         f.u32(limit);
-        any = true;
-    }
-    // [`TABLE`], by the code's key
-    let r = rules(&c);
-    if r != Rules::default() {
-        let Rules { unread } = r;
-        f.u64(2);
-        f.list(unread, |f, u| {
-            let Unread { join, from, regs } = u;
-            f.usize(*join);
-            f.usize(*from);
-            f.list(regs, |f, &r| f.reg(r));
-        });
         any = true;
     }
     // [`WHOLE`]
@@ -962,19 +1074,22 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    let l = lowering(h);
+    let l = program_lowering(h, program.as_ref());
     if l != Lowering::default() {
         let Lowering {
             fire_swizzle,
-            probe_endpoints, pedestrian,
-            dynamic_particle, mirror_frame, mesh_projection, mirror_scale,
-            water_wave32, wet_sum, particle_sum, ped_uv_rtz, shadow_mask_rne, occlusion_depth, histogram_depth, histogram_luminance, water_timestep, decal_trail_rne, alpha_blur, probe_filter_rne, heat_haze, trail_coords, trail_readback, skin_frame, skin_roots, particle_roots, bvh_angles, unpack_normal, scope_bins, weather_depth, transmission_weight, bloom_weights, temporal_static, composite_quad, length_sqrt, hair_sqrt, pre_skin_hit, water_seed, star_hash, dust_normal, wet_normal, wet_skin, wet_decal, dust_skin, default_decal, ray_miss, voxel_resolve, volumetric_miss, interior_color, ray_prepass, octa_projection, vfx_rotation, patch_decode, glare_jitter, spline_estimate, dissolve, alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
-            float_joins, two_wave_vote, recompute, keep_raw_types, shadow_sqrt, material_resolve, layered_resolve, mesh_depth, caustics, skinning, serial_cascade,
+            probe_endpoints, probe_indices, pedestrian,
+            dynamic_particle, mirror_frame, mesh_projection, pose_terms, transform_scale,
+            water_wave32, water_extrema, wet_sum, glass_sum, particle_sum, color_logs, deferred_srgb, volume_weight, packed_uv, shadow_mask_rne, occlusion_depth, histogram_depth, histogram_luminance, aces_transform, decal_trail_rne, alpha_blur, probe_filter_rne, trail_coords, trail_readback, skin_frame, skin_roots, particle_roots, bvh_angles, bvh_velocity, mirror_normal, unpack_normal, scope_bins, weather_depth, transmission_weight, bloom_weights, temporal_static, composite_quad, length_sqrt, hair_sqrt, deferred_roots, tangent_rotation, normal_frame, pre_skin_hit, water_seed, star_hash, dust_normal, wet_normal, wet_skin, underwater_dust_skin, wet_decal, dust_skin, srgb_round_trip, default_decal, ray_miss, voxel_resolve, volumetric_miss, interior_color, octa_pixel_rtz, octa_tint_green, ray_prepass, octa_projection, vfx_rotation, patch_decode, glare_jitter, spline_estimate, footage_hue, blend_start, alike, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            float_joins, recompute, keep_raw_types, material_resolve, layered_resolve, mesh_depth, caustics, skinning, serial_cascade,
         } = l;
         f.u64(4);
-        for on in [alike, halves, batch, counted, chosen_samplers] {
-            f.bool(on);
-        }
+        f.bool(alike);
+        // Former half-wave LDS, batch, count and sampler override slots in the cache key.
+        f.bool(false);
+        f.bool(false);
+        f.bool(false);
+        f.bool(false);
         match own_barriers {
             None => f.u64(0),
             Some(dwords) => {
@@ -988,11 +1103,29 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if particle_sum {
             f.u64(19);
         }
-        if ped_uv_rtz {
-            f.u64(0x706564757601);
+        if let Some(sites) = color_logs {
+            f.u64(0x7267626c6f6701);
+            for pc in sites { f.usize(pc as usize); }
+        }
+        if let Some(sites) = deferred_srgb {
+            f.u64(0x6d69726c6702);
+            for pc in sites {
+                f.usize(pc as usize);
+            }
+        }
+        if let Some(pc) = volume_weight {
+            f.u64(0x70656465787001);
+            f.usize(pc);
+        }
+        if packed_uv {
+            f.u64(0x7061636b757601);
         }
         if shadow_mask_rne {
             f.u64(21);
+        }
+        if let Some(pc) = aces_transform {
+            f.u64(0x6163657302);
+            f.usize(pc);
         }
         if histogram_luminance {
             f.u64(0x6c756d01);
@@ -1000,17 +1133,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if occlusion_depth {
             f.u64(0x6f636301);
         }
-        if histogram_depth {
+        if let Some(sites) = histogram_depth {
             f.u64(22);
-        }
-        if water_timestep {
-            f.u64(23);
+            for pc in sites { f.usize(pc); }
         }
         if decal_trail_rne {
             f.u64(24);
         }
-        if dissolve {
-            f.u64(0x6469737302);
+        if let Some(pc) = blend_start {
+            f.u64(0x626c656e6401);
+            f.usize(pc);
+        }
+        if let Some(bounds) = footage_hue {
+            f.u64(0x666f6f7402);
+            for pc in bounds { f.usize(pc); }
         }
         if spline_estimate {
             f.u64(0x73706c69);
@@ -1023,6 +1159,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(0x70656473);
             f.u64(pc as u64);
         }
+        if normal_frame {
+            f.u64(0x6e66726d01);
+        }
+        if tangent_rotation {
+            f.u64(0x74616e6701);
+        }
+        if deferred_roots {
+            f.u64(0x64667203);
+        }
         if let Some(pc) = hair_sqrt {
             f.u64(0x68616972);
             for offset in pc { f.u64(offset as u64); }
@@ -1030,8 +1175,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if pre_skin_hit {
             f.u64(0x70736874);
         }
-        if water_seed {
-            f.u64(if super::lower::under_wine() { 0x77736532 } else { 0x77736534 });
+        if water_seed.is_some() {
+            f.u64(if super::lower::under_wine() { 0x77736535 } else { 0x77736536 });
+        }
+        if let Some(sites) = srgb_round_trip {
+            f.u64(0x77737205);
+            for offset in sites.0 { f.u64(offset as u64); }
         }
         if default_decal {
             f.u64(if super::lower::under_wine() { 0x646563616c01 } else { 0x646563616c02 });
@@ -1040,7 +1189,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(if super::lower::under_wine() { 0x64736b31 } else { 0x64736b32 });
         }
         if wet_decal {
-            f.u64(if super::lower::under_wine() { 0x77646531 } else { 0x77646532 });
+            f.u64(if super::lower::under_wine() { 0x77646533 } else { 0x77646534 });
+        }
+        if underwater_dust_skin {
+            f.u64(0x75647331);
+        }
+        if bvh_velocity {
+            f.u64(0x62767631);
+        }
+        if mirror_normal {
+            f.u64(0x6d6e7631);
         }
         if wet_skin {
             f.u64(if super::lower::under_wine() { 0x77736b31 } else { 0x77736b32 });
@@ -1063,11 +1221,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if interior_color {
             f.u64(0x696e7463);
         }
-        if ray_prepass {
+        if ray_prepass.is_some() {
             f.u64(0x7270726501);
         }
         if vfx_rotation {
             f.u64(0x7666787201);
+        }
+        if octa_pixel_rtz {
+            f.u64(0x6f637461707301);
+        }
+        if let Some(pc) = octa_tint_green {
+            f.u64(0x74696e74010000 | pc as u64);
         }
         if octa_projection {
             f.u64(0x6f637461);
@@ -1075,8 +1239,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if patch_decode {
             f.u64(0x706174636801);
         }
-        if probe_endpoints {
-            f.u64(0x70726f62654e02);
+        if let Some(sites) = probe_indices {
+            f.u64(0x70726f62654901);
+            for pc in sites { f.usize(pc.into()); }
+        }
+        if let Some(sites) = probe_endpoints {
+            f.u64(0x70726f62654e04);
+            for pc in sites.lower_logs { f.usize(pc.into()); }
+            f.usize(sites.log.into());
+            for pc in sites.lower.into_iter().flatten() { f.usize(pc.into()); }
         }
         if glare_jitter {
             f.u64(0x676c6172);
@@ -1085,8 +1256,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(if super::lower::under_wine() { 0x73746172 } else { 0x73746173 });
             f.bool(super::lower::under_wine());
         }
-        if temporal_static {
-            f.u64(0x74656d71);
+        if let Some(pass) = temporal_static {
+            f.u64(match pass { TemporalStatic::Base => 0x74656d71, TemporalStatic::EntityMask => 0x74656d72 });
             f.bool(super::lower::under_wine());
         }
         if transmission_weight {
@@ -1107,10 +1278,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bvh_angles {
             f.u64(0x62766801);
         }
-        match mirror_scale {
-            Some(MirrorScale::Wide(_)) => f.u64(0x6d697273636101),
-            Some(MirrorScale::Float(_)) => f.u64(0x6d697273636102),
+        match transform_scale {
+            Some(TransformScale::Octa { .. }) => f.u64(0x6d697273636104),
+            Some(TransformScale::Wide(_)) => f.u64(0x6d697273636101),
+            Some(TransformScale::Single(pc)) => { f.u64(0x706f7365); f.u64(pc as u64); }
+            Some(TransformScale::Float(_)) => f.u64(0x6d697273636102),
+            Some(TransformScale::Lit { .. }) => f.u64(0x6d697273636103),
             None => {}
+        }
+        if pose_terms {
+            f.u64(0x677569646502);
         }
         if !mesh_projection.is_empty() {
             f.u64(0x6d70726a09);
@@ -1129,7 +1306,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if let Some(site) = skin_frame {
             f.u64(0x736b696e01);
-            for pc in site { f.usize(pc); }
+            for pc in site.rotation { f.usize(pc); }
+            if let Some(curve) = site.falloff {
+                f.u64(0x736b696e02);
+                for pc in curve.exp.into_iter().chain(curve.log) { f.usize(pc); }
+            }
         }
         if trail_readback {
             f.u64(0x747261696c7262);
@@ -1137,17 +1318,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if trail_coords {
             f.u64(33);
         }
-        if heat_haze {
-            f.u64(32);
-        }
         if probe_filter_rne {
             f.u64(31);
         }
         if alpha_blur {
             f.u64(25);
         }
+        if glass_sum {
+            f.u64(0x676c61737301);
+        }
         if wet_sum {
             f.u64(17);
+        }
+        if water_extrema {
+            f.u64(0x7476657801);
         }
         if water_wave32 {
             f.u64(11);
@@ -1161,7 +1345,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(13);
         }
         if let Some(tile) = serial_cascade {
-            f.u64(0x6361736301);
+            f.u64(0x6361736302);
             for pc in tile.branches { f.u64(pc as u64); }
             f.u64(u64::from(tile.exchanges));
         }
@@ -1175,29 +1359,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(16);
         }
         if layered_resolve {
-            f.u64(34);
+            f.u64(if native_material_sqrt() { 0x6d737102 } else { 34 });
         }
         if material_resolve {
-            f.u64(15);
-        }
-        if shadow_sqrt {
-            f.u64(14);
+            f.u64(if native_material_sqrt() { 0x6d737101 } else { 15 });
         }
         if recompute {
             f.u64(12);
-        }
-        if two_wave_vote {
-            f.u64(10);
         }
         if let Some((user_data, dword)) = uint_buffer {
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
-        any = true;
-    }
-    if idle_lds_reads(h) {
-        f.u64(5);
         any = true;
     }
     if stripped_gone(h) {
@@ -1226,26 +1400,8 @@ impl Feed {
         self.u64(u64::from(v));
     }
 
-    pub(super) fn u8(&mut self, v: u8) {
-        self.u64(u64::from(v));
-    }
-
     pub(super) fn bool(&mut self, v: bool) {
         self.u64(u64::from(v));
-    }
-
-    pub(super) fn reg(&mut self, r: Reg) {
-        match r {
-            Reg::S(n) => {
-                self.u64(0);
-                self.u8(n);
-            }
-            Reg::Scc => self.u64(1),
-            Reg::V(n) => {
-                self.u64(2);
-                self.u8(n);
-            }
-        }
     }
 
     pub(super) fn list<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
@@ -1261,23 +1417,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn histogram_means_refine_the_bin_and_range_calculations_on_wine() {
-        for h in [0x647d1f745d5a8a3a, 0xe622b718b6d9b057] {
-            assert_eq!(lowering(h).histogram_luminance, super::super::lower::under_wine());
+    fn aces_lut_only_refines_the_shared_transform() {
+        use super::super::lower::{TEST_HOST_WAVE32, under_wine};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        for start in [0x80, 0x194] {
+            let mut code = vec![0; start + 0x5f8];
+            for (offset, word) in [
+                (0x20, 0x3f834e3au32), (0x70, 0x3f83e0fc),
+                (0x118, 0x38d1b717), (0x120, 0x38d1b717), (0x130, 0x38d1b717),
+                (0x134, 0x7e0c4f06), (0x170, 0x7e0c4b06),
+                (0x404, 0x7e064f03), (0x4c8, 0x7e084b04),
+                (0x5dc, 0x7e064f03), (0x5f4, 0x7e104b03),
+            ] {
+                code[start + offset..start + offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let mut p = NativeProgram {
+                stage: HwStage::Cs, wave64: true, vgprs: 32, layout: vec![], used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [16, 16, 1] }), code,
+            };
+            assert_eq!(super::super::feedback::aces_transform(&p.code), Some(start));
+            for wave32 in [false, true] {
+                crate::scoped(&TEST_HOST_WAVE32, Some(wave32), || {
+                    let rules = program_lowering(0, Some(&p));
+                    for pc in [0x134, 0x4c8, 0x5dc, 0x5f4] {
+                        assert_eq!(rules.in_aces_transform(start + pc), wave32 && under_wine());
+                    }
+                    for pc in [start - 4, start + 0x158, start + 0x300, start + 0x554] {
+                        assert!(!rules.in_aces_transform(pc));
+                    }
+                });
+            }
+            for offset in [0x70, 0x120, 0x134, 0x5f4] {
+                p.code[start + offset + 1] ^= 4;
+                assert_eq!(super::super::feedback::aces_transform(&p.code), None);
+                p.code[start + offset + 1] ^= 4;
+            }
+            p.code.pop();
+            assert_eq!(super::super::feedback::aces_transform(&p.code), None);
         }
-        assert!(!lowering(0x214cae4f6e1ef745).histogram_luminance);
     }
 
     #[test]
-    fn reflection_prepass_is_local_to_five_wine_programs() {
-        for h in [
-            0x7168dd781ca7efb9, 0xd2b169b82f67ec5b, 0xedb8e66237fc38e6,
-            0x049459e0c78e0d50, 0x11276d0c8bbe180a,
-        ] {
-            let rules = lowering(h);
-            assert_eq!(rules.ray_prepass, super::super::lower::under_wine());
-            assert!(!rules.skin_roots && !rules.octa_projection);
-            assert!(!lowering(h ^ 1).ray_prepass);
+    fn sim_buffer_refines_only_the_distance_on_wave32_wine() {
+        use super::super::lower::{TEST_HOST_WAVE32, under_wine};
+        for wave32 in [false, true] {
+            crate::scoped(&TEST_HOST_WAVE32, Some(wave32), || {
+                assert_eq!(lowering(0xda1656ad2910e4c7).transform_scale,
+                    (wave32 && under_wine()).then_some(TransformScale::Float([0x338, 0x6e8])));
+                for (key, pc) in [(0xdbfb6f9d172b3a43, 0x9a0), (0xfe71a5c67edd3d84, 0x9b0)] {
+                    assert_eq!(lowering(key).length_sqrt, (wave32 && under_wine()).then_some(pc));
+                }
+                for key in [0x93c52598be113a6b, 0x96ed122706539da9] {
+                    assert_eq!(lowering(key).length_sqrt, None);
+                }
+            });
         }
     }
 
@@ -1300,39 +1493,31 @@ mod tests {
     #[test]
     fn mirror_projection_only_refines_on_native_d3d() {
         for (h, sites) in [
-            (0xe88c2d331b2376e1, MirrorScale::Wide([0x558, 0x56c])),
-            (0xa3f4ebd9b4493142, MirrorScale::Wide([0x608, 0x61c])),
-            (0xedba2c5eef751fb0, MirrorScale::Wide([0x608, 0x61c])),
-            (0xfe14a1f16ccff2d8, MirrorScale::Float([0x7b4, 0x7d0])),
+            (0xa2f4c380998f6582, TransformScale::Float([3048, 3068])),
+            (0xc774e4edbd8e2f5e, TransformScale::Float([3852, 3876])),
+            (0xd906df088c16b334, TransformScale::Float([3780, 3804])),
+            (0xd3c3b87a3c1d5702, TransformScale::Float([6324, 6344])),
+            (0xe5face8b7b81929a, TransformScale::Float([6324, 6344])),
+            (0xe90fe05c7ae36da0, TransformScale::Float([6324, 6344])),
+            (0xe88c2d331b2376e1, TransformScale::Wide([0x558, 0x56c])),
+            (0xa3f4ebd9b4493142, TransformScale::Wide([0x608, 0x61c])),
+            (0xedba2c5eef751fb0, TransformScale::Wide([0x608, 0x61c])),
+            (0xfe14a1f16ccff2d8, TransformScale::Float([0x7b4, 0x7d0])),
+            (0xda5386c8a24f0916, TransformScale::Lit { reciprocals: &[876], inverse_roots: &[820, 1176, 1180, 2048], length: Some(2088) }),
+            (0xdfe6f571c581cc23, TransformScale::Lit { reciprocals: &[888], inverse_roots: &[832, 1188, 1192, 1900], length: Some(1880) }),
+            (0xe328a5035f143eab, TransformScale::Lit { reciprocals: &[888], inverse_roots: &[832, 1188, 1192, 1900], length: Some(1880) }),
+            (0xd0515370a5eb2123, TransformScale::Lit { reciprocals: &[880, 2036, 2220], inverse_roots: &[824, 1180, 1184], length: None }),
+            (0xf0f24c3237d3e89e, TransformScale::Lit { reciprocals: &[880, 2036, 2220], inverse_roots: &[824, 1180, 1184], length: None }),
+            (0xf4e1111b105e3a6a, TransformScale::Lit { reciprocals: &[880, 2184, 2288], inverse_roots: &[824, 1180, 1184, 2028], length: Some(2048) }),
         ] {
-            assert_eq!(lowering(h).mirror_scale, (!super::super::lower::under_wine()).then_some(sites));
-            assert!(lowering(h ^ 1).mirror_scale.is_none());
+            assert_eq!(lowering(h).transform_scale, (!super::super::lower::under_wine()).then_some(sites));
+            assert!(lowering(h ^ 1).transform_scale.is_none());
             assert!(!lowering(h).mirror_frame);
         }
         for h in [0xc471b8f4967d296a, 0xe87d225c40a2134f] {
             assert_eq!(lowering(h).mirror_frame, !super::super::lower::under_wine());
             assert!(!lowering(h ^ 1).mirror_frame);
             assert!(!lowering(h).skin_roots);
-        }
-    }
-
-    #[test]
-    fn particle_lengths_are_refined_only_for_selected_emitters() {
-        for h in [0x06cf47dbd76827cd, 0x9662515112a3f961, 0xcd5aaf9ca7c2d8ee, 0xdf3cf10a274e26ca] {
-            assert!(!lowering(h).dynamic_particle);
-            assert_eq!(lowering(h).particle_roots, super::super::lower::under_wine());
-            assert!(!lowering(h ^ 1).particle_roots);
-        }
-        for h in [
-            0x18d957e62926ed3e, 0x407eca669212d400, 0x57f1b81de55c2842,
-            0x5e3dd99e0f067aee, 0x9fe711566bec0d0a, 0xae0deeafe219c15c,
-        ] {
-            assert!(lowering(h).particle_roots);
-            assert!(lowering(h).dynamic_particle);
-            assert!(!lowering(h ^ 1).particle_roots);
-        }
-        for count in [0x7842e2ce8ccd9280, 0xa40ae27594631121] {
-            assert!(!lowering(count).particle_roots);
         }
     }
 
@@ -1374,17 +1559,10 @@ mod tests {
     }
 
     #[test]
-    fn skin_frame_refinement_is_local_to_five_wine_programs() {
-        for (h, site) in [
-            (0xfb332f777bae57fb, [0x9b40, 0x9b4c, 0xb5a0, 0xc258]),
-            (0xebe4e53f031f5249, [0x9f10, 0x9f1c, 0xbac4, 0xc774]),
-            (0x512416d975ace48b, [0x8f3c, 0x8f48, 0xe2d0, 0xef88]),
-            (0xaf2fa61072fabb44, [0x930c, 0x9318, 0xe804, 0xf4b4]),
-            (0xa31407f77c16d796, [0x5e04, 0x5e10, 0x1061c, 0x112e0]),
-        ] {
-            assert_eq!(lowering(h).skin_frame, super::super::lower::under_wine().then_some(site));
-        }
-        assert_eq!(lowering(0x3a79195f06d3ed85).skin_frame, None);
+    fn glass_opacity_sum_is_local_to_the_native_transmission_shader() {
+        let h = 0x033ad459d9f03fa7;
+        assert_eq!(lowering(h).glass_sum, !super::super::lower::under_wine());
+        assert!(!lowering(h ^ 1).glass_sum);
     }
 
     #[test]
@@ -1403,8 +1581,15 @@ mod tests {
 
     #[test]
     fn temporal_weights_are_local_to_temporal_static() {
-        assert!(lowering(0xefbcf9dafcf131b4).temporal_static);
-        assert!(!lowering(0xefbcf9dafcf131b5).temporal_static);
+        assert!(lowering(0xefbcf9dafcf131b4).temporal_static.unwrap().alpha_load(0x424));
+        let masked = lowering(0x5a9a7654ebd91aa1).temporal_static.unwrap();
+        for pc in [0x108, 0x120, 0x128, 0x14c, 0x158, 0x17c, 0x1e8, 0x1f4, 0x328] {
+            assert!(masked.alpha_load(pc));
+        }
+        for pc in [0x1a0, 0x410, 0x424, 0x5b0, 0x634, 0x674, 0x688] {
+            assert!(!masked.alpha_load(pc));
+        }
+        assert!(lowering(0xefbcf9dafcf131b5).temporal_static.is_none());
     }
 
     #[test]
@@ -1448,10 +1633,38 @@ mod tests {
     }
 
     #[test]
-    fn only_water_generation_preserves_the_particle_seed_hash() {
-        assert!(lowering(0x1ca2cb0b96ae8daf).water_seed);
-        assert!(!lowering(0xc6a4ca484a40cc64).water_seed);
-        assert!(!lowering(0xfd6e1cbec58e93a9).water_seed);
+    fn particle_seed_requires_two_axes_and_integer_quantization() {
+        use super::super::feedback::particle_seed;
+        let words = [0xbf800000u32, 0x0e1006ff, 0x3dd32618, 0x0e0a04ff, 0x3dd32618,
+            0x7e104108, 0x7e344105, 0x061210ff, 0x420551ec, 0x060e34ff, 0x420551ec,
+            0x7e0a4105, 0x0e0a0aff, 0x477fff00, 0x7e121105];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(particle_seed(&code), Some([4, 12]));
+        assert_eq!(particle_seed(&code[4..]), Some([0, 8]));
+        for (index, bit) in [(1, 9), (5, 0), (9, 9), (10, 0), (11, 17), (14, 0)] {
+            let mut bad = words;
+            bad[index] ^= 1 << bit;
+            assert_eq!(particle_seed(&bad.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()), None);
+        }
+        assert_eq!(particle_seed(&code[..code.len() - 1]), None);
+    }
+
+    #[test]
+    fn seed_coordinates_include_accumulators_but_skip_overwritten_values() {
+        let words = [
+            0x7e04542cu32, // rcp v2, s44
+            0x7e06542d,    // rcp v3, s45 (overwritten)
+            0x7e064f09,    // log v3, v9
+            0x5604090d,    // fmac v2, v13, v4
+            0x0e1006ff, 0x3dd32618, // mul v8, 0.1031, v3
+            0x0e0a04ff, 0x3dd32618, // mul v5, 0.1031, v2
+            0xbf810000,
+        ];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = crate::ir::build(&code, false, 16).unwrap();
+        let mut sites = super::super::feedback::seed_inputs(&p, [16, 24]);
+        sites.sort_unstable();
+        assert_eq!(sites, [0, 8, 12]);
     }
 
     #[test]
@@ -1501,7 +1714,11 @@ mod tests {
     #[test]
     fn mesh_projection_rows_are_native_and_variant_specific() {
         for h in [0x3f102cae1c241ae5, 0xa449e8c47a442875, 0xb9bb40b4bea988e6,
-            0xa9dd1f73ef4babbe, 0xbc7fd4d29d5de09a] {
+            0xa9dd1f73ef4babbe, 0xbc7fd4d29d5de09a,
+            0xb19899fa004770c4, 0xba7904b0503f7c06, 0xbf06a0c480212c47,
+            0xc1016a59561bf81b, 0xd4914ab8801212eb, 0xddb540d68d5213bf,
+            0xefc42f899249f886, 0xf9ff103b00507598,
+        ] {
             assert_eq!(lowering(h).mesh_projection.is_empty(), super::super::lower::under_wine());
             assert!(lowering(h ^ 1).mesh_projection.is_empty());
         }
@@ -1516,18 +1733,27 @@ mod tests {
     }
 
     #[test]
-    fn octa_refinement_is_specific_to_the_projection_variants() {
-        for h in [0x2c4d89e197c8d862, 0x6177c7e549659db2, 0x6298b7be286f8d88, 0x3e7798eea89d629b, 0x45f081396c2c59ba] {
-            assert_eq!(lowering(h).octa_projection, crate::emit::lower::under_wine());
-            assert!(!lowering(h ^ 1).octa_projection);
+    fn octa_pixel_rounding_is_native_and_excludes_tint() {
+        for h in [0x7115e46a79c78f98, 0x659fe9cae59dbd88, 0xb8ca32a6899b87fb, 0xea98bc1ec4cdf863] {
+            assert_eq!(lowering(h).octa_pixel_rtz, !crate::emit::lower::under_wine());
+        }
+        for (h, pc) in [(0x3dd324679c102356, 0xe50), (0xafbd83c8d3eb99c3, 0xc88)] {
+            assert_eq!(lowering(h).octa_tint_green, (!crate::emit::lower::under_wine()).then_some(pc));
+            assert_eq!(lowering(h ^ 1).octa_tint_green, None);
+            assert!(!lowering(h).octa_pixel_rtz);
         }
     }
 
     #[test]
-    fn only_low_quality_probe_compression_needs_endpoint_refinement() {
-        let key = 0x5f371dd102a2f5da;
-        assert!(lowering(key).probe_endpoints);
-        assert!(!lowering(key ^ 1).probe_endpoints);
+    fn octa_refinement_is_specific_to_the_projection_variants() {
+        for h in [0x2c4d89e197c8d862, 0x6177c7e549659db2, 0x6298b7be286f8d88, 0x3e7798eea89d629b, 0x45f081396c2c59ba] {
+            assert_eq!(lowering(h).octa_projection, crate::emit::lower::under_wine());
+            assert!(!lowering(h ^ 1).octa_projection);
+            let native = !crate::emit::lower::under_wine();
+            assert_eq!(matches!(lowering(h).transform_scale, Some(TransformScale::Octa { .. })), native);
+            assert_eq!(!lowering(h).mesh_projection.is_empty(), native);
+            assert!(lowering(h ^ 1).transform_scale.is_none());
+        }
     }
 
     #[test]
@@ -1553,14 +1779,6 @@ mod tests {
     fn only_stars_refine_the_twinkle_hash() {
         assert!(lowering(0x6e750a37b1da6949).star_hash);
         assert!(!lowering(0x6e750a37b1da6948).star_hash);
-    }
-
-    #[test]
-    fn only_footage_dissolves_use_the_cosine_for_the_threshold() {
-        for h in [0x007e40d70587a1b1, 0x01fa5b1074b01cb5, 0x1136c06c01ccc8d2, 0x5214cf552d1db684, 0x91a682a820e3c128] {
-            assert!(lowering(h).dissolve);
-            assert!(!lowering(h ^ 1).dissolve);
-        }
     }
 
     #[test]
@@ -1598,6 +1816,27 @@ mod tests {
     }
 
     #[test]
+    fn underwater_dust_normal_is_native_and_specific_to_skin() {
+        assert_eq!(lowering(0x635fb84587970774).underwater_dust_skin, !super::super::lower::under_wine());
+        assert!(!lowering(0x32b625e06f106d8c).underwater_dust_skin);
+        assert!(!lowering(0xbc4241ef52a0fcea).underwater_dust_skin);
+    }
+
+    #[test]
+    fn bvh_velocity_frame_is_specific_to_native_default_skinning() {
+        assert_eq!(lowering(0x3cf39f4495b908d0).bvh_velocity, !super::super::lower::under_wine());
+        assert!(!lowering(0x8f9eb68d0c6dd5cf).bvh_velocity);
+        assert!(!lowering(0x023439f44041b689).bvh_velocity);
+    }
+
+    #[test]
+    fn mirror_normal_is_specific_to_the_alpha_clipped_pixel_pass() {
+        assert!(lowering(0x7f0aad8f878f0f5b).mirror_normal);
+        assert!(!lowering(0xc471b8f4967d296a).mirror_normal);
+        assert!(!lowering(0xe87d225c40a2134f).mirror_normal);
+    }
+
+    #[test]
     fn wet_skin_reciprocal_excludes_the_decal_variant() {
         assert!(lowering(0x32b625e06f106d8c).wet_skin);
         assert!(!lowering(0x33076f25f1436137).wet_skin);
@@ -1619,11 +1858,17 @@ mod tests {
     }
 
     #[test]
-    fn scope_bins_only_apply_to_the_three_counter_readbacks() {
-        for h in [0x9db68c456da0163f, 0xd1cdaec01e134e40, 0xe4a6014f583d79c2] {
-            assert!(lowering(h).scope_bins);
-            assert!(!lowering(h ^ 1).scope_bins);
+    fn scope_bins_require_the_same_index_and_peak_source() {
+        use super::super::feedback::{immediate_peak, scope_bins};
+        let mut code: Vec<_> = [0xe0c82000u32, 0x80020200, 0xe0002000, 0x80020000,
+            0xbf8c3f70, 0xe0e00000, 0x80000000].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(scope_bins(&code) && immediate_peak(&code, 0));
+        for i in [4, 6, 12, 14, 25] {
+            code[i] ^= 1;
+            assert!(!scope_bins(&code) && !immediate_peak(&code, 0));
+            code[i] ^= 1;
         }
+        assert!(!scope_bins(&code[..20]));
     }
 
     #[test]
@@ -1631,14 +1876,6 @@ mod tests {
         assert!(lowering(0xd5cb9b9e4bae6429).trail_coords);
         assert!(!lowering(0xf5eb079956ef961e).trail_coords);
         assert!(!lowering(0xc214b314ab910fcc).trail_coords);
-    }
-
-    #[test]
-    fn heat_haze_guard_is_local_to_the_two_apply_passes() {
-        for h in [0x2c2075d881142585, 0x731a39171b568298] {
-            assert!(lowering(h).heat_haze);
-            assert!(!lowering(h ^ 1).heat_haze);
-        }
     }
 
     #[test]
@@ -1663,27 +1900,7 @@ mod tests {
     }
 
     #[test]
-    fn both_velocity_passes_refine_the_timestep_but_advection_does_not() {
-        assert!(lowering(0x4548cef90aedb117).water_timestep);
-        assert!(lowering(0xa90923c87088d4db).water_timestep);
-        assert!(!lowering(0x9500f3f3d562eaed).water_timestep);
-    }
-
-    #[test]
-    fn only_depth_weighted_histograms_refine_the_viewport_scale() {
-        assert!(lowering(0x214cae4f6e1ef745).histogram_depth);
-        assert!(!lowering(0xbf7d40e70aecfd3f).histogram_depth);
-    }
-
-    #[test]
-    fn only_the_lds_shadow_denoisers_round_mask_samples() {
-        for h in [0xa7ea75e2653e54d1, 0x0ea6fac38d096770] {
-            assert!(lowering(h).shadow_mask_rne);
-            assert!(!lowering(h ^ 1).shadow_mask_rne);
-        }
-        for h in [0x04e36794ef6fdf63, 0x1963cfb471a3cf19] {
-            assert!(!lowering(h).shadow_mask_rne);
-        }
+    fn normalized_mask_bias_rounds_to_nearest() {
         // Check every normalized sample. At these magnitudes discarding
         // 13 low bits rounds a positive, normal f32 down to a half.
         for max in [15, 255] {
@@ -1711,7 +1928,10 @@ mod tests {
             assert!(host_uses_wave32());
         }
         assert!(!host_uses_wave32());
-        let _guard = enter_lowering(lowering(0x6f225b641c5b0708));
+        let lights = lowering(0x6f225b641c5b0708);
+        assert_eq!(lights.water_extrema, !super::super::lower::under_wine());
+        assert!(!lowering(0x5dc3b25986622949).water_extrema);
+        let _guard = enter_lowering(lights);
         assert!(!host_uses_wave32());
         TEST_HOST_WAVE32.set(previous);
     }
@@ -1740,7 +1960,7 @@ mod tests {
             let l = current_lowering();
             assert_eq!(l.skinning, wave32);
             assert_eq!(l.recompute, wave32);
-            assert!(!l.caustics && !l.mesh_depth && !l.shadow_sqrt);
+            assert!(!l.caustics && !l.mesh_depth);
             assert!(!lowering(0x3a79195f06d3ed84).skinning);
         }
         TEST_HOST_WAVE32.set(previous);
@@ -1757,7 +1977,7 @@ mod tests {
             assert_eq!(l.caustics, wave32);
             assert_eq!(l.recompute, wave32);
             assert_eq!(l.float_joins, wave32);
-            assert!(!l.material_resolve && !l.mesh_depth && !l.shadow_sqrt);
+            assert!(!l.material_resolve && !l.mesh_depth);
             assert!(!lowering(0x34fb51b8a0312e83).caustics);
         }
         TEST_HOST_WAVE32.set(previous);
@@ -1775,7 +1995,7 @@ mod tests {
                 let _depth = enter_lowering(lowering(0x7558b9ba071bd644));
                 let l = current_lowering();
                 assert!(l.mesh_depth && l.float_joins);
-                assert!(!l.keep_raw_types && !l.material_resolve && !l.shadow_sqrt);
+                assert!(!l.keep_raw_types && !l.material_resolve);
             }
             assert!(!current_lowering().mesh_depth);
         }
@@ -1808,6 +2028,7 @@ mod tests {
         let previous = TEST_HOST_WAVE32.replace(Some(false));
         for wave32 in [false, true] {
             TEST_HOST_WAVE32.set(Some(wave32));
+            assert_eq!(native_material_sqrt(), wave32 && super::super::lower::under_wine());
             let _other = enter_lowering(lowering(0x922e1d0ee1e19a85));
             assert!(!current_lowering().material_resolve);
             {
@@ -1816,26 +2037,8 @@ mod tests {
                 assert!(l.material_resolve);
                 assert!(l.keep_raw_types);
                 assert!(l.float_joins);
-                assert!(!l.shadow_sqrt);
             }
             assert!(!current_lowering().material_resolve);
-        }
-        TEST_HOST_WAVE32.set(previous);
-    }
-
-    #[test]
-    fn shadow_sqrt_is_local_to_the_alpha_cascade_on_wave32() {
-        use super::super::lower::TEST_HOST_WAVE32;
-        let previous = TEST_HOST_WAVE32.replace(Some(false));
-        for wave32 in [false, true] {
-            TEST_HOST_WAVE32.set(Some(wave32));
-            let _other = enter_lowering(lowering(0xbe6ce5d849d51127));
-            assert!(!current_lowering().shadow_sqrt);
-            {
-                let _alpha = enter_lowering(lowering(0x922e1d0ee1e19a85));
-                assert_eq!(current_lowering().shadow_sqrt, wave32);
-            }
-            assert!(!current_lowering().shadow_sqrt);
         }
         TEST_HOST_WAVE32.set(previous);
     }
@@ -1861,27 +2064,19 @@ mod tests {
         TEST_HOST_WAVE32.set(previous);
     }
 
-    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// Each program once per table: of a hash [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
     /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
-            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+        let tables = [
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
-            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
-            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
-            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
-            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
-            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
-            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("FLOAT_JOINS", FLOAT_JOINS.to_vec()),
-            ("TWO_WAVE_VOTE", TWO_WAVE_VOTE.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {

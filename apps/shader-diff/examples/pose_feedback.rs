@@ -30,7 +30,7 @@ fn main() -> Result<()> {
         );
         let p = shaped(&bytes).map_err(Error::msg)?;
         let pipeline = host::pipeline(&card, &p.shader, None).map_err(Error::msg)?;
-        for seed in 1..=20 {
+        for seed in 1..=32 {
             let mut base = world(&p.native, &p.shape, seed);
             base.groups = [1; 3];
             let table = base.tables.iter().find(|t| t.slot == 0).unwrap();

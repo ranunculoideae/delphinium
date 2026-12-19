@@ -1495,8 +1495,20 @@ pub(crate) fn placed(view: &View) {
 /// and its judgement (`crate::descriptor` `event_record`), so a making
 /// that reads the record finds it noted, and one that reads the record
 /// before finds the note before.
-pub(crate) fn slot_writing(handle: u64, key: u64) {
-    with_registry(|r| r.written.insert(handle, key));
+/// Returns `true` when `view` already resolves to a ready, created host
+/// texture with no queued uploads so the caller can mirror the slot directly
+/// off the submission thread instead of deferring to `q.mirrors`.
+pub(crate) fn slot_writing(handle: u64, key: u64, view: &View) -> bool {
+    with_registry(|r| {
+        r.written.insert(handle, key);
+        let View::Placed(false, resource, desc) = view else { return false };
+        let at = address(desc);
+        let Some(e) = r.entries.get(&at) else { return false };
+        e.key == crate::resource::placed_desc_key(resource)
+            && e.hosted.ready()
+            && e.hosted.queued.load(Relaxed) == 0
+            && e.hosted.made().is_some()
+    })
 }
 
 /// The record of an event was written at `handle` ([`slot_writing`]): its

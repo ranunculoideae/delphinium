@@ -533,14 +533,28 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in order, paced per
+/// submission so large mip-streaming bursts spread smoothly across submits
+/// without stalling a single frame's `Host::submit`.
 pub(crate) fn take() -> Vec<Op> {
+    const MAX_OPS_PER_SUBMIT: usize = 128;
     if !HAS_OPS.load(Ordering::Acquire) {
         return Vec::new();
     }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    HAS_OPS.store(false, Relaxed);
-    std::mem::take(&mut *queued)
+    if queued.len() <= MAX_OPS_PER_SUBMIT {
+        HAS_OPS.store(false, Relaxed);
+        return std::mem::take(&mut *queued);
+    }
+    let cut = queued[MAX_OPS_PER_SUBMIT..]
+        .iter()
+        .position(|op| matches!(op, Op::Shows { .. }))
+        .map_or(queued.len(), |i| MAX_OPS_PER_SUBMIT + i + 1);
+    if cut >= queued.len() {
+        HAS_OPS.store(false, Relaxed);
+        return std::mem::take(&mut *queued);
+    }
+    queued.drain(..cut).collect()
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -574,7 +588,13 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found) = match found {
         Some(hosted) => (Some(hosted), true),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false),
+        None => {
+            let hosted = shape.as_deref().and_then(Hosted::for_handle);
+            if let Some(h) = &hosted {
+                crate::texevents::precreate(h);
+            }
+            (hosted, false)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {

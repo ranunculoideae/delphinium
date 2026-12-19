@@ -181,6 +181,8 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
+/// Earliest `now_us()` timestamp at which `idle.front()` expires (`u64::MAX` when empty).
+static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -421,8 +423,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
+            if idle.is_empty() {
+                NEXT_IDLE_US.store(now.saturating_add(IDLE_US), Ordering::Release);
+            }
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -445,10 +449,16 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    let has_pending = PENDING.load(Ordering::Acquire);
+    let next_idle = NEXT_IDLE_US.load(Ordering::Acquire);
+    let now = if has_pending || next_idle != u64::MAX {
+        crate::host::now_us()
+    } else {
+        return;
+    };
+    if !has_pending && now < next_idle {
         return;
     }
-    let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -507,7 +517,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        PENDING.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+        NEXT_IDLE_US.store(
+            idle.front().map_or(u64::MAX, |&(at, ..)| at.saturating_add(IDLE_US)),
+            Ordering::Release,
+        );
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -524,22 +538,36 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
+/// coalescing adjacent contiguous tile ranges first.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(key);
+    ops.sort_unstable_by_key(|o| (key(o), o.tile));
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::with_capacity(group.len());
+        let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::with_capacity(group.len());
+        let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::with_capacity(group.len());
+        let mut offsets: Vec<u32> = Vec::with_capacity(group.len());
+        let mut counts: Vec<u32> = Vec::with_capacity(group.len());
+        let flag = if group[0].heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+        for o in group {
+            let h_off = o.heap.as_ref().map_or(0, |h| h.1);
+            let contiguous = coords.last().is_some_and(|last_c| {
+                let last_n = sizes.last().unwrap().NumTiles;
+                last_c.X + last_n == o.tile && (o.heap.is_none() || *offsets.last().unwrap() + last_n == h_off)
+            });
+            if contiguous {
+                sizes.last_mut().unwrap().NumTiles += o.tiles;
+                *counts.last_mut().unwrap() += o.tiles;
+            } else {
+                coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 });
+                sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() });
+                flags.push(flag);
+                offsets.push(h_off);
+                counts.push(o.tiles);
+            }
+        }
+        let n = coords.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {

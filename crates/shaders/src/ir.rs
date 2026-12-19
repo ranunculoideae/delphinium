@@ -18,6 +18,8 @@
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
+pub(crate) mod relative;
+
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):

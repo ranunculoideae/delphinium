@@ -1,5 +1,11 @@
 // fb515ca95d694c18, compute: RTShadowTrace32HQ_Tiled.
 //
+// In mixed waves, the far walk uses v47 or v32 as a shared stack even in
+// lanes that already hit near. After reconvergence, reading instance +52
+// through the overwritten base faults at 0x11d04 or 0x365d4 on replay
+// inputs 43433, 43434, 43436, 43438 and 43439. The host retains the near
+// instance. These inputs have no valid console output for comparison.
+//
 // The layer's translation of the console program, its walks left in, turned into HLSL
 // (bindings restored as the translation makes them), with these changes, each marked where it is:
 // - each walk of the console's ray-tracing structure (`// site N`) is a host ray query of the structure view

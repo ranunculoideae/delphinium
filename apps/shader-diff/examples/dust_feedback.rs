@@ -6,8 +6,96 @@
 //! directions. Write those controls to stderr to preserve the data table.
 //! A separate history replaces only contested words after each draw. Read
 //! it before applying the current draw's corrections to test inheritance.
+//! The wet underwater decal also gets a synthetic UNORM8 round trip with
+//! fresh component normals. This does not establish the game's bindings.
 use anyhow::{Error, Result, ensure};
-use shader_diff::diff::{World, host, prepare, reference};
+use shader_diff::diff::{Prepared, World, host, prepare, reference};
+use std::sync::Arc;
+
+fn unorm8(word: &[u8]) -> u8 {
+    let x = f32::from_le_bytes(word.try_into().unwrap());
+    // A rounded f32 product can create a spurious halfway case.
+    (f64::from(x.clamp(0., 1.)) * 255.).round_ties_even() as u8
+}
+
+fn store_unorm8(bytes: &mut [u8]) {
+    for word in bytes.chunks_exact_mut(4) {
+        word.copy_from_slice(&(f32::from(unorm8(word)) / 255.).to_le_bytes());
+    }
+}
+
+fn wet_history(
+    p: &Prepared,
+    mut cpu: World,
+    entries: &[(usize, usize)],
+    run: &impl Fn(&World) -> Result<Vec<Vec<u8>>>,
+) -> Result<()> {
+    // The shader decodes sRGB at 0x210, a paired square-root encoding at
+    // 0x20a4 and two 12-bit coordinates from three bytes at 0x52c.
+    let normalized = |entry| matches!(entry, 11 | 14 | 15 | 16);
+    for &(entry, i) in entries {
+        if normalized(entry) {
+            store_unorm8(Arc::make_mut(&mut cpu.buffers[i].bytes).as_mut_slice());
+        }
+    }
+    let mut gpu = cpu.clone();
+    for step in 1..=16 {
+        let c = reference(&p.native, &p.shape, &cpu, false).map_err(Error::msg)?;
+        let reset = run(&cpu)?;
+        let mut out = run(&gpu)?;
+        ensure!(out == run(&gpu)?, "unstable UNORM8 draw {step}");
+        for &(entry, i) in entries {
+            let expected = &c.buffers[i];
+            ensure!(expected.len() == out[i].len() && expected.len() == reset[i].len());
+            if normalized(entry) {
+                let (mut changed, mut direct, mut inherited, mut excluded, mut nonfinite) =
+                    (0, 0, 0, 0, 0);
+                for (j, a) in expected.chunks_exact(4).enumerate() {
+                    let b = &out[i][4 * j..4 * j + 4];
+                    let r = &reset[i][4 * j..4 * j + 4];
+                    if c.raced.contains(&(i, j)) {
+                        excluded += 1;
+                        continue;
+                    }
+                    if [a, b, r]
+                        .iter()
+                        .any(|&w| !f32::from_le_bytes(w.try_into().unwrap()).is_finite())
+                    {
+                        nonfinite += 1;
+                    }
+                    let codes = [a, b, r].map(unorm8);
+                    if (codes[0] != codes[1] || codes[0] != codes[2]) && changed + direct == 0 {
+                        let bits = [a, b, r].map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+                        eprintln!(
+                            "first-byte seed={} draw={step} entry={entry} word={j} reference_gpu_reset={codes:?} bits={bits:08x?}",
+                            cpu.seed
+                        );
+                    }
+                    let [a, b, r] = codes;
+                    changed += usize::from(a != b);
+                    direct += usize::from(a != r);
+                    inherited += usize::from(b != r);
+                }
+                eprintln!(
+                    "unorm8 seed={} draw={step} entry={entry} changed={changed} direct={direct} inherited={inherited} excluded={excluded} nonfinite={nonfinite}",
+                    cpu.seed
+                );
+                // Entry 14 consumes XYZ at 0x22b8 but exports octahedral
+                // bytes at 0x52e8. Compare that output, then refresh XYZ.
+                if entry == 14 {
+                    continue;
+                }
+                cpu.buffers[i].bytes = Arc::clone(expected);
+                store_unorm8(Arc::make_mut(&mut cpu.buffers[i].bytes).as_mut_slice());
+                store_unorm8(&mut out[i]);
+            } else {
+                cpu.buffers[i].bytes = Arc::clone(expected);
+            }
+            gpu.buffers[i].bytes = std::mem::take(&mut out[i]).into();
+        }
+    }
+    Ok(())
+}
 
 fn unpack(bytes: &[u8]) -> Option<[u32; 2]> {
     let mut bits = 0;
@@ -71,6 +159,9 @@ fn main() -> Result<()> {
     );
     let pipe = host::pipeline(&card, &p.shader, p.shape.draw.as_ref()).map_err(Error::msg)?;
     let run = |w: &World| host::run_with(&card, &p.shader, &pipe, w).map_err(Error::msg);
+    if &hash[..16] == "33076f25f1436137" {
+        wet_history(&p, cpu.clone(), &entries, &run)?;
+    }
     println!("seed step entry pixel ref_x ref_y gpu_x gpu_y reset_x reset_y excluded");
     for step in 1..=16 {
         let c = first
@@ -229,4 +320,17 @@ fn main() -> Result<()> {
     }
     eprintln!("seed {seed}: {compared} packed comparisons, {skipped} unrepresentable triples");
     Ok(())
+}
+
+#[test]
+fn normalized_bytes_survive_feedback_and_round_once() {
+    for code in 0..=255u8 {
+        let mut word = (f32::from(code) / 255.).to_le_bytes();
+        let before = word;
+        store_unorm8(&mut word);
+        assert_eq!(word, before);
+    }
+    for (x, code) in [(-1., 0), (0.5, 128), (2., 255), (0.5 / 255., 1)] {
+        assert_eq!(unorm8(&f32::to_le_bytes(x)), code);
+    }
 }

@@ -1,6 +1,6 @@
 //! The run of `shader-verification` (`main.rs`), on Windows.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -39,7 +39,10 @@ pub fn main() -> ExitCode {
     // Translated for the card's waves, as `d3d12x` does.
     let card = shaders::emit::host::adapter(false)
         .ok()
-        .and_then(|h| h.wave_lanes());
+        .and_then(|h| {
+            shaders::emit::set_nvidia_wine(h.is_nvidia_wine());
+            h.wave_lanes()
+        });
     shaders::emit::set_host_max_wave(card.map_or(0, |l| l.1));
     if let Err(why) = shader_replace::open() {
         eprintln!("{why}");
@@ -108,6 +111,7 @@ struct Said {
     kind: String,
     detail: String,
     scene: Option<usize>,
+    dropped: usize,
     rays: String,
     file: String,
     /// What the reference took of the program in the worlds (`fuzz::coverage`).
@@ -133,6 +137,7 @@ impl Said {
                 let notes: Vec<String> = scene
                     .into_iter()
                     .map(str::to_owned)
+                    .chain((self.dropped != 0).then(|| format!("{} dropped", self.dropped)))
                     .chain((!weak.is_empty()).then(|| format!("weak by {}", weak.join(", "))))
                     .collect();
                 match notes.is_empty() {
@@ -200,6 +205,7 @@ impl Said {
 enum SceneMatch {
     Ordered(usize),
     Reordered(usize),
+    Partial(usize),
 }
 
 /// Only count scene coverage from the card, with agreement from WARP
@@ -209,7 +215,9 @@ fn verified_scene(warp: &Said, card: &Said) -> Option<SceneMatch> {
     if !matched(card) || !(warp.kind.is_empty() || warp.detail.starts_with(WAVES) || matched(warp)) {
         return None;
     }
-    if [warp, card].iter().any(|s| s.kind == "equal-but-append-order") {
+    if warp.dropped != 0 || card.dropped != 0 {
+        Some(SceneMatch::Partial(card.scene?))
+    } else if [warp, card].iter().any(|s| s.kind == "equal-but-append-order") {
         Some(SceneMatch::Reordered(card.scene?))
     } else {
         Some(SceneMatch::Ordered(card.scene?))
@@ -240,6 +248,7 @@ fn all(archive: &Path, keys: &[String]) -> ExitCode {
     let (mut table, mut failed, mut folder, mut stopped) = (Vec::new(), 0, String::new(), None);
     let mut vacuous = [0, 0];
     let mut reordered = [0, 0];
+    let mut partial = [0, 0];
     let gpu = shaders::emit::host::adapter(false).ok();
     // Under Wine the WARP adapter may be the card itself. Always apply the
     // card's loop and device-loss checks when the two adapters coincide.
@@ -280,6 +289,7 @@ fn all(archive: &Path, keys: &[String]) -> ExitCode {
         table.push(row);
         failed += usize::from(warp.fails() || card.fails());
         match verified_scene(&warp, &card) {
+            Some(SceneMatch::Partial(n)) => partial[usize::from(n != 0)] += 1,
             Some(SceneMatch::Ordered(n)) => vacuous[usize::from(n != 0)] += 1,
             Some(SceneMatch::Reordered(n)) => reordered[usize::from(n != 0)] += 1,
             None => {}
@@ -311,6 +321,12 @@ fn all(archive: &Path, keys: &[String]) -> ExitCode {
         println!(
             "among paths with reordered appends, {} had scene-dependent outputs and {} had none",
             reordered[1], reordered[0]
+        );
+    }
+    if partial != [0, 0] {
+        println!(
+            "among matches with dropped reference inputs, {} had scene-dependent outputs and {} had none",
+            partial[1], partial[0]
         );
     }
     if let Some(why) = &stopped {
@@ -390,6 +406,7 @@ fn watch(mut child: Child, device: &str) -> Said {
                     let (n, rays) = rest.split_once('\t').unwrap_or((rest, ""));
                     (said.scene, said.rays) = (n.parse().ok(), rays.to_owned());
                 }
+                Some(("@dropped", count)) => said.dropped = count.parse().unwrap_or_default(),
                 Some(("@file", file)) => said.file = file.to_owned(),
                 Some(("@took", took)) => {
                     let n: Vec<usize> = took.split('\t').filter_map(|n| n.parse().ok()).collect();
@@ -432,8 +449,24 @@ fn watch(mut child: Child, device: &str) -> Said {
 /// with its replacement or its translation, said on stdout.
 fn child(bytes: &[u8], key: &str, which: &str, card: bool) {
     let mut stats = diff::AgreementStats::default();
-    let (verdict, rays) = verify(bytes, key, which, card, &mut stats);
-    let (kind, detail) = verdict.said();
+    let mut skipped = String::new();
+    let (verdict, rays) = verify(bytes, key, which, card, &mut stats, &mut skipped);
+    let (kind, mut detail) = verdict.said();
+    detail.push_str(&skipped);
+    // The five largest differences can all be from the coincident
+    // geometry. Keep failures of the separated controls visible too.
+    if key == "aeb93e0888250bd3" && let Verdict::Differs { worlds, .. } = &verdict {
+        let shifted = worlds.iter().filter(|&&(seed, _)| (60_000..GATHER_TOGETHER).contains(&seed))
+            .map(|(seed, _)| seed.to_string()).collect::<Vec<_>>();
+        if !shifted.is_empty() {
+            detail.push_str(&format!("; shifted gather seeds {}", shifted.join(", ")));
+        }
+        let together = worlds.iter().filter(|&&(seed, _)| seed >= GATHER_TOGETHER)
+            .map(|(seed, _)| seed.to_string()).collect::<Vec<_>>();
+        if !together.is_empty() {
+            detail.push_str(&format!("; jointly moved gather seeds {}", together.join(", ")));
+        }
+    }
     println!(
         "@verdict\t{kind}\t{}{}",
         detail.replace(['\t', '\n', '\r'], " "), stats.detail()
@@ -441,6 +474,23 @@ fn child(bytes: &[u8], key: &str, which: &str, card: bool) {
     if let Some((depend, rays)) = rays {
         println!("@scene\t{depend}\t{rays}");
     }
+}
+
+// Keep replay IDs in the verdict even when the comparison also found mismatches.
+// Group identical errors so repeated failures don't bury the comparison results.
+fn reference_failures(runs: &Referenced) -> String {
+    let mut errors = BTreeMap::<&str, Vec<u64>>::new();
+    for (w, result) in runs {
+        if let Err(why) = result {
+            errors.entry(why).or_default().push(w.seed);
+        }
+    }
+    let mut detail = String::new();
+    for (why, seeds) in errors {
+        let ids = seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        detail.push_str(&format!("; reference failed for seeds {ids} ({why})"));
+    }
+    detail
 }
 
 /// The verdict, and for a program that traces the scene the dwords of its results that
@@ -451,6 +501,7 @@ fn verify(
     which: &str,
     card: bool,
     stats: &mut diff::AgreementStats,
+    skipped: &mut String,
 ) -> (Verdict, Option<(usize, String)>) {
     let replaced = which != "translation";
     let skip = |why| (Verdict::Skipped(why), None);
@@ -525,12 +576,13 @@ fn verify(
         Ok(shape) => shape,
         Err(why) => return skip(why),
     };
-    // These directional shadows need up to 438 MiB to build
-    // the pipeline on Windows AMD. Finish that allocation before
-    // retaining their scene references. Dispatch still waits for the
-    // reference and step-budget checks.
+    // Compile before retaining scene references. On Windows AMD the
+    // far irradiance gather replacement exhausted a 1792 MiB job with
+    // both live and peaked at 1240 MiB with this ordering. Dispatch
+    // still waits for the reference and step-budget checks.
     let early = if matches!(key,
-        "36f04a4ed0ad1d9b" |
+        "0e64f14fae060d04" | "8e5d070d8d4793ea" | "ca91c1392fd098a4" | "d5f6125b52723fc9" | "dbdbf36298727135" |
+        "b58eb3ca6ee46427" | "36f04a4ed0ad1d9b" |
         "1250dc0656b3c091" | "221925bf9ed4e06e" | "22f3f0f74693bff9" | "534b3645dd344ab2" |
         "693d1d787d4a22eb" | "7ec122fc9eedf367" | "813783478ebb80e6" | "a41f0b553a07e79d" |
         "fb515ca95d694c18" | "ffd9788ba9fec033" |
@@ -653,7 +705,11 @@ fn verify(
         for &seed in shadow_tile_seeds(key, list) {
             let mut w = seeded(seed);
             w.seed = 20_000 + seed;
-            if shadow_tiles(&mut w, list).is_none() {
+            // These directed tiles use the same two lights as the material
+            // cases below. Avoid retaining several 16 MiB tables per seed.
+            if (light_cases(key).is_some() && light_buffers(&mut w).is_none())
+                || shadow_tiles(&mut w, list).is_none()
+            {
                 return skip("missing shadow tile inputs".into());
             }
             worlds.push(w);
@@ -707,7 +763,8 @@ fn verify(
         for seed in [3, 22, 26, 41] {
             let mut w = seeded(seed);
             w.seed = 23_000 + seed;
-            if shadow_tiles(&mut w, ShadowList::Tiles(13)).is_none()
+            if light_buffers(&mut w).is_none()
+                || shadow_tiles(&mut w, ShadowList::Tiles(13)).is_none()
                 || light_atlas(&mut w).is_none()
             {
                 return skip("missing shadow atlas inputs".into());
@@ -876,12 +933,16 @@ fn verify(
         "a96bb7e19625fc8d" | "b1e1f8b58b12a8bb" | "881646f629ed5b13"
         | "43ce3255529b200a" | "c2d3fdeffa839418" | "e9c39e7efe3c508d"
     );
-    if high_rate || tiled || key == "0e64f14fae060d04" {
-        // These compute passes also use implicit derivatives. As for pixel
-        // shaders, the host supplies filtering for the reference.
+    let quarter_rate = matches!(key, "9701445db7a7e2f9" | "9ad3577822ed8af2");
+    let distant_history = matches!(key, "a1b20bc47e3c9597" | "afeea48bbb9913ad");
+    if high_rate || tiled || quarter_rate || distant_history || matches!(key, "0e64f14fae060d04" | "be59cd593738e557") {
+        // Use the device sampler for implicit derivatives and history filtering.
+        // On RTX PRO 6000 the software filter alone changes packed shadow bytes
+        // in both quarter-rate and distant passes. The interpreter still checks
+        // the explicit sample taps and runs the console traversal. PPR also
+        // needs the sampler for coordinates on gather and sample rounding edges.
         shader_diff::oracle::set(Some(shader_diff::oracle::on(!card)));
     }
-    let quarter_rate = matches!(key, "9701445db7a7e2f9" | "9ad3577822ed8af2");
     let far_shadows = matches!(key, "f656e96a62bb116b" | "9701445db7a7e2f9"
         | "a96bb7e19625fc8d" | "b1e1f8b58b12a8bb" | "881646f629ed5b13");
     if high_rate || quarter_rate || far_shadows || key == "d50c03da6d935d87" {
@@ -1049,14 +1110,18 @@ fn verify(
         for &(layout, reverse, inputs) in near_cases(key) {
             scenes.push(near_casters(layout, reverse));
             for &input in inputs {
-                let Some(mut w) = tile(input.0) else { return skip("missing shadow tile list".into()); };
-                if near_tile(&mut w, input).is_none() {
-                    return skip("missing near shadow geometry records".into());
-                }
-                w.seed = 62_000 + index;
+                let seed = 62_000 + index;
                 index += 1;
-                worlds.push(w);
-                selections.push(scenes.len() - 1);
+                let control = continuation_control(key, seed, input);
+                for (id, case) in std::iter::once((seed, input)).chain(control) {
+                    let Some(mut w) = tile(case.0) else { return skip("missing near shadow tile list".into()); };
+                    if near_tile(&mut w, case).is_none() {
+                        return skip("missing near shadow geometry records".into());
+                    }
+                    w.seed = id;
+                    worlds.push(w);
+                    selections.push(scenes.len() - 1);
+                }
             }
         }
     }
@@ -1150,13 +1215,16 @@ fn verify(
     // The fallback query runs only when the primary structure missed.
     // Bind a masked primary independently of the visible fallback.
     let far_probes = key == "f607780aa8e502d0";
-    let primary_entry = if far_probes { 4 } else if lod_lights { 2 } else { 3 };
-    let split = if let Some(cases) = fallback_tiles(key) {
-        let Some(slot) = shader.user_data.iter().find_map(|u| match u.root {
-            RootType::Other(k) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&k)
-                && u.slot == 1 && u.dword == (primary_entry * 8) as u32 => Some(shaders::emit::sites::SLOT_RTAS + (k - USER_RTAS) as u8),
-            _ => None,
-        }) else { return skip("missing primary shadow structure".into()) };
+    let gather = key == "aeb93e0888250bd3";
+    let primary_entry = if gather { 6 } else if far_probes { 4 } else if lod_lights { 2 } else { 3 };
+    let mut split = BTreeMap::new();
+    let split_slot = || shader.user_data.iter().find_map(|u| match u.root {
+        RootType::Other(k) if (USER_RTAS..USER_RTAS + u32::from(RTAS_VIEWS)).contains(&k)
+            && u.slot == 1 && u.dword == (primary_entry * 8) as u32 => Some(shaders::emit::sites::SLOT_RTAS + (k - USER_RTAS) as u8),
+        _ => None,
+    });
+    if let Some(cases) = fallback_tiles(key) {
+        let Some(slot) = split_slot() else { return skip("missing primary shadow structure".into()) };
         let index = scenes.len();
         for (i, &(seed, flags, tag, alpha)) in cases.iter().enumerate() {
             let mut w = diff::world(&native, &shape, seed);
@@ -1216,8 +1284,8 @@ fn verify(
             selections.push(scenes.len());
             scenes.push(alpha_scene(true));
         }
-        Some((index, slot))
-    } else { None };
+        split.insert(index, SplitView { slot, scene: Variant::Hidden.scene(), distant: Variant::Hidden.scene() });
+    }
     if key == "02737aba304c298a" {
         // Keep the grid independent of the automatic aiming of the first scene.
         let Some(visible) = variations(key).iter().position(|(v, _)| matches!(v, Variant::Visible)) else {
@@ -1380,19 +1448,24 @@ fn verify(
             selections.push(selections[i]);
         }
     }
+    let gather_start = scenes.len();
+    if gather {
+        let Some(slot) = split_slot() else { return skip("missing third gather structure".into()) };
+        gather_controls(slot, &mut scenes, &mut split, &mut worlds, &mut selections);
+    }
     let n = worlds.len();
-    let hidden = split.map(|(index, _)| (index, Variant::Hidden.scene()));
-    let plant_case = |scene: &Scene, ties, k: usize| {
+    let plant_case = |scene: &Scene, ties, k: usize, away: bool| {
         let mut w = planted(scene, ties, worlds[k].clone());
-        if let Some((index, masked)) = &hidden && selections[k] == *index {
-            let view = table_view(&w, 1, primary_entry).expect("primary structure");
-            let b = &mut w.buffers[view.buffer];
-            b.bytes = tree::build(masked, b.address, ties).bytes.into();
+        if let Some(view) = split.get(&selections[k]) {
+            let other = if away { &view.distant } else { &view.scene };
+            let binding = table_view(&w, 1, primary_entry).expect("independent structure");
+            let b = &mut w.buffers[binding.buffer];
+            b.bytes = tree::build(other, b.address, ties).bytes.into();
         }
         w
     };
     let run = |scene: &Scene, ties, k: usize| {
-        let w = plant_case(scene, ties, k);
+        let w = plant_case(scene, ties, k, false);
         let r = diff::run_console(&native, &w);
         (w, r)
     };
@@ -1434,7 +1507,7 @@ fn verify(
     if far_probes {
         distant.push(moved(fallback_scene(), [0., 1000. - 5., 0.], 1.));
     }
-    if split.is_some() {
+    if !gather && !split.is_empty() {
         distant.push(moved(fallback_scene(), [0.0, 1000.0, 0.0], 1.0));
         if lod_lights || key == "a1b20bc47e3c9597" {
             distant.push(moved(alpha_scene(true), [0.0, 1000.0, 0.0], 1.0));
@@ -1450,6 +1523,9 @@ fn verify(
         for &(layout, reverse, ..) in SHARED_PROBE_SCENES {
             distant.push(moved(near_casters(layout, reverse), [0., 1000., 0.], 1.));
         }
+    }
+    for scene in &scenes[gather_start..] {
+        distant.push(moved(scene.clone(), [0., 1000., 0.], 1.));
     }
     // Compare each full reference with its distant control while both
     // are live. Only the initial inputs participate in aiming. Defer the
@@ -1472,7 +1548,8 @@ fn verify(
                     return (base, changes, None);
                 }
             }
-            let (w, result) = run(&distant[index], None, k);
+            let w = plant_case(&distant[index], None, k, true);
+            let result = diff::run_console(&native, &w);
             if let Ok(away) = result {
                 if let Ok(c) = &base.1 {
                     changes = differing(c, &away, &buffers(&w).unwrap_or_default());
@@ -1513,6 +1590,10 @@ fn verify(
         words.push(changes);
     }
     let mut took = diff::Took::default();
+    *skipped = reference_failures(&runs);
+    if !skipped.is_empty() {
+        println!("@dropped\t{}", runs.iter().filter(|(_, result)| result.is_err()).count());
+    }
     // A shorter trace can succeed even if the full reference failed.
     // Dropped inputs have no GPU comparison and contribute no coverage.
     for (_, run) in &runs {
@@ -1544,7 +1625,7 @@ fn verify(
         let words = diff::parallel(n, |k| {
             let scene = &scenes[selections[k]];
             let probe = |order| {
-                let w = plant_case(scene, Some(order), k);
+                let w = plant_case(scene, Some(order), k, false);
                 diff::probe_buffers(&native, &w).ok().map(|out| sums(&w, &out))
             };
             let (Some(a), Some(b)) = (probe(false), probe(true)) else { return Vec::new() };
@@ -1567,6 +1648,12 @@ fn verify(
                 c.raced.sort_unstable();
             }
         }
+    }
+    drop(worlds);
+    drop(away);
+    drop(distant);
+    if matches!(key, "0e64f14fae060d04" | "dbdbf36298727135") {
+        share_shadow_buffers(&mut runs);
     }
     // Count only scene-dependent words that actually reach the comparison.
     // Off-scale rays and ambiguous hit order can exclude all of them.
@@ -1591,13 +1678,19 @@ fn verify(
                 let end = selections.partition_point(|&i| i <= index);
                 (scene, traced(scene, &runs[start..end], |w| {
                     let mut addresses = tops(w);
-                    if split.is_some_and(|(i, _)| i == index) {
+                    if split.contains_key(&index) {
                         let primary = table_view(w, 1, primary_entry).unwrap();
                         addresses.retain(|&a| a != w.buffers[primary.buffer].address);
                     }
                     addresses
                 }))
-            }))),
+            }).chain(split.range(gather_start..).map(|(&index, view)| {
+                let start = selections.partition_point(|&i| i < index);
+                let end = selections.partition_point(|&i| i <= index);
+                (&view.scene, traced(&view.scene, &runs[start..end], |w| {
+                    vec![w.buffers[table_view(w, 1, primary_entry).unwrap().buffer].address]
+                }))
+            })))),
         )
     });
     if !diff::any_clean(&runs) {
@@ -1616,13 +1709,18 @@ fn verify(
     }
     host_progress();
     let traces = if views.is_empty() { &[][..] } else { &scenes[..] };
-    if key == "381ef16494cc782d" || binned_probes {
+    let packed_scene = binned_probes || key == "381ef16494cc782d";
+    if packed_scene {
+        stats.describe_mismatches = Some(if binned_probes { hit_differences } else { far_hit_differences });
         let entry = if binned_probes { 11 } else { 15 };
         for (w, result) in &mut runs {
             let Ok(c) = result else { continue };
             let Some(b) = packed_hits(w, c, entry) else {
                 return skip("missing or unexpected packed hit record format".into());
             };
+            if !binned_probes && far_packed_outputs(w, c).is_none() {
+                return skip("missing far V-buffer packed outputs".into());
+            }
             if !replaced && binned_probes && !c.narrowed.is_empty()
                 && let Ok(out) = diff::rounding_step(&native, w, true)
                 && distance_rounding(&c.buffers[b], &out[b])
@@ -1653,6 +1751,7 @@ fn verify(
         }
     }
     if matches!(key, "aeb93e0888250bd3" | "3592426e3e9142d8" | "a74a0746279f960d" | "b58eb3ca6ee46427") {
+        stats.describe_mismatches = Some(gather_differences);
         for (w, result) in &mut runs {
             let Ok(c) = result else { continue };
             if gather_counters(w, c).is_none() {
@@ -1660,9 +1759,38 @@ fn verify(
             }
         }
     }
+    if replaced && packed_scene {
+        stats.lane_replay = Some(native);
+    }
     let slot = |seed| mixed_slots.get(&seed).copied().or(heap_scene);
-    let verdict = on_device(&host, &shader, early, traces, &selections, split, slot, &runs, shape.tolerance(), stats);
+    let verdict = on_device(&host, &shader, early, traces, &selections, &split, slot, &runs, shape.tolerance(), stats);
     (verdict.unwrap_or_else(Verdict::HostFailed), rays)
+}
+
+// Directed shadow cases frequently share table contents. Keep a single
+// copy of identical bytes for upload and comparison. The world still owns
+// its view metadata and Arc::make_mut isolates any later edits.
+fn share_shadow_buffers(runs: &mut Referenced) {
+    use std::sync::Arc;
+    let mut unique = std::collections::HashMap::<blake3::Hash, Arc<Vec<u8>>>::new();
+    let mut share = |bytes: &mut Arc<Vec<u8>>| {
+        if bytes.len() < 4096 { return; }
+        let stored = unique.entry(blake3::hash(bytes)).or_insert_with(|| bytes.clone());
+        if !Arc::ptr_eq(stored, bytes) && **stored == **bytes {
+            *bytes = stored.clone();
+        }
+    };
+    for (w, result) in runs {
+        for b in &mut w.buffers { share(&mut b.bytes); }
+        if let Ok(c) = result {
+            for b in &mut c.buffers { share(b); }
+            for alt in c.nudged.iter_mut().chain(&mut c.narrowed).chain(&mut c.unfused)
+                .chain(&mut c.plain).chain(&mut c.picked)
+            {
+                for b in alt { share(b); }
+            }
+        }
+    }
 }
 
 /// Aim each record's eight rays up through the floor of the standard
@@ -1701,6 +1829,69 @@ fn depth_grid(w: &mut World, case: usize) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// One independently bound acceleration structure and its distant control.
+struct SplitView {
+    slot: u8,
+    scene: Scene,
+    distant: Scene,
+}
+
+// Keep joint translations above the largest separate-view replay (123442).
+const GATHER_TOGETHER: u64 = 140_000;
+
+// Primary_GatherVBuffer compares a segmented hit distance against a
+// direct one. With identical geometry in both views, a few ULPs can
+// flip the integer counter. Keep those inputs and also put the third
+// query's geometry on either side. Move all axes so no face of an
+// axis-aligned box remains coplanar with its original.
+fn gather_controls(
+    slot: u8,
+    scenes: &mut Vec<Scene>,
+    split: &mut BTreeMap<usize, SplitView>,
+    worlds: &mut Vec<World>,
+    selections: &mut Vec<usize>,
+) {
+    let original = worlds.len();
+    // Include the opaque, reversed and raised replays. The raised surface
+    // can reverse the direction of the counter error seen on the base scene.
+    for source in 0..scenes.len() {
+        // At 0x4828 the f32 walk rounds one distinct pair to a tie on
+        // seed 84064. All six front hits are closer in the f64 geometry
+        // trace. Keep the wider 1/256 control on both sides.
+        let offsets = [
+            (60_000, -1.), (61_000, 1.),
+            (80_000, -1. / 256.), (81_000, 1. / 256.),
+            (82_000, -1. / 4096.), (83_000, 1. / 4096.),
+            // Move both views by the same amount. This preserves coincident
+            // triangles while changing the rounding of both ray distances.
+            (GATHER_TOGETHER, -1.), (GATHER_TOGETHER + 1000, 1.),
+        ];
+        for (base, scale) in offsets {
+            let index = scenes.len();
+            for i in 0..original {
+                if selections[i] != source { continue; }
+                if source == 0 && !matches!(worlds[i].seed, 1017 | 1018 | 1042 | 1053 | 1056 | 1060 | 1064 | 1067) {
+                    continue;
+                }
+                let mut w = worlds[i].clone();
+                w.seed += base;
+                worlds.push(w);
+                selections.push(index);
+            }
+            if selections.last() != Some(&index) { continue; }
+            let by = [0.002, 0.003, 0.005].map(|x| x * scale);
+            let scene = moved(scenes[source].clone(), by, 1.);
+            if base >= GATHER_TOGETHER {
+                scenes.push(scene);
+                continue;
+            }
+            let distant = moved(scene.clone(), [0., 1000., 0.], 1.);
+            scenes.push(scenes[source].clone());
+            split.insert(index, SplitView { slot, scene, distant });
+        }
+    }
 }
 
 /// Additional scene inputs reuse the same records as the main comparison.
@@ -1751,7 +1942,17 @@ fn scene_inputs(key: &str, scene: Scene, worlds: &mut Vec<World>) -> (Vec<Scene>
         let index = scenes.len();
         for &k in indices.iter().filter(|&&k| k < primary) {
             let mut w = worlds[k].clone();
-            w.seed = 40_000 + worlds.len() as u64;
+            // A fuzz timeout can shorten the corpus and omit earlier
+            // variants. Keep the same replay ID across those runs.
+            let base = match variant {
+                Variant::Hidden => 40_000,
+                Variant::Visible => 40_100,
+                Variant::Opaque => 40_200,
+                Variant::Reversed => 40_300,
+                Variant::Raised => 40_400,
+            };
+            assert!(k < 100, "scene replay index exceeds its seed range");
+            w.seed = base + k as u64;
             worlds.push(w);
             selections.push(index);
         }
@@ -2191,6 +2392,71 @@ fn packed_hits(w: &World, c: &mut diff::Console, entry: usize) -> Option<usize> 
     Some(b)
 }
 
+// Entries 16 and 18 store a packed three-component value and the bin
+// index through float images. Entry 17 holds an actual float distance.
+// Bit 15 of the bin selects one of the two integer counter arrays.
+fn far_packed_outputs(w: &World, c: &mut diff::Console) -> Option<()> {
+    for entry in [10, 14, 16, 18] {
+        let view = table_view(w, 1, entry)?;
+        if !view.uav { return None; }
+        c.buffers.get(view.buffer)?;
+        c.bitwise_buffers.push(view.buffer);
+    }
+    Some(())
+}
+
+fn far_hit_differences(w: &World, c: &diff::Console, changes: &[diff::Mismatch]) -> String {
+    let mut detail = hit_differences(w, c, changes);
+    let mut outputs = BTreeMap::new();
+    for m in changes.iter().filter(|m| Some(m.buffer) != c.packed_output) {
+        let (count, mask) = outputs.entry(m.buffer).or_insert((0, 0u32));
+        *count += 1;
+        *mask |= m.host ^ m.console;
+    }
+    for (b, (count, mask)) in outputs {
+        detail += &format!(" {} words={count} xor={mask:08x}", w.buffers[b].label);
+    }
+    detail
+}
+
+// A hit record repeats each of its three packed words four times.
+// OR the changed bits so repeated copies cannot cancel one another.
+fn hit_differences(w: &World, c: &diff::Console, changes: &[diff::Mismatch]) -> String {
+    let mut masks = [0u32; 3];
+    let mut other = 0;
+    for m in changes {
+        if Some(m.buffer) == c.packed_output {
+            masks[m.dword % 12 / 4] |= m.console ^ m.host;
+        } else {
+            other += 1;
+        }
+    }
+    format!("; hits[{}] xor={:08x},{:08x},{:08x} other={other}", w.seed, masks[0], masks[1], masks[2])
+}
+
+// Atomic adds wrap at 32 bits. The initial contents can be arbitrary,
+// so subtract modulo 2^32 before interpreting a small hit count delta.
+fn gather_differences(w: &World, _: &diff::Console, changes: &[diff::Mismatch]) -> String {
+    let mut detail = format!("; gather[{}]", w.seed);
+    let mut other = changes.len();
+    let mut seen = BTreeSet::new();
+    for entry in [9, 11, 12] {
+        let Some(view) = table_view(w, 1, entry) else { continue };
+        if !seen.insert(view.buffer) { continue; }
+        let (mut extra, mut missing) = (0i64, 0i64);
+        for m in changes.iter().filter(|m| m.buffer == view.buffer) {
+            let delta = i64::from(m.host.wrapping_sub(m.console) as i32);
+            extra += delta.max(0);
+            missing += (-delta).max(0);
+            other -= 1;
+        }
+        if extra != 0 || missing != 0 {
+            detail += &format!(" entry{entry}=+{extra}/-{missing}");
+        }
+    }
+    format!("{detail} other={other}")
+}
+
 // The four GatherVBuffer passes use integer atomic adds at byte offsets
 // 288, 352 and 384 in table 1. A single missed hit can look like a one-ULP
 // float difference when a scene-dependent word starts with random bits.
@@ -2201,7 +2467,8 @@ fn gather_counters(w: &World, c: &mut diff::Console) -> Option<()> {
             return None;
         }
         let b = output.buffer;
-        c.sums.extend((0..c.buffers.get(b)?.len() / 4).map(|i| (b, i)));
+        c.buffers.get(b)?;
+        c.bitwise_buffers.push(b);
     }
     Some(())
 }
@@ -2213,7 +2480,8 @@ fn packed_shadow_words(w: &World, c: &mut diff::Console) -> Option<()> {
             return None;
         }
         let b = output.buffer;
-        c.sums.extend((0..c.buffers.get(b)?.len() / 4).map(|i| (b, i)));
+        c.buffers.get(b)?;
+        c.bitwise_buffers.push(b);
     }
     Some(())
 }
@@ -2332,6 +2600,19 @@ fn near_casters(layout: NearLayout, reverse: bool) -> Scene {
 // Seed, tile variant, depth, material tag and geometry flags. Bit 13
 // selects the near-hit continuation path (byte 11976 in fb515ca95d694c18).
 type NearTile = (u64, u8, ShadowDepth, u8, u32);
+
+// Pair Windows near-hit discrepancies with the same geometry and material
+// minus the continuation bit. Each setting has its own console reference.
+fn continuation_control(key: &str, seed: u64, mut input: NearTile) -> Option<(u64, NearTile)> {
+    match (key, seed) {
+        ("ffd9788ba9fec033", 62_024 | 62_025 | 62_046)
+        | ("693d1d787d4a22eb", 62_013)
+        | ("7ec122fc9eedf367", 62_009) => {}
+        _ => return None,
+    }
+    input.4 &= !(1 << 13);
+    Some((seed + 500, input))
+}
 
 fn near_tile(w: &mut World, (_, variant, depth, tag, flags): NearTile) -> Option<()> {
     shadow_material_depth(w, variant, depth)?;
@@ -3413,14 +3694,17 @@ fn on_device(
     early: Option<diff::host::Pipeline>,
     scenes: &[Scene],
     selections: &[usize],
-    split: Option<(usize, u8)>,
+    split: &BTreeMap<usize, SplitView>,
     scene_slot: impl Fn(u64) -> Option<u32>,
     runs: &Referenced,
     tolerance: diff::Tolerance,
     stats: &mut diff::AgreementStats,
 ) -> Result<Verdict, String> {
     let structures = scenes.iter().map(|s| host::build(&host.device, s)).collect::<Result<Vec<_>, _>>()?;
-    let hidden = split.map(|_| host::build(&host.device, &Variant::Hidden.scene())).transpose()?;
+    let mut extra = BTreeMap::new();
+    for (&index, view) in split {
+        extra.insert((index, view.slot), host::build(&host.device, &view.scene)?);
+    }
     let pipeline = match early {
         Some(pipeline) => pipeline,
         None => diff::host::pipeline(host, shader, None)?,
@@ -3436,7 +3720,7 @@ fn on_device(
     let run = |w: &World| {
         let bind = |slot, kind, at| {
             let index = selected[&w.seed];
-            let structure = if split == Some((index, slot)) { hidden.as_ref() } else { structures.get(index) };
+            let structure = extra.get(&(index, slot)).or_else(|| structures.get(index));
             structure.is_some_and(|s| s.bind(&host.device, slot, kind, at))
         };
         let dispatch = || {
@@ -3625,6 +3909,36 @@ fn scene_rays<'a>(cases: impl IntoIterator<Item = (&'a Scene, Vec<Ray>)>) -> Str
 mod tests {
     use super::*;
     use super::SceneMatch::{Ordered, Reordered};
+
+    #[test]
+    fn reference_failures_keep_the_replay_ids() {
+        assert_eq!(reference_failures(&vec![]), "");
+        let mut runs = Referenced::new();
+        for (seed, why) in [(43002, "edge"), (1025, "budget"), (43003, "edge")] {
+            let mut w = temporal_world();
+            w.seed = seed;
+            runs.push((w, Err(why.to_owned())));
+        }
+        assert_eq!(reference_failures(&runs),
+            "; reference failed for seeds 1025 (budget); reference failed for seeds 43002, 43003 (edge)");
+    }
+
+    #[test]
+    fn shadow_tables_share_only_identical_bytes() {
+        use std::sync::Arc;
+        let mut w = temporal_world();
+        for (i, b) in w.buffers.iter_mut().take(3).enumerate() {
+            b.bytes = vec![u8::from(i == 2); 4096].into();
+        }
+        let mut runs = vec![(w.clone(), Err("dropped".into()))];
+        share_shadow_buffers(&mut runs);
+        assert_eq!(runs[0].0, w);
+        let buffers = &mut runs[0].0.buffers;
+        assert!(Arc::ptr_eq(&buffers[0].bytes, &buffers[1].bytes));
+        assert!(!Arc::ptr_eq(&buffers[0].bytes, &buffers[2].bytes));
+        Arc::make_mut(&mut buffers[0].bytes)[0] = 3;
+        assert_eq!(buffers[1].bytes[0], 0);
+    }
 
     #[test]
     fn fallback_tiles_need_distinct_structures_and_patch_each_record() {
@@ -3849,8 +4163,38 @@ mod tests {
         let loose = judge(w.clone(), c.clone());
         assert!(matches!(loose, Verdict::Differs { total: 2, .. }), "{loose:?}");
         packed_hits(&w, &mut c, entry).unwrap();
-        let verdict = judge(w, c);
+        let mut stats = diff::AgreementStats::default();
+        stats.describe_mismatches = Some(hit_differences);
+        let verdict = diff::judge_runs_with_stats(&vec![(w, Ok(c))], |_| Ok(vec![gpu.clone()]),
+            |_| Default::default(), Default::default(), &mut stats);
         assert!(matches!(verdict, Verdict::Differs { total: 3, .. }), "{verdict:?}");
+        assert!(stats.detail().contains("xor=00000003,00000003,00000001 other=0"), "{}", stats.detail());
+    }
+
+    #[test]
+    fn far_bins_count_single_bit_counter_and_image_changes() {
+        let mut w = temporal_world();
+        let mut gpu = w.buffers.iter().map(|b| b.bytes.as_ref().clone()).collect::<Vec<_>>();
+        for (entry, from) in [(10, 2), (14, 14), (16, 7), (18, 6)] {
+            let view = w.tables[1].entries[from].take().unwrap();
+            w.tables[1].entries[entry] = Some(view);
+            w.views[view].uav = true;
+            let b = w.views[view].buffer;
+            w.buffers[b].label = format!("entry {entry}");
+            gpu[b][..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let mut c = diff::Console::from(w.buffers.iter().map(|b| b.bytes.as_ref().clone()).collect::<Vec<_>>());
+        far_packed_outputs(&w, &mut c).unwrap();
+        assert_eq!(c.bitwise_buffers.len(), 4);
+        assert!(c.sums.is_empty());
+        let mut stats = diff::AgreementStats::default();
+        stats.describe_mismatches = Some(far_hit_differences);
+        let verdict = diff::judge_runs_with_stats(&vec![(w, Ok(c))], |_| Ok(vec![gpu.clone()]),
+            |_| Default::default(), Default::default(), &mut stats);
+        assert!(matches!(verdict, Verdict::Differs { total: 4, .. }), "{verdict:?}");
+        for entry in [10, 14, 16, 18] {
+            assert!(stats.detail().contains(&format!("entry {entry} words=1 xor=00000001")));
+        }
     }
 
     #[test]
@@ -3871,6 +4215,13 @@ mod tests {
         let judge = |w, c| diff::judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![gpu.clone()]), |_| Default::default(), Default::default());
         assert!(matches!(judge(w.clone(), c.clone()), Verdict::Equal { approximate: 3, .. }));
         gather_counters(&w, &mut c).unwrap();
+        let b = table_view(&w, 1, 11).unwrap().buffer;
+        let changes = [
+            diff::Mismatch { buffer: b, dword: 0, console: u32::MAX, host: 1 },
+            diff::Mismatch { buffer: b, dword: 1, console: 0, host: u32::MAX },
+            diff::Mismatch { buffer: usize::MAX, dword: 0, console: 0, host: 3 },
+        ];
+        assert!(gather_differences(&w, &c, &changes).ends_with(" entry11=+2/-1 other=1"));
         let verdict = judge(w, c);
         assert!(matches!(verdict, Verdict::Differs { total: 3, .. }), "{verdict:?}");
     }
@@ -4000,6 +4351,38 @@ mod tests {
             }
         }
         assert_eq!(cases.len(), count);
+    }
+
+    #[test]
+    fn controls_clear_only_the_continuation_bit() {
+        check_controls("ffd9788ba9fec033", &[62_524, 62_525, 62_546]);
+        check_controls("693d1d787d4a22eb", &[62_513]);
+        check_controls("7ec122fc9eedf367", &[62_509]);
+    }
+
+    fn check_controls(key: &str, expected: &[u64]) {
+        let mut base = temporal_world();
+        select_shadow_tile(&mut base).unwrap();
+        let mut seeds = Vec::new();
+        for (i, &input) in near_cases(key).iter().flat_map(|case| case.2).enumerate() {
+            let seed = 62_000 + i as u64;
+            assert!(continuation_control("1250dc0656b3c091", seed, input).is_none());
+            let Some((id, control)) = continuation_control(key, seed, input) else { continue };
+            seeds.push(id);
+            let mut original = base.clone();
+            near_tile(&mut original, input).unwrap();
+            let mut paired = base.clone();
+            near_tile(&mut paired, control).unwrap();
+            let records = table_view(&original, 0, 8).unwrap().buffer;
+            for i in 0..10 {
+                let byte = 116 * i + 1;
+                std::sync::Arc::make_mut(&mut original.buffers[records].bytes)[byte] ^= 0x20;
+            }
+            for (a, b) in original.buffers.iter().zip(&paired.buffers) {
+                assert!(a.bytes == b.bytes);
+            }
+        }
+        assert_eq!(seeds, expected);
     }
 
     #[test]
@@ -4347,6 +4730,102 @@ mod tests {
     }
 
     #[test]
+    fn gather_controls_keep_original_views_and_straddle_their_surfaces() {
+        let input = World {
+            seed: 1042, groups: [1; 3], buffers: vec![], views: vec![], tables: vec![],
+            heap: vec![], roots: vec![], constants: vec![], drawn: None, samplers: vec![],
+        };
+        let mut worlds = vec![input.clone(), World { seed: 40423, ..input }];
+        let mut selections = vec![0, 1];
+        let mut scenes = vec![Scene::standard(), Variant::Raised.scene()];
+        let mut split = BTreeMap::new();
+        gather_controls(7, &mut scenes, &mut split, &mut worlds, &mut selections);
+        assert_eq!(selections, (0..18).collect::<Vec<_>>());
+        assert_eq!(worlds.iter().map(|w| w.seed).collect::<Vec<_>>(), [
+            1042, 40423,
+            61042, 62042, 81042, 82042, 83042, 84042, 141042, 142042,
+            100423, 101423, 120423, 121423, 122423, 123423, 180423, 181423,
+        ]);
+        assert_eq!(split.len(), 12);
+        for index in 2..18 {
+            let source = (index - 2) / 8;
+            if (index - 2) % 8 >= 6 {
+                // A joint translation binds the same structure at both slots.
+                assert!(!split.contains_key(&index));
+                let moved = &split[&(index - 6)].scene;
+                for (a, b) in scenes[index].instances.iter().zip(&moved.instances) {
+                    assert_eq!(a.transform, b.transform);
+                }
+                continue;
+            }
+            let sign = if index % 2 == 0 { -1. } else { 1. };
+            let view = &split[&index];
+            assert_eq!(view.slot, 7);
+            for (i, instance) in scenes[source].instances.iter().enumerate() {
+                let base = instance.transform;
+                assert_eq!(view.scene.instances[i].flags, instance.flags);
+                assert_eq!(view.scene.instances[i].mask, instance.mask);
+                assert_eq!(scenes[index].instances[i].transform, base);
+                for axis in 0..3 {
+                    let offset = view.scene.instances[i].transform[axis][3] - base[axis][3];
+                    assert!(offset * sign > 0.);
+                }
+                assert_eq!(view.distant.instances[i].transform[1][3], view.scene.instances[i].transform[1][3] + 1000.);
+            }
+        }
+    }
+
+    #[test]
+    fn gather_preserves_close_hits_on_both_sides_of_the_distance_test() {
+        let input = World {
+            seed: 1064, groups: [1; 3], buffers: vec![], views: vec![], tables: vec![],
+            heap: vec![], roots: vec![], constants: vec![], drawn: None, samplers: vec![],
+        };
+        let mut worlds = vec![input];
+        let mut selections = vec![0];
+        let mut scenes = vec![Scene::standard()];
+        let mut split = BTreeMap::new();
+        gather_controls(7, &mut scenes, &mut split, &mut worlds, &mut selections);
+        assert_eq!(worlds.iter().map(|w| w.seed).collect::<Vec<_>>(),
+                   [1064, 61064, 62064, 81064, 82064, 83064, 84064, 141064, 142064]);
+        assert_eq!(selections, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        for (index, divisor) in [(1, 1.), (3, 256.), (5, 4096.)] {
+            for (side, sign) in [(index, -1.), (index + 1, 1.)] {
+                let shifted = &split[&side].scene.instances[0];
+                let base = scenes[0].instances[0].transform;
+                for (axis, step) in [0.002, 0.003, 0.005].into_iter().enumerate() {
+                    assert_eq!(shifted.transform[axis][3], base[axis][3] + sign * step / divisor);
+                }
+            }
+        }
+
+        // Seed 1064, group 1, lanes 0, 1, 8, 9, 10 and 17. The first
+        // query hits the cube without a continuation. Trace its front
+        // face independently of the interpreter's f32 node tests.
+        let widen = |bits: u32| f64::from(f32::from_bits(bits));
+        let origin = [0xbf0d83f1, 0xbf0d0a6b, 0x3e2487cd].map(widen);
+        for (bits, gap) in [
+            ([0xbf7b14be, 0x3e47c5c0, 0], 4),
+            ([0xbf5e5b26, 0x3e6e520c, 0x3ee00000], 2),
+            ([0xbf5e5b26, 0x3e6e520c, 0xbee00000], 2),
+            ([0xbf54db31, 0x3f0e39d9, 0], 2),
+            ([0xbf22c6a3, 0x3f22c6a4, 0x3ee00000], 4),
+            ([0xbf22c6a3, 0x3f22c6a4, 0xbee00000], 4),
+        ] {
+            let front = |scene: &Scene| {
+                let hit = scene.trace(origin, bits.map(widen)).into_iter()
+                    .filter(|h| h.instance == 2 && h.geometry == 0 && h.clockwise)
+                    .min_by(|a, b| a.t.total_cmp(&b.t)).unwrap();
+                assert!(hit.inside > NEAR && hit.t > 0.);
+                (hit.t as f32).to_bits()
+            };
+            let base = front(&scenes[0]);
+            assert!(front(&split[&5].scene) > base);
+            assert_eq!(base - front(&split[&6].scene), gap);
+        }
+    }
+
+    #[test]
     fn scene_replays_keep_the_main_inputs_and_do_not_replay_a_copy() {
         let input = World {
             seed: 1, groups: [1; 3], buffers: vec![], views: vec![], tables: vec![],
@@ -4360,9 +4839,14 @@ mod tests {
         assert!(scenes[1].instances.iter().all(|i| i.mask == 0));
         assert!(scenes[2].instances.iter().all(|i| i.mask == 255));
         // Input 70 was truncated. The replay of 33 at 70 must not take its place.
-        let mut worlds = vec![input; 70];
+        let mut worlds = vec![input.clone(); 70];
         let (_, indices) = scene_inputs("3592426e3e9142d8", Scene::standard(), &mut worlds);
         assert_eq!(&indices[70..], &[2, 2, 3, 4, 5]);
+        let mut full = vec![input; 71];
+        scene_inputs("3592426e3e9142d8", Scene::standard(), &mut full);
+        let ids = |runs: &[World]| runs.iter().map(|w| w.seed).collect::<Vec<_>>();
+        assert_eq!(ids(&full[71..]), [40070, 40133, 40167, 40233, 40324, 40370, 40469]);
+        assert_eq!(ids(&worlds[70..]), [40133, 40167, 40233, 40324, 40469]);
     }
 
     #[test]
@@ -4567,14 +5051,15 @@ mod tests {
             let (_, list, _) = light_cases(key).unwrap();
             assert_eq!(light_pitch(key), pitch);
             let mut tiles = w.clone();
-            for entry in [20, 27] {
-                let b = table_view(&tiles, 0, entry).unwrap().buffer;
+            let inputs = [(0, 10), (0, 20), (0, 27), (1, 4), (1, 5)];
+            for (table, entry) in inputs {
+                let b = table_view(&tiles, table, entry).unwrap().buffer;
                 tiles.buffers[b].bytes = vec![1; 8192].into();
             }
             light_buffers(&mut tiles).unwrap();
-            for entry in [20, 27] {
-                let b = table_view(&tiles, 0, entry).unwrap().buffer;
-                assert_eq!(tiles.buffers[b].bytes.len(), 4096);
+            for (table, entry) in inputs {
+                let b = table_view(&tiles, table, entry).unwrap().buffer;
+                assert_eq!(tiles.buffers[b].bytes.as_slice(), &[1; 4096]);
             }
             shadow_tiles(&mut tiles, ShadowList::Tiles(list)).unwrap();
             light_material(&mut tiles, GeometryMaterial::Original, true).unwrap();
@@ -4638,6 +5123,22 @@ mod tests {
         assert!(!failed.ran());
         assert!(!Said::default().fails());
         assert!(!Said::new("skipped", String::new()).fails());
+    }
+
+    #[test]
+    fn scene_table_distinguishes_partial_reference_coverage() {
+        let mut said = Said { kind: "equal".into(), scene: Some(752), ..Said::default() };
+        assert_eq!(said.shown(), "equal (scene)");
+        said.dropped = 5;
+        assert_eq!(said.shown(), "equal (scene, 5 dropped)");
+        assert!(!said.fails());
+        let full = Said { kind: "equal".into(), scene: Some(1), ..Said::default() };
+        assert_eq!(verified_scene(&full, &said), Some(SceneMatch::Partial(752)));
+        assert_eq!(verified_scene(&said, &full), Some(SceneMatch::Partial(1)));
+        said.kind = "differs".into();
+        assert!(said.fails());
+        assert_eq!(verified_scene(&full, &said), None);
+        assert_eq!(said.shown(), "differs");
     }
 
     #[test]

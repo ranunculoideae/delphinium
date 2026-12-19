@@ -839,6 +839,7 @@ fn run(o: Options) -> Result<()> {
     // Translated for the card's waves, as `d3d12x` does.
     let host_wave = hosts[0].wave_lanes().map_or(0, |l| l.1);
     shaders::emit::set_host_max_wave(host_wave);
+    shaders::emit::set_nvidia_wine(hosts[0].is_nvidia_wine());
     let warp = adapter(true).ok();
     // SAFETY: plain calls on live devices.
     if warp.as_ref().is_some_and(|w| unsafe { w.device.GetAdapterLuid() == hosts[0].device.GetAdapterLuid() }) {
@@ -1300,11 +1301,13 @@ fn watch(mut child: std::process::Child, cpu: Duration, host: &str) -> Result<(O
 /// one runs it); its verdict on stdout ([`VERDICT`]).
 fn host_only(bytes: &[u8], seeds: &[u64], card: bool, dump_to: Option<&Path>) -> Result<()> {
     let device = if card { "hardware" } else { "WARP" };
+    let first = adapter(!card);
+    shaders::emit::set_nvidia_wine(first.as_ref().is_ok_and(|h| h.is_nvidia_wine()));
     if let Some(dir) = dump_to {
         let o = caught(|| match diff::shaped(bytes) {
             Ok(shaped) => {
                 phase(SETUP);
-                match adapter(!card).and_then(|host| dump(&shaped, &host, seeds, dir, &key(bytes), if card { "card" } else { "warp" }, || phase(ON_HOST))) {
+                match first.and_then(|host| dump(&shaped, &host, seeds, dir, &key(bytes), if card { "card" } else { "warp" }, || phase(ON_HOST))) {
                     Ok(detail) => Outcome::new("dumped", detail),
                     Err(why) => Outcome::new("host-failed", format!("on the {device} device: {why}")),
                 }
@@ -1320,7 +1323,7 @@ fn host_only(bytes: &[u8], seeds: &[u64], card: bool, dump_to: Option<&Path>) ->
         Ok((p, took)) => {
             let worlds = p.runs.iter().filter(|r| r.1.is_ok()).count();
             phase(SETUP);
-            let hosts: Result<Vec<Host>, _> = (0..1 + usize::from(card)).map(|_| adapter(!card)).collect();
+            let hosts: Result<Vec<Host>, _> = std::iter::once(first).chain(card.then(|| adapter(false))).collect();
             let mut stats = diff::AgreementStats::default();
             let v = match hosts {
                 Ok(hosts) => verdict(bytes, p, &hosts, || phase(&format!("{ON_HOST}\t{worlds}")), replay_phase, &mut stats),

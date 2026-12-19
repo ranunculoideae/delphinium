@@ -38,7 +38,7 @@ use crate::structure::{Atom, Bool, Bools, Structured};
 use crate::ShaderError;
 
 /// D3D12 ray flags.
-const FORCE_OPAQUE: u32 = 0x1;
+pub(super) const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
 const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
@@ -384,7 +384,7 @@ pub fn is_rtas_slot(slot: u8) -> bool {
 /// translator's sources ([`crate::sources`]).
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
     if listed(hash) {
-        f.u64(7);
+        f.u64(8);
     }
     listed(hash)
 }

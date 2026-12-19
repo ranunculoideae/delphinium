@@ -55,6 +55,10 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(row[8:10], ["1", "3"])
         self.assertEqual(row[11 + RULES.index("narrowed")], "2")
         self.assertEqual(row[-1], channel)
+        peak = " peak=2.50000000e-1 seed=7 dword=12 reference=-1e0 host=-7.5e-1"
+        row = audit_row("a", "windows", "narrowed", "Alpha",
+                        "2 seeds, 0 dropped; " + channel + peak + " (WARP: " + channel + ")")
+        self.assertEqual(row[-1], channel + peak)
 
     def test_fusion_sensitivity_needs_a_replay_even_inside_the_interval(self):
         from shader_report import audit_row
@@ -77,6 +81,15 @@ class ReportTests(unittest.TestCase):
         self.assertIn("RTZ", row[4])
         self.assertEqual(row[11 + RULES.index("unfused")], "4372")
 
+    def test_exact_fusion_replay_is_a_subset_of_float_differences(self):
+        from shader_report import audit_row, RULES
+        row = audit_row("a", "windows", "equal-within-approximations", "Hair",
+                        "16 seeds, 0 dropped; rules float=7 fusion=0 fusion_replay=2"
+                        " (WARP: equal-within-approximations; rules fusion_replay=5)")
+        self.assertEqual(row[3], "conditional")
+        self.assertIn("reproduced 2 float differences", row[4])
+        self.assertEqual(row[11 + RULES.index("float")], "7")
+
     def test_sample_rounding_is_a_subset_of_narrowed(self):
         from shader_report import audit_row, RULES
         row = audit_row("a", "linux", "narrowed", "Octa",
@@ -84,6 +97,15 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(row[3], "conditional")
         self.assertIn("implicit texture samples explains 28 of the narrowed count", row[4])
         self.assertEqual(row[11 + RULES.index("narrowed")], "61")
+
+    def test_log_rounding_is_a_subset_of_narrowed(self):
+        from shader_report import audit_row, RULES
+        row = audit_row("a", "windows", "narrowed", "Studio",
+                        "5 seeds, 0 dropped; rules narrowed=201 log_rtz=3 (WARP: narrowed; rules log_rtz=9)")
+        self.assertEqual(row[3], "conditional")
+        self.assertIn("complete RGB triples and explain 3", row[4])
+        self.assertIn("bias", row[4])
+        self.assertEqual(row[11 + RULES.index("narrowed")], "201")
 
     def test_pixel_reciprocal_replay_still_requires_bias_review(self):
         from shader_report import audit_row, RULES
@@ -103,6 +125,15 @@ class ReportTests(unittest.TestCase):
         self.assertIn("56 float words matched", row[4])
         self.assertIn("covered 2 float words", row[4])
         self.assertEqual(row[11 + RULES.index("float")], "64")
+
+    def test_perturbed_reference_reports_exact_subset_separately(self):
+        from shader_report import audit_row
+        row = audit_row("a", "linux", "equal-within-approximations", "Displace",
+                        "4 seeds, 0 dropped; rules float=64 nudge_match=56 nudge_interval=2 nudge_exact=51")
+        self.assertEqual(row[3], "conditional")
+        self.assertIn("51 matched a perturbed reference bit for bit", row[4])
+        self.assertIn("5 matched only within tolerance", row[4])
+        self.assertIn("covered 2 float words", row[4])
 
     def test_packed_triangle_edge_replay_is_conditional(self):
         from shader_report import audit_row, RULES

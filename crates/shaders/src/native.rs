@@ -182,7 +182,56 @@ pub struct NativeProgram {
     pub code: Vec<u8>,
 }
 
+// The console passes the pixel collision wave ID in s18. The host orders
+// overlapping fragments through rasterizer-ordered UAVs. Supply the equivalent
+// of wave 1, packer 0, with no earlier overlap and exiting ID 1. Keep the
+// interleaved vector instructions intact. Each entry checks the source
+// operand before substituting it, including the literal words of s_bfe_u32.
+const PIXEL_WAVE_INPUTS: &[(usize, u32, u32)] = &[
+    (0, 0x9381_ff12, 0xbe81_0380), // packer
+    (1, 0x0002_001c, 0xbf80_0000),
+    (4, 0x9382_ff12, 0xbe82_0381), // own wave ID
+    (5, 0x000a_0000, 0xbf80_0000),
+    (10, 0x9385_ff12, 0xbe85_0380), // last overlapping wave
+    (11, 0x000a_0010, 0xbf80_0000),
+    (13, 0x9000_9f12, 0xbe80_0380), // overlap flag
+    (22, 0x8102_04ef, 0x8102_0481), // exiting wave ID
+    (34, 0x8100_04ef, 0x8100_0481),
+];
+
+fn pixel_wait(code: &[u8]) -> Option<usize> {
+    let words = code.as_chunks::<4>().0;
+    let done = words.iter().rposition(|w| *w == 0xbf90_0007u32.to_le_bytes())?;
+    let packer = words[..done].iter().position(|w| *w == 0xb981_1019u32.to_le_bytes())?;
+    let start = packer.checked_sub(20)?;
+    let wait = words[..done].get(start..start + 37)?;
+    let at = |i: usize| u32::from_le_bytes(wait[i]);
+    // Check both paths through the collision test. The EXEC select skips
+    // the sleep loop when bit 31 is clear. Otherwise the loop rechecks
+    // the exiting ID against the newest overlapping wave.
+    if at(12) != 0xbe84_0702 || at(15) != 0x8105_0405 || at(19) != 0xbf06_8000
+        || at(21) != 0x8580_807e || at(26) != 0xbf08_0502 || at(27) != 0x8582_807e
+        || at(30) != 0x8880_0200 || at(31) != 0x87ea_007e || at(32) != 0xbf87_0004
+        || at(33) != 0xbf8e_ffff || at(35) != 0xbf0a_0005 || at(36) != 0xbf84_fffc
+        || !PIXEL_WAVE_INPUTS.iter().all(|&(i, expected, _)| at(i) == expected)
+    {
+        return None;
+    }
+    Some(start)
+}
+
 impl NativeProgram {
+    // This form orders all three image UAVs. Use the same decision for
+    // removing the console wait and declaring the host views ordered.
+    pub(crate) fn ordered_wait(&self) -> Option<usize> {
+        if self.stage != HwStage::Ps || !self.wave64
+            || self.used.iter().filter(|r| r.kind == ResourceType::Uav).count() != 3
+        {
+            return None;
+        }
+        pixel_wait(&self.code)
+    }
+
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format). A program
@@ -191,6 +240,12 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
         crate::emit::by_hash::replace_code(&mut code);
+        if let Some(start) = self.ordered_wait() {
+            for &(i, _, value) in PIXEL_WAVE_INPUTS {
+                let at = (start + i) * 4;
+                code[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -826,4 +881,54 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+/// Recognize compute graph arithmetic storing rows of four binary16
+/// values. A d16 store alone can also write packed integers, including
+/// quantized outputs. Leave conversions to integer and mixed stores out.
+pub fn half_row_math<'a>(ops: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut rows = false;
+    let mut math = false;
+    for name in ops {
+        match name {
+            "buffer_store_format_d16_xyzw" => rows = true,
+            "v_pk_mul_f16" | "v_pk_add_f16" | "v_pk_fma_f16" | "v_mul_f16" | "v_add_f16"
+            | "v_fma_f16" | "v_sqrt_f16" | "v_rcp_f16" => math = true,
+            "v_cvt_i32_f32" | "v_cvt_u32_f32" => return false,
+            _ if name.starts_with("buffer_store") || name.starts_with("global_store") => return false,
+            _ => {}
+        }
+    }
+    rows && math
+}
+
+#[test]
+fn half_rows_need_arithmetic_and_no_integer_conversion() {
+    let store = "buffer_store_format_d16_xyzw";
+    assert!(half_row_math(["v_rcp_f16", "v_pk_mul_f16", store]));
+    assert!(half_row_math(["v_sqrt_f16", store]));
+    assert!(!half_row_math([store]));
+    assert!(!half_row_math(["v_rcp_f16", "v_cvt_i32_f32", store]));
+    assert!(!half_row_math(["v_pk_add_f16", store, "buffer_store_dword"]));
+}
+
+#[test]
+fn pixel_ordering_requires_the_complete_wait_and_completion_message() {
+    let mut words = vec![0u32; 13];
+    words.extend([
+        0x9381ff12, 0x0002001c, 0x7e180f0c, 0x7e1c0f0e, 0x9382ff12, 0x000a0000, 0x7e160f0b,
+        0x8f018101, 0x34181886, 0x341c1c8b, 0x9385ff12, 0x000a0010, 0xbe840702, 0x90009f12,
+        0x88018101, 0x81050405, 0xd772000b, 0x043a170c, 0x7e080f04, 0xbf068000, 0xb9811019,
+        0x8580807e, 0x810204ef, 0x34181690, 0x361608ff, 0x0000ffff, 0xbf080502, 0x8582807e,
+        0xd76f0004, 0x023d090b, 0x88800200, 0x87ea007e, 0xbf870004, 0xbf8effff, 0x810004ef,
+        0xbf0a0005, 0xbf84fffc, 0xbf900007,
+    ]);
+    let mut code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(pixel_wait(&code), Some(13));
+    for i in [0, 1, 4, 10, 13, 20, 22, 32, 34, 36, 37] {
+        code[(13 + i) * 4] ^= 1;
+        assert_eq!(pixel_wait(&code), None);
+        code[(13 + i) * 4] ^= 1;
+    }
+    assert_eq!(pixel_wait(&code[4..]), Some(12));
 }

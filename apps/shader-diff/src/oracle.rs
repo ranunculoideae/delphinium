@@ -1,15 +1,11 @@
-//! The host GPU's sampler as the reference's: an `image_sample` with
-//! implicit derivatives (and an `image_get_lod`'s level of detail, by
-//! `CalculateLevelOfDetail`), which the reference leaves to its caller
-//! ([`interp::Memory::sample`]), and an `image_sample_lz`, whose filtering
-//! it takes within 2^-7 (derivatives 0: level 0), sampled with the
-//! derivatives the reference
-//! takes from each lane's quad by a compute shader of `SampleGrad`
-//! ([`sample_grad_cs`]) on the device the translation
-//! runs on (WARP for the WARP run, the card for the card's), its texture and
-//! sampler bound as [`diff::host::run_with`] binds the world's for the
-//! translation. A process has one such sampler at a time ([`set`]); without
-//! one the reference refuses those samples.
+//! The reference asks the host GPU to sample images and calculate LOD
+//! through [`interp::Memory::sample`]. For mipmapped or anisotropic pixel
+//! samples of 2D images, arrays and volumes, preserve the original quads.
+//! For `image_sample_l` and `image_sample_lz`, pass the explicit mip level.
+//! Other filtered queries supply gradients. [`sample_grad_cs`] runs on
+//! the same device as the translation with the image and sampler bound
+//! as in [`diff::host::run_with`]. A process has one such sampler at a
+//! time ([`set`]). Without one the reference refuses implicit samples.
 //!
 //! What the reference and the translation then share, unverified: how the
 //! host views the T# (format, levels, slices) and makes a sampler of the S#
@@ -60,9 +56,9 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
     *asked += 1;
     let mut h = blake3::Hasher::new();
     let words = interp::encode_image_descriptor(&s.image).into_iter().chain(interp::encode_sampler_descriptor(&s.sampler));
-    h.update(&[u8::from(s.lod), s.gather.map_or(0, |c| c + 1), u8::from(s.compare)]);
+    h.update(&[u8::from(s.lod), s.gather.map_or(0, |c| c + 1), u8::from(s.compare), u8::from(s.implicit), u8::from(s.explicit_level)]);
     h.update(&s.texel_offset.map(|x| x as u8));
-    let floats = s.lanes.iter().flat_map(|l| l.at.into_iter().chain(l.dx).chain(l.dy).chain([l.reference])).map(f32::to_bits);
+    let floats = s.lanes.iter().flat_map(|l| l.at.into_iter().chain(l.dx).chain(l.dy).chain([l.reference, l.level])).map(f32::to_bits);
     for w in words.chain(floats) {
         h.update(&w.to_le_bytes());
     }
@@ -89,6 +85,11 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
 /// across x, then across y; 3 unused, each kept to what the kind has) and
 /// writes the four channels to byte 16t of the raw view at index 2.
 ///
+/// With `implicit`, four consecutive threads hold the original 2D quad.
+/// Sample derives the mip from those coordinates and ignores the gradients.
+/// With `explicit_level`, use SampleLevel directly. A zero-gradient SampleGrad
+/// can select a different texel for a nonfinite volume coordinate.
+///
 /// With `gather`, in place of sampling, the four texels of that channel at level 0
 /// (`TextureGather`), the gradients unused; with `compare`, each texel compared with
 /// the thread's tenth float, then filtered, at level 0 (`SampleCmpLevelZero`, of a
@@ -100,7 +101,7 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
 /// (the derivatives alone set the level), the gradient across x in the top
 /// right, across y in the bottom left, and their sum in the bottom right.
 #[cfg(windows)]
-fn sample_grad_cs(kind: u8, lod: bool, gather: Option<u8>, compare: bool, offset: [i8; 3]) -> shaders::emit::HostShader {
+fn sample_grad_cs(kind: u8, explicit_level: bool, implicit: bool, lod: bool, gather: Option<u8>, compare: bool, offset: [i8; 3]) -> shaders::emit::HostShader {
     use shaders::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
     use shaders::emit::shader::{Shader, flags};
     let mut s = Shader::new(false);
@@ -167,11 +168,19 @@ fn sample_grad_cs(kind: u8, lod: bool, gather: Option<u8>, compare: bool, offset
             for (k, x) in offset.into_iter().enumerate() {
                 args.push(if offset != [0; 3] && k < spatial { s.m.i32(x as u32) } else { iu });
             }
-            for at in [3, 6] {
-                args.extend((0..3).map(|k| if k < spatial { floats[at + k] } else { fu }));
+            if explicit_level {
+                args.push(floats[10]);
+                ("sampleLevel.f32", 62)
+            } else if implicit {
+                args.push(fu);
+                ("sample.f32", 60)
+            } else {
+                for at in [3, 6] {
+                    args.extend((0..3).map(|k| if k < spatial { floats[at + k] } else { fu }));
+                }
+                args.push(fu);
+                ("sampleGrad.f32", 63)
             }
-            args.push(fu);
-            ("sampleGrad.f32", 63)
         };
         let res_ret = s.t.res_ret;
         let r = s.op(b, name, Attr::ReadOnly, res_ret, opcode, &args);
@@ -203,6 +212,65 @@ static DEVICES: Mutex<Devices> = Mutex::new(Vec::new());
 /// 0). The device is made when first asked ([`DEVICES`]).
 #[cfg(windows)]
 pub fn on(warp: bool) -> Sampler {
+    calibrated(device_sampler(warp))
+}
+
+// A 16 by 32 image with the mip number in every texel. Each derivative
+// covers two texels on one axis. The second quad exchanges dv/dx and
+// du/dy, so a transposed SampleGrad must also pass the inverse check.
+// Observed on RTX PRO 6000 under Wine despite correct Grad operands in
+// SPIR-V. Probe the actual compute pipeline independently of the title.
+#[cfg(any(windows, test))]
+fn gradient_order(raw: &mut Sampler, ty: u8, offset: [i8; 3]) -> Result<bool, String> {
+    use interp::{ImageDescriptor, Sample, SampleLane, SamplerDescriptor};
+    let image = ImageDescriptor {
+        base: crate::diff::BUFFER_ADDRESS, format: 22, ty, width: 16, height: 32,
+        max_mip: 2, last_level: 2, dst_sel: [4, 5, 6, 7], ..Default::default()
+    };
+    let bytes: Vec<_> = (0..=2).flat_map(|m| std::iter::repeat_n(m as f32, (16 >> m) * (32 >> m)))
+        .flat_map(f32::to_le_bytes).collect();
+    let sampler = SamplerDescriptor { mip_filter: 2, max_lod: 4 << 8, ..Default::default() };
+    let mut lanes = vec![SampleLane { at: [0.5, 0.5, 0.0], ..Default::default() }; 4];
+    lanes[0].dx[0] = 0.125;
+    lanes[1].dx[1] = 0.0625;
+    lanes[2].dy[0] = 0.125;
+    lanes[3].dy[1] = 0.0625;
+    lanes.extend_from_within(..);
+    for lane in &mut lanes[4..] {
+        std::mem::swap(&mut lane.dx[1], &mut lane.dy[0]);
+    }
+    let probe = Sample { image, sampler, lanes, texel_offset: offset, ..Default::default() };
+    let mips: Vec<_> = raw(&probe, &bytes)?.iter().map(|c| c[0]).collect();
+    match mips.as_slice() {
+        [1., 1., 1., 1., 1., 0., 2., 1.] => Ok(false),
+        [1., 0., 2., 1., 1., 1., 1., 1.] => Ok(true),
+        _ => Err(format!("unexpected SampleGrad mip levels {mips:?}")),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn calibrated(mut raw: Sampler) -> Sampler {
+    let mut orders = HashMap::new();
+    Box::new(move |s, image| {
+        if matches!(s.image.ty, 9 | 13) && !s.implicit && !s.lod && !s.compare && s.gather.is_none()
+            && s.image.last_level > s.image.base_level && s.sampler.mip_filter != 0
+        {
+            let transpose = orders.entry((s.image.ty, s.texel_offset))
+                .or_insert_with(|| gradient_order(&mut raw, s.image.ty, s.texel_offset)).clone()?;
+            if transpose {
+                let mut adjusted = s.clone();
+                for lane in &mut adjusted.lanes {
+                    std::mem::swap(&mut lane.dx[1], &mut lane.dy[0]);
+                }
+                return raw(&adjusted, image);
+            }
+        }
+        raw(s, image)
+    })
+}
+
+#[cfg(windows)]
+fn device_sampler(warp: bool) -> Sampler {
     use crate::diff::{BUFFER_ADDRESS, Buffer, ImageUse, Kind, View, World, host};
     let mut transfers = host::SampleTransfers::default();
     Box::new(move |s: &interp::Sample, image: &[u8]| {
@@ -228,17 +296,20 @@ pub fn on(warp: bool) -> Sampler {
         if (d.base_level, d.last_level, d.base_array, d.min_lod) != (0, d.max_mip, 0, 0) || image.len() != size {
             return Err("a T# not of a world's image, whole".to_owned());
         }
-        let (shader, pipeline) = match pipelines.entry((u16::from(kind | s.gather.map_or(0, |c| c + 1) << 4 | u8::from(s.lod) << 7) | u16::from(s.compare) << 8, s.texel_offset)) {
+        if s.implicit && (!matches!(kind, 2 | 4 | 7) || s.lod || s.compare || s.gather.is_some() || s.lanes.len() % 4 != 0) {
+            return Err("implicit samples require complete pixel quads".to_owned());
+        }
+        let (shader, pipeline) = match pipelines.entry((u16::from(kind | s.gather.map_or(0, |c| c + 1) << 4 | u8::from(s.lod) << 7) | u16::from(s.compare) << 8 | u16::from(s.implicit) << 9 | u16::from(s.explicit_level) << 10, s.texel_offset)) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let shader = sample_grad_cs(kind, s.lod, s.gather, s.compare, s.texel_offset);
+                let shader = sample_grad_cs(kind, s.explicit_level, s.implicit, s.lod, s.gather, s.compare, s.texel_offset);
                 let pipeline = host::pipeline(host, &shader, None)?;
                 e.insert((shader, pipeline))
             }
         };
         let threads = if s.lod { 4 } else { 1 };
         let groups = (threads * s.lanes.len()).div_ceil(64);
-        let mut input: Vec<u8> = s.lanes.iter().flat_map(|l| l.at.into_iter().chain(l.dx).chain(l.dy).chain([l.reference, 0.0, 0.0])).flat_map(f32::to_le_bytes).collect();
+        let mut input: Vec<u8> = s.lanes.iter().flat_map(|l| l.at.into_iter().chain(l.dx).chain(l.dy).chain([l.reference, l.level, 0.0])).flat_map(f32::to_le_bytes).collect();
         input.resize(groups * 64 * 48 / threads, 0);
         let buffer = |k: u64, bytes: Vec<u8>| Buffer { address: BUFFER_ADDRESS + (k << 24), bytes: bytes.into(), label: String::new(), image: None };
         let texture = ImageUse { dim, floats: true, integers: false, filtered: true, compare: s.compare, atomic: 0, channels: 1, other: None };
@@ -272,6 +343,62 @@ pub fn on(warp: bool) -> Sampler {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gradient_order_requires_the_inverse_and_leaves_other_samples_alone() {
+        for transposed in [false, true] {
+            let mut probes = 0;
+            let mut sampler = calibrated(Box::new(move |s, _| {
+                if s.lanes.len() == 8 {
+                    probes += 1;
+                    assert_eq!(probes, 1);
+                    return Ok(s.lanes.iter().map(|lane| {
+                        let (u, v) = if transposed { (lane.dx[1], lane.dy[0]) } else { (lane.dy[0], lane.dx[1]) };
+                        let rho = (16. * lane.dx[0]).max(16. * u).max(32. * v).max(32. * lane.dy[1]);
+                        [rho.log2(); 4]
+                    }).collect());
+                }
+                let lane = s.lanes[0];
+                Ok(vec![[lane.dx[1], lane.dy[0], 0., 0.]])
+            }));
+            let mut s = interp::Sample::default();
+            s.image.ty = 13;
+            s.image.last_level = 2;
+            s.sampler.mip_filter = 2;
+            s.lanes.push(interp::SampleLane { dx: [0., 3., 0.], dy: [5., 0., 0.], ..Default::default() });
+            for _ in 0..2 {
+                let v = sampler(&s, &[]).unwrap();
+                assert_eq!(v[0][..2], if transposed { [5., 3.] } else { [3., 5.] });
+            }
+            s.implicit = true;
+            assert_eq!(sampler(&s, &[]).unwrap()[0][..2], [3., 5.]);
+            s.implicit = false;
+            s.image.ty = 10;
+            assert_eq!(sampler(&s, &[]).unwrap()[0][..2], [3., 5.]);
+        }
+        let mut unexpected: Sampler = Box::new(|_, _| Ok(vec![[1.; 4]; 8]));
+        assert!(gradient_order(&mut unexpected, 9, [0; 3]).is_err());
+    }
+
+    #[test]
+    fn sampler_cache_distinguishes_explicit_level_quads_and_gradients() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set(Some(Box::new(|s, _| Ok(vec![[if s.implicit { 1.0 } else if s.explicit_level { 2.0 + s.lanes[0].level } else { 0.0 }; 4]; s.lanes.len()]))));
+        let mut query = interp::Sample { lanes: vec![interp::SampleLane::default(); 4], ..Default::default() };
+        let grad = sample(&query, &[]);
+        query.implicit = true;
+        let quad = sample(&query, &[]);
+        query.implicit = false;
+        query.explicit_level = true;
+        let level = sample(&query, &[]);
+        query.lanes[0].level = 0.5;
+        let fractional = sample(&query, &[]);
+        set(None);
+        assert_eq!(grad, Some(Ok(vec![[0.0; 4]; 4])));
+        assert_eq!(quad, Some(Ok(vec![[1.0; 4]; 4])));
+        assert_eq!(level, Some(Ok(vec![[2.0; 4]; 4])));
+        assert_eq!(fractional, Some(Ok(vec![[2.5; 4]; 4])));
+    }
+
     /// Past [`until`]'s time the sampler refuses what it has not answered before, but
     /// what it has it answers still; with `None`, it answers.
     #[test]
@@ -299,7 +426,7 @@ mod tests {
         let image = interp::ImageDescriptor { base: 0xB0_0000, format: 22, ty: 9, width: 2, height: 2, dst_sel: [4, 5, 6, 7], ..Default::default() };
         let texels: Vec<u8> = [0.0f32, 1.0, 2.0, 3.0].iter().flat_map(|x| x.to_le_bytes()).collect();
         let lanes = vec![interp::SampleLane { at: [0.5, 0.5, 0.0], ..Default::default() }];
-        let got = on(true)(&interp::Sample { texel_offset: [0; 3], image, sampler: interp::SamplerDescriptor::default(), lanes, lod: false, gather: Some(0), compare: false }, &texels).unwrap();
+        let got = on(true)(&interp::Sample { explicit_level: false, texel_offset: [0; 3], image, sampler: interp::SamplerDescriptor::default(), lanes, implicit: false, lod: false, gather: Some(0), compare: false }, &texels).unwrap();
         assert_eq!(got, [[2.0, 3.0, 1.0, 0.0]]);
     }
 
@@ -310,13 +437,41 @@ mod tests {
         let image = interp::ImageDescriptor { base: 0xB0_0000, format: 22, ty: 9, width: 2, height: 2, dst_sel: [4, 5, 6, 7], ..Default::default() };
         let texels: Vec<u8> = [0.0f32, 1.0, 2.0, 3.0].iter().flat_map(|x| x.to_le_bytes()).collect();
         let mut sample = on(true);
-        // Grow both transfers past one thread group, then reuse them for a smaller request.
-        for (n, texel_offset, expected) in [(1, [0, 0, 0], 1.0), (65, [-1, 1, 0], 2.0), (3, [0, 1, 0], 3.0)] {
-            let lanes = vec![interp::SampleLane { at: [0.75, 0.25, 0.0], ..Default::default() }; n];
+        // Grow past one thread group, then change the coordinates on reuse
+        // so stale input bytes cannot produce the expected results.
+        for (n, x, texel_offset, expected) in [
+            (1, 0.75, [0, 0, 0], 1.0),
+            (65, 0.75, [-1, 1, 0], 2.0),
+            (3, 0.25, [0, 1, 0], 2.0),
+            (65, 0.25, [0, 0, 0], 0.0),
+        ] {
+            let lanes = vec![interp::SampleLane { at: [x, 0.25, 0.0], ..Default::default() }; n];
             let got = sample(&interp::Sample { image, texel_offset, lanes, ..Default::default() }, &texels).unwrap();
             assert_eq!(got.len(), n);
             assert!(got.iter().all(|lane| lane[0] == expected));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn implicit_array_quads_choose_mips_from_xy_and_keep_the_slice() {
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let image = interp::ImageDescriptor {
+            base: 0xB0_0000, format: 22, ty: 13, width: 2, height: 2, depth: 1,
+            last_level: 1, max_mip: 1, dst_sel: [4, 5, 6, 7], ..Default::default()
+        };
+        // Each mip holds both slices. The first quad varies only the slice,
+        // the second moves two texels across x with the same slice pattern.
+        let texels: Vec<u8> = [1.0f32, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 4.0]
+            .into_iter().flat_map(f32::to_le_bytes).collect();
+        let sampler = interp::SamplerDescriptor { mip_filter: 1, max_lod: 4 << 8, ..Default::default() };
+        let lanes = (0..8).map(|i| interp::SampleLane {
+            at: [if i >= 4 && i % 2 == 1 { 1.25 } else { 0.25 }, 0.25, (i % 2) as f32],
+            ..Default::default()
+        }).collect();
+        let query = interp::Sample { image, sampler, lanes, implicit: true, ..Default::default() };
+        let got = on(true)(&query, &texels).unwrap();
+        assert_eq!(got.iter().map(|v| v[0]).collect::<Vec<_>>(), [1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0]);
     }
 
     /// A comparison takes each lane's reference against a 1x1 16_UNORM texel of 0.5, less
@@ -328,7 +483,7 @@ mod tests {
         let image = interp::ImageDescriptor { base: 0xB0_0000, format: 7, ty: 9, width: 1, height: 1, dst_sel: [4, 5, 6, 7], ..Default::default() };
         let sampler = interp::SamplerDescriptor { depth_compare_func: 1, ..Default::default() };
         let lanes = [0.25, 0.75, -2.0].map(|reference| interp::SampleLane { at: [0.5, 0.5, 0.0], reference, ..Default::default() }).to_vec();
-        let got = on(true)(&interp::Sample { texel_offset: [0; 3], image, sampler, lanes, lod: false, gather: None, compare: true }, &0x8000u16.to_le_bytes()).unwrap();
+        let got = on(true)(&interp::Sample { explicit_level: false, texel_offset: [0; 3], image, sampler, lanes, implicit: false, lod: false, gather: None, compare: true }, &0x8000u16.to_le_bytes()).unwrap();
         assert_eq!(got.iter().map(|v| v[0]).collect::<Vec<_>>(), [1.0, 0.0, 1.0]);
     }
 
@@ -357,8 +512,8 @@ mod tests {
         let centres = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
         for (change, plus) in [(0.0, 0.0), (2.0, 10.0)] {
             let across = |at: [f32; 3]| std::array::from_fn(|k| if k == usize::from(at[0] != 0.0) { change } else { 0.0 });
-            let lanes = centres.map(|at: [f32; 3]| interp::SampleLane { at, dx: across(at), dy: [0.0; 3], reference: 0.0 }).to_vec();
-            let got = on(true)(&interp::Sample { texel_offset: [0; 3], image, sampler, lanes, lod: false, gather: None, compare: false }, &texels).unwrap();
+            let lanes = centres.map(|at: [f32; 3]| interp::SampleLane { at, dx: across(at), dy: [0.0; 3], ..Default::default() }).to_vec();
+            let got = on(true)(&interp::Sample { explicit_level: false, texel_offset: [0; 3], image, sampler, lanes, implicit: false, lod: false, gather: None, compare: false }, &texels).unwrap();
             assert_eq!(got.iter().map(|v| v[0]).collect::<Vec<_>>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|f| f + plus), "change {change}");
         }
     }

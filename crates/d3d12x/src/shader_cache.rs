@@ -78,7 +78,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&shaders::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(shaders::emit::host_uses_wave32())]);
+        hash.update(&[u8::from(shaders::emit::host_uses_wave32()), u8::from(shaders::emit::nvidia_wine())]);
         *hash.finalize().as_bytes()
     })
 }

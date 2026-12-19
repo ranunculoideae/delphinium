@@ -233,7 +233,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _67[512];
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1133;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1274;
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1919;
@@ -809,7 +808,6 @@ void comp_main()
                     }
                     else
                     {
-                        _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         float _2349 = asfloat(_1003);
                         bool _2381 = ((((((0.0f <= _2349) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                         if (_2381)
@@ -1963,7 +1961,6 @@ void comp_main()
                         else
                         {
                             uint _1915 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
-                            _67[_1915 >> 2u] = 4294967295u;
                             float _1918 = asfloat(_1003);
                             bool _1950 = ((((((0.0f <= _1918) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                             if (_1950)
@@ -2964,7 +2961,6 @@ void comp_main()
                             uint _1123 = uint(_1121);
                             uint _1125 = uint(_1121 >> 32ull);
                             uint _1127 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                            _67[_1127] = 4294967295u;
                             float _1130 = asfloat(_1003);
                             bool _1153 = !(isnan(_766) || isnan(_766));
                             bool _1158 = !(isnan(_776) || isnan(_776));
@@ -3384,7 +3380,6 @@ void comp_main()
                                         float _1262 = mad(_1253, _733, _474);
                                         float _1264 = mad(_1253, _776, _472);
                                         uint64_t _1270 = (uint64_t(_481) | (uint64_t(_482 & 65535u) << 32ull)) >> 8ull;
-                                        _67[_1127] = 4294967295u;
                                         bool _1293 = ((((((0.0f <= _1254) && (!(isnan(_1260) || isnan(_1260)))) && (!(isnan(_1264) || isnan(_1264)))) && (!(isnan(_1262) || isnan(_1262)))) && _1153) && _1158) && _1163;
                                         if (_1293)
                                         {
@@ -4665,7 +4660,6 @@ void comp_main()
                             else
                             {
                                 uint _2982 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
-                                _67[_2982 >> 2u] = 4294967295u;
                                 float _2985 = asfloat(_2798);
                                 bool _3017 = ((((((0.0f <= _2985) && (!(isnan(_2794) || isnan(_2794)))) && (!(isnan(_2792) || isnan(_2792)))) && (!(isnan(_2796) || isnan(_2796)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                                 if (_3017)
@@ -5551,7 +5545,6 @@ void comp_main()
                                     uint _3505 = uint(_3502 >> 32ull);
                                     uint _3506 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                                     uint _3507 = _3506 >> 2u;
-                                    _67[_3507] = 4294967295u;
                                     float _3509 = asfloat(_3317);
                                     bool _3530 = !(isnan(_766) || isnan(_766));
                                     bool _3535 = !(isnan(_776) || isnan(_776));
@@ -5962,7 +5955,6 @@ void comp_main()
                                                 float _3636 = mad(_3628, _733, _3386);
                                                 float _3637 = mad(_3628, _766, _3363);
                                                 uint64_t _3643 = (uint64_t(_481) | (uint64_t(_482 & 65535u) << 32ull)) >> 8ull;
-                                                _67[_3507] = 4294967295u;
                                                 bool _3666 = ((((((0.0f <= _3629) && (!(isnan(_3637) || isnan(_3637)))) && (!(isnan(_3634) || isnan(_3634)))) && (!(isnan(_3636) || isnan(_3636)))) && _3530) && _3535) && _3540;
                                                 if (_3666)
                                                 {
@@ -8268,7 +8260,6 @@ void comp_main()
                     bool _8827;
                     if (0u == _4182)
                     {
-                        _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         bool _6531 = (((((!(isnan(_470) || isnan(_470))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
                         if (_6531)
                         {

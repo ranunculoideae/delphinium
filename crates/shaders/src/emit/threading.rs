@@ -54,11 +54,13 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
             continue;
         }
         // Keep memory accesses and wave operations at their original
-        // reconvergence point. Only duplicate scalar ALU and comparisons.
+        // reconvergence point. Copies of vector moves preserve the same EXEC
+        // and the same inputs on the incoming edge as at the join.
         if !block.insts.iter().all(|i| match &i.fields {
             Fields::Sop { .. } => true,
             Fields::Sopp { .. } => i.name().starts_with("s_cbranch_"),
-            Fields::Valu(_) => i.name().starts_with("v_cmp_"),
+            Fields::Valu(v) => i.name().starts_with("v_cmp_")
+                || (i.name() == "v_mov_b32" && plain(v)),
             _ => false,
         }) {
             continue;
@@ -145,4 +147,42 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
         }
     }
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_uniform_skip_keeps_an_independent_vector_copy() {
+        let program = |copied: u32, flag: u32| {
+            let words = [
+                flag,        // v47 = 0 on the skip edge
+                0xbf04803c,  // s_cmp_lt_i32 s60, 0
+                0xbf850002,  // skip the flag update
+                0x7e5e0203,  // v47 = s3
+                0xbf820001,  // join
+                0xbf800000,  // skip arm
+                0x7d845ec1,  // v_cmp_eq_u32 vcc_lo, -1, v47
+                copied,      // independent output
+                0x8a6a6a7e,  // s_andn2_b32 vcc_lo, exec_lo, vcc_lo
+                0xbf870001,  // skip the layer when the flag was zero
+                0x7e5e0280,
+                0xbf810000,
+            ];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            crate::ir::build(&code, false, 52).unwrap()
+        };
+        let edges = |p: &Program| constant_edges(p, &crate::structure::structure(p).unwrap());
+        let p = program(0x7e660280, 0x7e5e0280);
+        let found = edges(&p);
+        assert_eq!(found, [(2, 3, 5)]);
+        let threaded = crate::ir::thread_edges(&p, &found).unwrap();
+        let Exit::Jump(copy) = threaded.blocks[2].exit else { panic!() };
+        assert_eq!(threaded.blocks[copy].exit, Exit::Jump(5));
+        assert!(threaded.blocks[copy].insts.iter().any(|i| i.write(Reg::V(51)).is_some()));
+        // An unknown flag or a lane read must keep the original join.
+        assert!(edges(&program(0x7e660280, 0x7e5e0204)).is_empty());
+        assert!(edges(&program(0x7e66052f, 0x7e5e0280)).is_empty());
+    }
 }

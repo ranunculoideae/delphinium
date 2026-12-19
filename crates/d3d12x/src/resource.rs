@@ -1266,6 +1266,9 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// Lock-free mirror of `layouts.all` when `layouts.each` is empty; `u32::MAX`
+    /// when per-subresource layouts are tracked under `self.layouts`.
+    all_layout: std::sync::atomic::AtomicU32,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -2041,6 +2044,7 @@ impl HostTexture {
             created: crate::frame::current(),
             alias_copy: Default::default(),
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            all_layout: std::sync::atomic::AtomicU32::new(layout),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -2086,6 +2090,10 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        let all = self.all_layout.load(std::sync::atomic::Ordering::Acquire);
+        if all != u32::MAX {
+            return vec![(crate::barriers::WHOLE, all)];
+        }
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if layouts.each.is_empty() {
             vec![(crate::barriers::WHOLE, layouts.all)]
@@ -2097,14 +2105,31 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+        use std::sync::atomic::Ordering;
+        if sub[1] == 0 && sub[0] == u32::MAX && layout != u32::MAX {
+            if self.all_layout.load(Ordering::Relaxed) != u32::MAX {
+                self.all_layout.store(layout, Ordering::Release);
+                return;
+            }
+            let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+            layouts.all = layout;
+            layouts.each.clear();
+            self.all_layout.store(layout, Ordering::Release);
+            return;
+        }
         let [mips, slices, planes] = self.shape;
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if sub[1] == 0 && sub[0] == u32::MAX {
             layouts.all = layout;
             layouts.each.clear();
+            self.all_layout.store(u32::MAX, Ordering::Release);
             return;
         }
         if layouts.each.is_empty() {
+            let cur = self.all_layout.load(Ordering::Relaxed);
+            if cur != u32::MAX {
+                layouts.all = cur;
+            }
             if layouts.all == layout {
                 return;
             }
@@ -2126,6 +2151,9 @@ impl HostTexture {
         if layouts.each.iter().all(|&l| l == layout) {
             layouts.all = layout;
             layouts.each.clear();
+            self.all_layout.store(if layout == u32::MAX { u32::MAX } else { layout }, Ordering::Release);
+        } else {
+            self.all_layout.store(u32::MAX, Ordering::Release);
         }
     }
 

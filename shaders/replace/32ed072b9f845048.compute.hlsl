@@ -119,11 +119,7 @@ void comp_main()
             RayDesc _1ident = {float3(_146, _147, _148), 0.0f, float3(_205, _206, _207), _157};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.
             _241.TraceRayInline(_32, 17u, 213u, _1ident);
-            bool _247;
-            do
-            {
-                _247 = _241.Proceed();
-            } while (_247);
+            _241.Proceed();
             uint _248 = _241.CommittedStatus();
             float _250 = _241.CommittedRayT();
             _251 = _248 == 1u;

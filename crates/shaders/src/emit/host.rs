@@ -118,6 +118,20 @@ impl Host {
         }
     }
 
+    /// Use the same translation settings as the runtime for this adapter.
+    pub fn is_nvidia_wine(&self) -> bool {
+        if !super::lower::under_wine() {
+            return false;
+        }
+        // SAFETY: DXGI returns the description of the adapter that owns this live device.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(self.device.GetAdapterLuid()))
+                .and_then(|adapter| adapter.GetDesc1())
+                .is_ok_and(|desc| desc.VendorId == 0x10de)
+        }
+    }
+
     /// Whether stream output captures SV_ClipDistance and SV_CullDistance: not on
     /// vkd3d-proton (a device that answers its `ID3D12DeviceExt`), whose dxil-spirv gives
     /// the clip and cull builtins no transform feedback offset

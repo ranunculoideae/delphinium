@@ -183,15 +183,16 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
+    mirror_at(handle, by, None, false);
+}
+
+fn mirror_at(handle: u64, by: host::By, view: Option<&View>, again: bool) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    // The host heap is there (it is published once, after the writes that
-    // waited were replayed, [`Heap::host`]): nothing waits, and the lock
-    // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            host.mirror_written(index, handle, by, view, again);
         }
         return;
     }
@@ -201,7 +202,7 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                host.mirror_written(index, handle, by, view, again);
             }
         }
     }
@@ -274,7 +275,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
         return;
     };
     if let Some(Some(host)) = heap.host.get() {
-        host.remake(index, handle, by);
+        host.mirror_written(index, handle, by, None, true);
     }
 }
 
@@ -557,7 +558,7 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
 /// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+type Shape = (bool, [u32; 14], [u32; 10]);
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`VIEWS`]' lock, before any record names its
@@ -589,14 +590,16 @@ fn shape_hash(shape: &Shape) -> u64 {
     const K: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB, 0xD6E8_FEB8_6659_FD93];
     let mix = |acc: u64, a: u32, b: u32, k: u64| (acc ^ (u64::from(a) | (u64::from(b) << 32))).wrapping_mul(k);
     let mut l = [u64::from(shape.0), 0, 0, 0];
-    for w in [&shape.1, &shape.2] {
-        for i in 0..4 {
-            l[i] = mix(l[i], w[2 * i], w[2 * i + 1], K[i]);
-        }
-        for i in 0..3 {
-            l[i] = mix(l[i], w[8 + 2 * i], w[9 + 2 * i], K[i]);
-        }
+    for i in 0..4 {
+        l[i] = mix(l[i], shape.1[2 * i], shape.1[2 * i + 1], K[i]);
     }
+    for i in 0..3 {
+        l[i] = mix(l[i], shape.1[8 + 2 * i], shape.1[9 + 2 * i], K[i]);
+    }
+    for i in 0..4 {
+        l[i] = mix(l[i], shape.2[2 * i], shape.2[2 * i + 1], K[i]);
+    }
+    l[0] = mix(l[0], shape.2[8], shape.2[9], K[0]);
     let mut h = (l[0] ^ l[1].rotate_left(17)) ^ (l[2].rotate_left(31) ^ l[3].rotate_left(47));
     h = (h ^ (h >> 30)).wrapping_mul(K[1]);
     h = (h ^ (h >> 27)).wrapping_mul(K[2]);
@@ -794,17 +797,22 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     out
 }
 
-/// A placed view's shape and its address.
+/// A placed view's shape and its address (from already-normalized `resource` and `desc`).
+#[inline]
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let mut rest = [0u32; 10];
+    rest.copy_from_slice(&desc[..10]);
+    (
+        (unordered, *resource, rest),
+        u64::from(desc[10]) | u64::from(desc[11]) << 32,
+    )
+}
+
+#[cfg(test)]
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
-    (
-        (unordered, resource, rest),
-        u64::from(desc[10]) | u64::from(desc[11]) << 32,
-    )
+    shape_of_normalized(unordered, &resource, &desc)
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -821,9 +829,8 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
+    desc[..10].copy_from_slice(&rest);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
 }
 
@@ -933,7 +940,7 @@ fn words_for(view: &View) -> [u32; 2] {
             }
         }
         View::Placed(unordered, resource, desc) => {
-            let (shape, address) = shape_of(*unordered, resource, desc);
+            let (shape, address) = shape_of_normalized(*unordered, resource, desc);
             if crate::mips::is_handle(address) && let Some(shape) = shape_number(shape) {
                 return mip_words(shape, address);
             }
@@ -1171,37 +1178,51 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
-    if write_record(handle, view) {
-        mirror(handle, host::By::Write);
-    }
-}
-
-/// Writes `view`'s record at `handle` without making the host slot. False
-/// for no slot.
-fn write_record(handle: u64, view: View) -> bool {
     if handle == 0 {
-        return false;
+        return;
     }
-    // A sampler's slot is 16 bytes; a view's 32, whose words past the
-    // record carry nothing.
+    // A sampler's slot is 16 bytes; a view's 32, whose words past the record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
-    true
+    mirror_at(handle, host::By::Write, Some(&view), false);
 }
 
 /// Writes the record words of view entry `i` of `generation` at `handle`
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
-    let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
+            #[cfg(target_arch = "x86_64")]
+            if handle.is_multiple_of(16) {
+                // SAFETY: 16-byte aligned 32-byte view slot; 16-byte AVX stores are atomic
+                // for `read_record::<3>` readers of `[VIEW_TAG, i, generation]`. Persistent
+                // tables (the only concurrent `read_record::<8>` targets) are written via `copy_simple`.
+                unsafe {
+                    let lo: core::arch::x86_64::__m128i = std::mem::transmute([VIEW_TAG, i, generation, a]);
+                    let hi: core::arch::x86_64::__m128i = std::mem::transmute([b, c, d, e]);
+                    core::arch::x86_64::_mm_store_si128(handle as *mut _, lo);
+                    core::arch::x86_64::_mm_store_si128((handle + 16) as *mut _, hi);
+                }
+                return;
+            }
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
             unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
         }
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
+        None => {
+            #[cfg(target_arch = "x86_64")]
+            if handle.is_multiple_of(16) {
+                // SAFETY: 16-byte aligned 16-byte sampler slot; single atomic 16-byte store.
+                unsafe {
+                    let lo: core::arch::x86_64::__m128i = std::mem::transmute([VIEW_TAG, i, generation, 0]);
+                    core::arch::x86_64::_mm_store_si128(handle as *mut _, lo);
+                }
+                return;
+            }
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        }
     }
 }
 
@@ -1298,6 +1319,10 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, before: u64) {
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    if N <= 4 && handle.is_multiple_of(16) {
+        return read_words::<N>(handle);
+    }
     #[cfg(test)]
     use read_tests::{read_words, spin_loop};
     #[cfg(not(test))]
@@ -1636,6 +1661,14 @@ pub(crate) extern "system" fn create_placed_srv(
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
 /// the title slot `handle`, as a texture event's ([`event_record`]).
 pub(crate) fn write_mip_view(handle: u64, view: View) {
+    let view = match view {
+        View::Placed(unordered, resource, desc) => View::Placed(
+            unordered,
+            crate::resource::placed_desc_key(&resource),
+            normalize_placed_desc(unordered, &desc),
+        ),
+        other => other,
+    };
     event_record(handle, view);
 }
 
@@ -1658,11 +1691,16 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    apart_from_makings(handle, || {
-        crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
+    let ready_now = apart_from_makings(handle, || {
+        let ready = crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i), &view);
         write_words(handle, i, generation, Some(carried));
+        ready
     });
-    crate::texevents::slot_written(handle);
+    if ready_now {
+        mirror(handle, host::By::Write);
+    } else {
+        crate::texevents::slot_written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
@@ -1722,13 +1760,7 @@ fn placed_record(handle: u64, view: View) {
     // squares until something makes the slot again, seen at load-in). The
     // title's create always makes the slot, as every create did when the
     // padding made each record new.
-    if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.remake(index, handle, host::By::Write);
-        return;
-    }
-    mirror(handle, host::By::Write);
+    mirror_at(handle, host::By::Write, Some(&view), true);
 }
 
 /// Device method.

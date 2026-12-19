@@ -1,11 +1,18 @@
 // ffd9788ba9fec033, compute: RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled.
 //
+// Tiled shadow replay seeds 43435, 43436, 43437, 44042, 62042, 62044 fault in the console reference.
+// A far walk writes its shared stack into v53 or v42 in lanes that already hit near.
+// On reconvergence the near hit uses the overwritten base for an unmapped instance +52
+// read (0x11f04, 0x2552c, 0x38a4c). Keep those replays separate from comparisons
+// with valid reference outputs. The host query retains its own instance data.
+//
 // The layer's translation of the console program, its walks left in, turned into HLSL
 // (bindings restored as the translation makes them), with these changes, each marked where it is:
 // - each walk of the console's ray-tracing structure (`// site N`) is a host ray query of the structure view
 //   the walk reads (ffd9788ba9fec033.compute.views); the root load before it (header +48) is the constant 1, so the
 //   root test's skip is gone and an empty structure is a miss of the query;
 // - each near walk and its optional continuation share one inline query in shadow_near.hlsli.
+//   Near hits are measured from the original start after tracing from TMin.
 //   The continuation advances the origin past a close back face when material flag 13 is set.
 //   Its result is consumed at the original continuation site, before the independent far walk;
 // - each walk's candidate body, the alpha test of a non-opaque shadow caster, is shadow_alpha_commits()
@@ -169,7 +176,9 @@ uint spvPackHalf2x16(float2 value)
 }
 
 #include "shadow_alpha_test.hlsli"
+#define SHADOW_NEAR_REBASE
 #include "shadow_near.hlsli"
+#undef SHADOW_NEAR_REBASE
 
 // A quad permutation with FI set sees the register an inactive lane
 // last wrote. Never issue WaveReadLaneAt with an inactive source.

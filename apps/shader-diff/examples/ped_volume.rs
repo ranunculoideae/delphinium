@@ -1,12 +1,14 @@
 //! Replay the pedestrian alpha prepasses with the generated constants, then
 //! with the 3D texture's actual width and height. Pass a known DXBC regression
 //! or an SGD5 archive followed by a 16-digit shader key.
-//! The second verdict is a diagnostic and leaves the archive verdict intact.
+//! First repair only zero dimensions, then set both dimensions to the bound
+//! volume size. If the depth coordinate is still nonfinite, test the log
+//! coefficient separately. These controls leave the archive verdict intact.
 use anyhow::{Context, Error, Result, ensure};
-use shader_diff::diff::{World, prepare, reference};
+use shader_diff::diff::{AgreementStats, Prepared, World, prepare, reference};
 use std::sync::Arc;
 
-fn set_dimensions(w: &mut World) -> Result<()> {
+fn set_dimensions(w: &mut World, zeros_only: bool) -> Result<bool> {
     let table = w
         .tables
         .iter()
@@ -31,17 +33,53 @@ fn set_dimensions(w: &mut World) -> Result<()> {
         .get_mut(0xb50..0xb58)
         .context("missing volume dimensions")?;
     let old = |i| u32::from_le_bytes(dims[i..i + 4].try_into().unwrap());
+    let before = [old(0), old(4)];
+    let bound = [image.width as u32, image.height as u32];
+    ensure!(!bound.contains(&0), "empty volume");
+    let mut after = before;
+    for axis in 0..2 {
+        if !zeros_only || before[axis] == 0 {
+            after[axis] = bound[axis];
+        }
+    }
     println!(
         "seed {} dimensions {}x{} -> {}x{}",
-        w.seed,
-        old(0),
-        old(4),
-        image.width,
-        image.height
+        w.seed, before[0], before[1], after[0], after[1]
     );
-    dims[..4].copy_from_slice(&(image.width as u32).to_le_bytes());
-    dims[4..].copy_from_slice(&(image.height as u32).to_le_bytes());
-    Ok(())
+    if before == after {
+        return Ok(false);
+    }
+    dims[..4].copy_from_slice(&after[0].to_le_bytes());
+    dims[4..].copy_from_slice(&after[1].to_le_bytes());
+    Ok(true)
+}
+
+// The volume depth is scale * log2(1 + coefficient * saturate(depth / far)).
+// A coefficient at or below -1 can take the logarithm outside its domain.
+// A unit coefficient keeps the log argument in [1, 2] for finite inputs.
+fn set_depth_coefficient(w: &mut World) -> Result<bool> {
+    let index = w
+        .tables
+        .iter()
+        .find(|t| t.slot == 0)
+        .and_then(|t| t.entries.get(48))
+        .copied()
+        .flatten()
+        .context("missing depth constants")?;
+    let bytes = &mut w.buffers[w.views[index].buffer].bytes;
+    let field = 0x254..0x258;
+    let coefficient = f32::from_le_bytes(
+        bytes
+            .get(field.clone())
+            .context("missing depth coefficient")?
+            .try_into()?,
+    );
+    if !coefficient.is_finite() || coefficient > -1.0 {
+        return Ok(false);
+    }
+    println!("seed {} depth coefficient {coefficient} -> 1", w.seed);
+    Arc::make_mut(bytes)[field].copy_from_slice(&1.0f32.to_le_bytes());
+    Ok(true)
 }
 
 fn container() -> Result<Vec<u8>> {
@@ -90,13 +128,43 @@ fn main() -> Result<()> {
     shader_diff::oracle::set(Some(shader_diff::oracle::on(false)));
     let mut p = prepare(&data, &[1, 2, 3, 4]).map_err(|v| Error::msg(v.said().1))?;
     let hosts = std::slice::from_ref(&card);
-    let (kind, detail) = p.verdict(hosts).said();
-    println!("original {kind} {detail}");
-    for (w, result) in &mut p.runs {
-        set_dimensions(w)?;
-        *result = reference(&p.native, &p.shape, w, false);
+    let report = |label: &str, p: &Prepared| {
+        for (w, result) in &p.runs {
+            if let Ok(c) = result {
+                println!(
+                    "volume {label} seed {} lanes {} nonfinite {:?}",
+                    w.seed, c.took.volume_lanes, c.took.volume_nonfinite
+                );
+            }
+        }
+        let mut stats = AgreementStats::default();
+        let (kind, detail) = p
+            .verdict_with_stats(hosts, || {}, |_| {}, &mut stats)
+            .said();
+        println!("{label} {kind} {detail}{}", stats.detail());
+    };
+    report("original", &p);
+    for (label, zeros_only) in [("zero-only", true), ("control", false)] {
+        for (w, result) in &mut p.runs {
+            if set_dimensions(w, zeros_only)? {
+                *result = reference(&p.native, &p.shape, w, false);
+            }
+        }
+        report(label, &p);
     }
-    let (kind, detail) = p.verdict(hosts).said();
-    println!("control {kind} {detail}");
+    let mut changed = false;
+    for (w, result) in &mut p.runs {
+        if result
+            .as_ref()
+            .is_ok_and(|c| c.took.volume_nonfinite[2] > 0)
+            && set_depth_coefficient(w)?
+        {
+            *result = reference(&p.native, &p.shape, w, false);
+            changed = true;
+        }
+    }
+    if changed {
+        report("depth", &p);
+    }
     Ok(())
 }

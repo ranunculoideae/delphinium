@@ -560,49 +560,17 @@ fn known_view(g: &Guards, block: usize) -> bool {
 }
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS, 0)
+    timed_lock(0, || GUARDS.try_lock(), || GUARDS.lock())
 }
 
 /// The write-watch journal, shared read lock taken.
 fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
-    let g = match JOURNAL.try_read() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.read().unwrap_or_else(|e| e.into_inner());
-            let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-            if us >= 100 {
-                LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            g
-        }
-    };
-    crate::stall::took(1);
-    g
+    timed_lock(1, || JOURNAL.try_read(), || JOURNAL.read())
 }
 
 /// The write-watch journal, exclusive write lock taken.
 fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    let g = match JOURNAL.try_write() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
-            let _noted = crate::stall::doing(crate::stall::Doing::JournalLock, 0);
-            let g = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
-            let us = started.elapsed().as_micros() as u64;
-            LOCK_WAITS[1].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-            if us >= 100 {
-                LOCK_WAITS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            g
-        }
-    };
-    crate::stall::took(1);
-    g
+    timed_lock(1, || JOURNAL.try_write(), || JOURNAL.write())
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
@@ -610,17 +578,21 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// 100 us or more.
 pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
-/// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
-    let g = match lock.try_lock() {
+/// Acquires a lock, recording contention in [`LOCK_WAITS`] (`which`: 0 guards, 1 journal).
+#[inline]
+fn timed_lock<G>(
+    which: usize,
+    try_lock: impl FnOnce() -> std::sync::TryLockResult<G>,
+    lock: impl FnOnce() -> std::sync::LockResult<G>,
+) -> G {
+    let g = match try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
             let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
             let _noted = crate::stall::doing(what, 0);
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let g = lock().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
             LOCK_WAITS[which].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             if us >= 100 {

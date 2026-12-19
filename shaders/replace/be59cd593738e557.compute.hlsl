@@ -161,7 +161,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _50[512];
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1538;
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1868;
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1956;
@@ -832,7 +831,6 @@ void comp_main()
                                         float _1519 = mad(9.9999997473787516355514526367188e-05f, _767, _1337);
                                         float _1521 = mad(9.9999997473787516355514526367188e-05f, _757, _1333);
                                         uint _1522 = asuint(_1521);
-                                        _50[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                         float _1535 = asfloat(_1316);
                                         bool _1569 = ((((((0.0f <= _1535) && (!(isnan(_1521) || isnan(_1521)))) && (!(isnan(_1519) || isnan(_1519)))) && (!(isnan(_1517) || isnan(_1517)))) && (!(isnan(_757) || isnan(_757)))) && (!(isnan(_767) || isnan(_767)))) && (!(isnan(_773) || isnan(_773)));
                                         if (_1569)
@@ -1174,7 +1172,6 @@ void comp_main()
                                             uint _1854 = uint(_1852);
                                             uint _1856 = uint(_1852 >> 32ull);
                                             uint _1865 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                                            _50[_1865] = 4294967295u;
                                             float _1867 = asfloat(_1687);
                                             bool _1888 = !(isnan(_757) || isnan(_757));
                                             bool _1893 = !(isnan(_767) || isnan(_767));
@@ -1324,7 +1321,6 @@ void comp_main()
                                                         float _1945 = mad(_1940, _767, _1844);
                                                         float _1946 = mad(_1940, _773, _1843);
                                                         uint64_t _1952 = (uint64_t(_133) | (uint64_t(_134 & 65535u) << 32ull)) >> 8ull;
-                                                        _50[_1865] = 4294967295u;
                                                         bool _1975 = ((((((0.0f <= _1941) && (!(isnan(_1944) || isnan(_1944)))) && (!(isnan(_1945) || isnan(_1945)))) && (!(isnan(_1946) || isnan(_1946)))) && _1888) && _1893) && _1898;
                                                         if (_1975)
                                                         {

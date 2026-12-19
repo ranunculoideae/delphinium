@@ -75,6 +75,13 @@
 //   v16 / v28 the committed t, else 10000.0; v34 / v37 the loop's count; v28 / v29. Site 4's walk also left two
 //   registers (_14613, _14614) that nothing reads on its lanes; they keep their values at E.
 //
+// Mixed waves can expose the console's traversal stack in packed results.
+// Sites 2 and 3 use v_writelane_b32 on v27 and v36 even for lanes that
+// finished before 0x1a9c. After 0x3c48 the packer uses v27's low seven bits as
+// bits 10..16 of word 1 and v36 != 0 as bit 15 of word 0. RayQuery
+// keeps the lane's own fields. Splitting the same rays into separate
+// groups removes the difference on inputs 49105, 49141, 49206 and 49207.
+//
 // Not established:
 // - The accumulators of sites 1-3 and the front-face minima of sites 4-5 depend on which candidates are seen
 //   before the committed t shrinks past them: the host's traversal order is not the console's, so the value
@@ -115,6 +122,8 @@ Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescripto
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
+
+#include "screen_probe_bins.hlsli"
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;
@@ -3967,50 +3976,7 @@ void comp_main()
     {
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_81 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[min(((_146 << 7u) + _145), 134217727u)] = asfloat(_18893).xxxx;
     }
-    uint _18916 = min((((_81 + 256u) >> 5u) << 2u), 2147483584u);
-    uint _18920;
-    uint _18917 = 0u;
-    uint _18919 = 1u;
-    bool _18921;
-    for (;;)
-    {
-        _18921 = 0u != _18919;
-        if (_18921)
-        {
-            uint _18922 = WaveReadLaneFirst(_18893);
-            bool _18923 = _18922 == _18893;
-            if (!(_18894 ? (!_18923) : true))
-            {
-                bool _18926 = _18894 && _18923;
-                uint _18928 = WaveActiveSum(uint(_18926));
-                if (firstbitlow(WaveActiveBallot(_18926).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
-                {
-                    uint _18940 = _18922 * 4u;
-                    uint _18945 = asuint(asfloat(table_lists.Load<uint>((_18916 >> 2u) * 4 + 0)));
-                    uint _18953 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18945, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _18954 = _18940 + _18953;
-                    uint _18962;
-                    heap_RWByteAddressBuffer(min(_18945, NULL_SLOT)).InterlockedAdd((min(((_18954 < _18953) ? _18940 : _18954), 2147483584u) >> 2u) * 4 + 0, _18928, _18962);
-                }
-            }
-            _18920 = 1u ^ uint(_18923);
-        }
-        else
-        {
-            _18920 = 0u;
-        }
-        uint _18918 = _18917 + 1u;
-        if ((countbits(WaveActiveBallot(0u != _18920).x) != 0u) && (_18918 < 4096u))
-        {
-            _18917 = _18918;
-            _18919 = _18920;
-            continue;
-        }
-        else
-        {
-            break;
-        }
-    }
+    count_ray_hits(_81, 8u, _18893);
 }
 
 [WaveSize(32)]

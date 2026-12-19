@@ -594,9 +594,7 @@ void comp_main()
                                 if (ray_valid(_ray1))
                                 {
                                     _q1.TraceRayInline(_scene0, 17u, 192u, _ray1);
-                                    while (_q1.Proceed())
-                                    {
-                                    }
+                                    _q1.Proceed();
                                     if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                     {
                                         float2 _bary1 = _q1.CommittedTriangleBarycentrics();

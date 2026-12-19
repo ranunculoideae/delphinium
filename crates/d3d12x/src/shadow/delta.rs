@@ -42,42 +42,25 @@ impl Snapshot {
     /// An unchanged prefix needs no storage. Once a chunk differs, keep
     /// it and read the remaining suffix in one pass. A failed read leaves
     /// the baseline untouched so the caller can retry the full range.
-    pub(super) fn read_suffix(&self, scratch: &mut [u8], mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Option<usize> {
-        const CHUNK: usize = 16 * 1024;
-        debug_assert_eq!(scratch.len(), self.0.len());
-        if !self.1 {
-            return read(0, scratch).then_some(0);
-        }
-        let len = scratch.len();
-        for (i, old) in self.0.chunks(CHUNK).enumerate() {
-            let at = i * CHUNK;
-            let (chunk, rest) = scratch[..len - at].split_at_mut(old.len());
-            if !read(at, chunk) {
-                return None;
-            }
-            if !changed_span(old, chunk).is_empty() {
-                return (rest.is_empty() || read(at + chunk.len(), rest)).then_some(at);
-            }
-        }
-        Some(scratch.len())
-    }
-
-    #[cfg(test)]
-    fn update(&mut self, bytes: &[u8]) -> Range<usize> {
-        self.update_suffix(0, bytes)
-    }
-
-    pub(super) fn update_suffix(&mut self, at: usize, bytes: &[u8]) -> Range<usize> {
-        let old = &mut self.0[at..];
-        debug_assert_eq!(old.len(), bytes.len());
+    /// Compares `src` in-place against the baseline, copies only the dirty span
+    /// into the baseline, and returns that span. Zero scratch buffer needed.
+    pub(super) fn update_direct(&mut self, src: &[u8]) -> Range<usize> {
+        debug_assert_eq!(self.0.len(), src.len());
         let range = if !self.1 {
             self.1 = true;
-            0..bytes.len()
+            0..src.len()
         } else {
-            changed_span(old, bytes)
+            changed_span(&self.0, src)
         };
-        old[range.clone()].copy_from_slice(&bytes[range.clone()]);
+        if !range.is_empty() {
+            self.0[range.clone()].copy_from_slice(&src[range.clone()]);
+        }
         range
+    }
+
+    #[inline]
+    pub(super) fn slice(&self, range: Range<usize>) -> &[u8] {
+        &self.0[range]
     }
 }
 
@@ -138,54 +121,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suffix_reads_match_whole_uploads_and_read_each_byte_once() {
+    fn direct_updates_match_changed_span() {
         for len in [16383, 16384, 16385, 32768, 65537, 524288] {
             let mut slot = None;
             assert!(Snapshot::prepare(&mut slot, len, true));
             let snapshot = slot.as_mut().unwrap();
             let mut source = vec![7; len];
-            let mut scratch = vec![0xcc; len];
             for change in [None, None, Some(len - 1), Some(len / 2), Some(0), Some(16384), None] {
                 if let Some(i) = change {
                     source[i.min(len - 1)] ^= 1;
                     source[len - 1] ^= 2;
                 }
                 let expected = if snapshot.1 { changed_span(&snapshot.0, &source) } else { 0..len };
-                let mut cursor = 0;
-                let skip = snapshot.read_suffix(&mut scratch, |at, dst| {
-                    assert_eq!(at, cursor);
-                    cursor += dst.len();
-                    dst.copy_from_slice(&source[at..cursor]);
-                    true
-                }).unwrap();
-                assert_eq!(cursor, len);
-                let r = snapshot.update_suffix(skip, &scratch[..len - skip]);
-                assert_eq!(skip + r.start..skip + r.end, expected);
-                assert_eq!(&scratch[r], &source[expected]);
+                let r = snapshot.update_direct(&source);
+                assert_eq!(r, expected);
+                assert_eq!(snapshot.slice(r), &source[expected]);
                 assert_eq!(&*snapshot.0, source.as_slice());
             }
         }
-    }
-
-    #[test]
-    fn failed_suffix_read_keeps_the_baseline_for_retry() {
-        let mut slot = None;
-        let n = 65536;
-        assert!(Snapshot::prepare(&mut slot, n, true));
-        let snapshot = slot.as_mut().unwrap();
-        let original = vec![7; n];
-        snapshot.update(&original);
-        let mut bytes = vec![0; n];
-        for fail in [0, 16384, 32768] {
-            let result = snapshot.read_suffix(&mut bytes, |at, dst| {
-                dst.fill(if at == 0 { 7 } else { 9 });
-                at != fail
-            });
-            assert_eq!(result, None);
-            assert_eq!(&*snapshot.0, original.as_slice());
-        }
-        bytes.fill(0);
-        assert_eq!(snapshot.update(&bytes), 0..n);
     }
 
     #[test]
@@ -226,8 +179,8 @@ mod tests {
         let zero = vec![0; n];
         for _ in 0..2 {
             assert!(Snapshot::prepare(&mut slot, n, true));
-            assert_eq!(slot.as_mut().unwrap().update(&zero), 0..n);
-            assert!(slot.as_mut().unwrap().update(&zero).is_empty());
+            assert_eq!(slot.as_mut().unwrap().update_direct(&zero), 0..n);
+            assert!(slot.as_mut().unwrap().update_direct(&zero).is_empty());
             assert!(!Snapshot::prepare(&mut slot, n, false));
             assert!(slot.is_none());
         }
@@ -241,12 +194,12 @@ mod tests {
         let mut bytes = vec![0; 16385];
         assert!(Snapshot::prepare(&mut slot, bytes.len(), true));
         let saved = slot.as_mut().unwrap();
-        saved.update(&bytes);
+        saved.update_direct(&bytes);
         bytes[4096] = 1;
         bytes[12288] = 1;
-        assert_eq!(saved.update(&bytes), 4096..16384);
+        assert_eq!(saved.update_direct(&bytes), 4096..16384);
         bytes[16384] = 1;
-        assert_eq!(saved.update(&bytes), 16384..16385);
-        assert!(saved.update(&bytes).is_empty());
+        assert_eq!(saved.update_direct(&bytes), 16384..16385);
+        assert!(saved.update_direct(&bytes).is_empty());
     }
 }

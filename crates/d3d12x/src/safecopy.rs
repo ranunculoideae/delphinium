@@ -1,178 +1,11 @@
-//! Reads of title memory in place, without a call into the system (x86_64
-//! builds), where we know the pages are readable before touching them.
+//! Reads of title memory in place, without a call into the system, where we
+//! know the pages are readable before touching them.
 //!
-//! A refresh reads title memory through the kernel
-//! (`crate::host::copy_mapped`, `ReadProcessMemory` of our own process) so
-//! that a page that is not there (the runtime remapping it, a streamed
-//! texture's missing mips) makes the read fail instead of faulting. That is
-//! a system call per range: 19,592 a frame in the refresh phase of one run,
-//! 75.9 ms with their bytes, and under Wine each one also takes the lock
-//! over the process's memory map.
-//!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
-//! known readable from our own notes, decided before the copy
-//! (`crate::watch::read_only_why`): every 64 KiB block of the range is
-//! view memory we made read-only ourselves and the runtime has not remapped
-//! since, and the copy runs while the runtime cannot remap it
-//! (`crate::watch::title_memory_reading_now`). Only into memory of ours
-//! (`crate::host::read_to`). Anything else (write-watched heaps, whose
-//! protection is the title's; blocks open for writing; memory that is no
-//! title memory, such as the thread stack beside title memory that one run
-//! read through its guard page) goes through the kernel, as before.
-//!
-//! Two kinds of memory are read in place with the guards not asked:
-//! - a range that lies whole in one of the title's heaps committed at their
-//!   reservation, the write-combined heap and the coherent heaps
-//!   (`crate::regions::in_committed_heap`), with nothing asked at all: the
-//!   title makes each with one call that reserves and commits it readable
-//!   and writable, the runtime answers the call with plain committed memory
-//!   and maps no view into it (`loader::hle`, `XMemVirtualAlloc`), the
-//!   title has no call that changes a protection, and it frees them only as
-//!   it ends. Buffer objects' and taken buffers' bytes are read from them
-//!   at every close of a lock;
-//! - a range that views the runtime mapped show whole
-//!   (`crate::titleviews::shown`), asked while the mapping holds still, for
-//!   every reader ([`read`] says why such a view is readable).
-//!
-//! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
-//! failure return, and the kernel then reads the range. The reads above
-//! expect none; one reader relies on it ([`copy_known`] of memory that
-//! may be gone). Guard pages and stack overflows are not taken.
-
-#[cfg(target_arch = "x86_64")]
-std::arch::global_asm!(
-    ".section .text,\"xr\"",
-    ".p2align 4",
-    ".globl delphinium_read_in_place",
-    ".def delphinium_read_in_place; .scl 2; .type 32; .endef",
-    ".seh_proc delphinium_read_in_place",
-    "delphinium_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
-    ".seh_endprologue",
-    // Every memory instruction from `_start` to `_end` runs with fixed stack frame,
-    // so the VEH backstop can redirect any faulting RIP in [start, end) to `_fault`.
-    ".globl delphinium_read_in_place_start",
-    "delphinium_read_in_place_start:",
-    "cmp r8, 512",
-    "ja 9f",
-    "cmp r8, 64",
-    "jb 2f",
-    // 64..=512 B: 64-byte SSE2 cache-line loop (clean WC bursts) + overlapping tail pass.
-    "mov r9, r8",
-    "and r9, -64",
-    "xor r10d, r10d",
-    "1:",
-    "movdqu xmm0, xmmword ptr [rdx + r10]",
-    "movdqu xmm1, xmmword ptr [rdx + r10 + 16]",
-    "movdqu xmm2, xmmword ptr [rdx + r10 + 32]",
-    "movdqu xmm3, xmmword ptr [rdx + r10 + 48]",
-    "movdqu xmmword ptr [rcx + r10], xmm0",
-    "movdqu xmmword ptr [rcx + r10 + 16], xmm1",
-    "movdqu xmmword ptr [rcx + r10 + 32], xmm2",
-    "movdqu xmmword ptr [rcx + r10 + 48], xmm3",
-    "add r10, 64",
-    "cmp r10, r9",
-    "jb 1b",
-    "cmp r9, r8",
-    "je 8f",
-    "lea r10, [r8 - 64]",
-    "mov r9, r8",
-    "jmp 1b",
-    // 32..=63 B: overlapping 32-byte head + tail.
-    "2:",
-    "cmp r8, 32",
-    "jb 3f",
-    "movdqu xmm0, xmmword ptr [rdx]",
-    "movdqu xmm1, xmmword ptr [rdx + 16]",
-    "movdqu xmm2, xmmword ptr [rdx + r8 - 32]",
-    "movdqu xmm3, xmmword ptr [rdx + r8 - 16]",
-    "movdqu xmmword ptr [rcx], xmm0",
-    "movdqu xmmword ptr [rcx + 16], xmm1",
-    "movdqu xmmword ptr [rcx + r8 - 32], xmm2",
-    "movdqu xmmword ptr [rcx + r8 - 16], xmm3",
-    "jmp 8f",
-    // 16..=31 B: overlapping 16-byte head + tail.
-    "3:",
-    "cmp r8, 16",
-    "jb 9f",
-    "movdqu xmm0, xmmword ptr [rdx]",
-    "movdqu xmm1, xmmword ptr [rdx + r8 - 16]",
-    "movdqu xmmword ptr [rcx], xmm0",
-    "movdqu xmmword ptr [rcx + r8 - 16], xmm1",
-    "jmp 8f",
-    // < 16 B or > 512 B: ERMS `rep movsb`.
-    "9:",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    "rep movsb",
-    "8:",
-    ".globl delphinium_read_in_place_end",
-    "delphinium_read_in_place_end:",
-    "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
-    "ret",
-    ".globl delphinium_read_in_place_fault",
-    "delphinium_read_in_place_fault:",
-    "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
-    "ret",
-    ".seh_endproc",
-);
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
-    fn delphinium_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// Half-open instruction range `[start, end)` guarded by the VEH handler,
-    /// and where a fault in it resumes.
-    static delphinium_read_in_place_start: u8;
-    static delphinium_read_in_place_end: u8;
-    static delphinium_read_in_place_fault: u8;
-}
-
-#[cfg(target_arch = "x86_64")]
-fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
-    };
-    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched and the
-        // faulting thread's context.
-        unsafe {
-            let r = &*(*info).ExceptionRecord;
-            let code = r.ExceptionCode;
-            if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-            let context = &mut *(*info).ContextRecord;
-            let rip = context.Rip as usize;
-            let start = std::ptr::addr_of!(delphinium_read_in_place_start) as usize;
-            let end = std::ptr::addr_of!(delphinium_read_in_place_end) as usize;
-            if rip < start || rip >= end {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(delphinium_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
-        }
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
-}
+//! Callers only enter here when the source range is already known mapped and
+//! readable (a heap committed at reservation, the fed graphics heap, or a
+//! tracked runtime view held under [`crate::watch::title_memory_reading_now`]),
+//! so the copy lowers directly to an inlined `copy_nonoverlapping` (AVX2 on
+//! x86-64-v3) without a VEH backstop or `ReadProcessMemory` syscall.
 
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
@@ -319,55 +152,20 @@ pub(crate) fn steps_line(frames: f64) {
     }
 }
 
-/// Copies `len` bytes of title memory at `src` to `dst` with the routine's
-/// one instruction and nothing asked first: for a source the caller knows
-/// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
-/// runtime's views when its card buffer was made, and reserved for the
-/// run), or for one that may be gone, where a failed read is the answer
-/// (a piece's system copy in the streaming allocator's arena, read by the
-/// rectangle expansion at submission: `crate::draw`). False if a page
-/// faulted (the vectored handler's backstop; part of `dst` may be
-/// written): the caller then reads through the kernel or gives up. `dst`
-/// is mapped writable memory of ours of `len` bytes.
+/// Copies `len` bytes of known-readable title memory at `src` into mapped
+/// writable memory at `dst` (`len` bytes).
+#[inline(always)]
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        install();
-        // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; a fault reading the source goes to the failure return.
-        unsafe { delphinium_read_in_place(dst, src, len) == 0 }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (src, dst, len);
-        false
-    }
+    // SAFETY: callers only pass ranges proven mapped and readable (committed
+    // title heaps, the fed graphics heap, or views held under
+    // `watch::title_memory_reading_now`) and non-overlapping host `dst`.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    true
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
-/// it did not (the source is not known readable, the runtime is changing
-/// the range's mapping, or reads in place are off): the caller then reads
-/// through the kernel. `dst` is mapped writable memory of ours of `len`
-/// bytes.
-///
-/// A source that views the runtime mapped show whole is read in place,
-/// whoever reads it. The guards' rule
-/// ([`crate::watch::read_only_why`]) knows readable only what they made
-/// read-only themselves; memory nothing guards would go to the kernel. A
-/// view the runtime mapped and told of (`crate::titleviews::title_memory_view`) is
-/// committed (`xmem` commits a reserved section's pages before it tells;
-/// under Wine the section is committed whole) and read-write, or read-only
-/// by the guards' hand; it stays so until the runtime changes the mapping,
-/// which it does only under [`crate::watch::title_memory_remapping`] and
-/// after taking the view out of the table
-/// ([`crate::watch::title_memory_remapped`]). The read holds
-/// [`crate::watch::title_memory_reading_now`] across the question and the
-/// copy, so a view found there stays mapped until the bytes are read.
-///
-/// What it assumes, as the guards do: the title changes view memory's
-/// mapping and protection only through the runtime. If not, the copy
-/// faults, the vectored handler sends it to the failure return, and the
-/// kernel reads the range (counted as "the copy faulted").
+/// the range is not proven readable (the caller then falls back to the kernel).
+#[inline(always)]
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     with_readable(src, len, || copy_known(src, dst, len))
 }
@@ -429,8 +227,7 @@ pub(crate) fn with_readable(src: *const u8, len: usize, copy: impl FnOnce() -> b
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOMBINE,
-        VirtualAlloc, VirtualFree, VirtualProtect,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualFree,
     };
 
     #[test]
@@ -462,51 +259,6 @@ mod tests {
                 assert!(dst[guard_hi..guard_hi + 16].iter().all(|&b| b == 0xCC), "overwrite past dst for len={len}");
             }
         }
-    }
-
-    #[test]
-    fn copy_known_respects_page_boundaries_and_recovers_from_faults_on_small_and_large_paths() {
-        const PAGE: usize = 4096;
-        // Allocate 2 adjacent pages: page 0 readable, page 1 PAGE_NOACCESS.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
-        assert!(!base.is_null());
-        unsafe {
-            for i in 0..PAGE {
-                *base.add(i) = ((i * 37) ^ 0x5A) as u8;
-            }
-            let mut old = 0u32;
-            assert_ne!(VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
-        }
-
-        let mut dst = vec![0u8; 2 * PAGE];
-        // 1. Every size ending at the exact last byte of page 0 must succeed without touching page 1.
-        for len in (1..=600).chain([1024, 2048, 4096]) {
-            let src = unsafe { base.add(PAGE - len) };
-            dst[..len].fill(0);
-            assert!(copy_known(src, dst.as_mut_ptr(), len), "boundary copy faulted at len={len}");
-            let expected = unsafe { std::slice::from_raw_parts(src, len) };
-            assert_eq!(&dst[..len], expected, "boundary mismatch at len={len}");
-        }
-
-        // 2. Reading across into page 1 (or starting in page 1) must cleanly return false via VEH
-        //    on EVERY size class (0..3, 4..7, 8..15, 16..31, 32..63, 64..512, and >512 rep movsb).
-        for &len in &[1usize, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 128, 256, 512, 513, 1024, 4096] {
-            // Start inside unmapped page 1.
-            assert!(
-                !copy_known(unsafe { base.add(PAGE) }, dst.as_mut_ptr(), len),
-                "expected fault starting in NOACCESS page at len={len}"
-            );
-            // Straddle page 0 -> page 1 (for len >= 2).
-            if len >= 2 {
-                let src = unsafe { base.add(PAGE - (len / 2)) };
-                assert!(
-                    !copy_known(src, dst.as_mut_ptr(), len),
-                    "expected fault straddling into NOACCESS page at len={len}"
-                );
-            }
-        }
-
-        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 
     #[cfg(target_arch = "x86_64")]

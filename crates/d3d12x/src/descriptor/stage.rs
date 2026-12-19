@@ -126,7 +126,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -140,7 +140,7 @@ const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
 /// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+const SWEEP_FRAMES: u64 = 16;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -853,7 +853,8 @@ pub(crate) struct Kept {
 #[derive(Default)]
 struct EntryHot {
     key: AtomicU64,
-    view: AtomicPtr<Kept>,
+    /// Tagged pointer: `(kept as usize) | (defer_touch as usize)` (low 2 bits; `Kept` is >= 8-byte aligned).
+    view: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -882,7 +883,8 @@ struct EntryRef<'a>(&'a TablePage, usize);
 impl<'a> EntryRef<'a> {
     #[inline(always)] fn hot(self) -> &'a EntryHot { &self.0.hot[self.1] }
     #[inline(always)] fn key(self) -> &'a AtomicU64 { &self.0.hot[self.1].key }
-    #[inline(always)] fn view(self) -> &'a AtomicPtr<Kept> { &self.0.hot[self.1].view }
+    #[inline(always)] fn view(self) -> &'a AtomicUsize { &self.0.hot[self.1].view }
+    #[inline(always)] fn view_ptr(self) -> *const Kept { (self.0.hot[self.1].view.load(Acquire) & !3) as *const Kept }
     #[inline(always)] fn cold(self) -> &'a EntryCold { &self.0.cold[self.1] }
 }
 
@@ -1163,6 +1165,8 @@ pub(crate) struct Quick {
     pub(crate) texture: bool,
     /// The slot was carried in the record (else the table answered).
     pub(crate) carried: bool,
+    /// Non-zero when `EntryHot` validated `(kept_ptr | defer_touch)` without dereferencing `Kept`.
+    pub(crate) fast_defer: usize,
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
@@ -1175,6 +1179,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             index: key as u32,
             texture: ((key >> 32) as u32) & TEXTURE != 0,
             carried: false,
+            fast_defer: 0,
         })
     };
     match r.generation >> KIND_SHIFT {
@@ -1183,7 +1188,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick { index: c.index, texture: false, carried: true, fast_defer: 0 });
             }
             let (i, generation) = carried_entry(r)?;
             from_key(PLACED_TABLE.made(i)?.key().load(Acquire), generation)
@@ -1507,18 +1512,27 @@ fn resolve_entry(
     if !answers(key, generation) {
         return None;
     }
-    let q = Quick {
-        index: key as u32,
-        texture: ((key >> 32) as u32) & TEXTURE != 0,
-        carried: false,
-    };
-    if try_quick(q) {
+    let index = key as u32;
+    let texture = ((key >> 32) as u32) & TEXTURE != 0;
+    if try_quick(Quick { index, texture, carried: false, fast_defer: 0 }) {
         return Some(None);
     }
-    let kept = hot.view.load(Acquire).cast_const();
+    let view_tagged = hot.view.load(Acquire);
+    if (view_tagged & 3) != 0
+        && hot.key.load(Acquire) == key
+        && try_quick(Quick { index, texture, carried: false, fast_defer: view_tagged })
+    {
+        return Some(None);
+    }
+    let kept = (view_tagged & !3) as *const Kept;
     if !kept.is_null() {
         let k = live_ref(kept);
-        if kept_answers(k, key, generation, words) {
+        let matches = k.staged.index == index
+            && match words {
+                Some(words) => k.key == words,
+                None => (k.key >> 32) as u32 == generation,
+            };
+        if matches {
             return Some(Some(Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })));
         }
     }
@@ -1546,7 +1560,7 @@ pub(crate) fn resolve(r: &Record, live: &Live, mut try_quick: impl FnMut(Quick) 
             if kind == PLACED
                 && let Some(c) = carried(r)
             {
-                if try_quick(Quick { index: c.index, texture: false, carried: true }) {
+                if try_quick(Quick { index: c.index, texture: false, carried: true, fast_defer: 0 }) {
                     return None;
                 }
                 if let Some(taken) = take_carried(&c) {
@@ -1637,7 +1651,7 @@ fn kept_answering(e: EntryRef<'_>, key: u64, generation: u32, words: Option<u64>
     if !answers(key, generation) {
         return None;
     }
-    let kept = e.view().load(Acquire).cast_const();
+    let kept = e.view_ptr();
     (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
 }
 
@@ -1647,7 +1661,8 @@ fn kept_answering(e: EntryRef<'_>, key: u64, generation: u32, words: Option<u64>
 /// this returns, and the caller retires it ([`retire`]).
 fn put_kept(e: EntryRef<'_>, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
-    e.view().store(Arc::as_ptr(kept).cast_mut(), Release);
+    let tagged = (Arc::as_ptr(kept) as usize) | usize::from(kept.defer_touch & 3);
+    e.view().store(tagged, Release);
     let was = e.key().swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
@@ -2334,6 +2349,7 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static SWEPT_MOVED: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
@@ -2341,55 +2357,75 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        let mut ranged_drop: Vec<u32> = Vec::new();
-        let mut evicted = 0u64;
-        for (p, page) in table.0.iter().enumerate() {
-            let Some(page) = page.get() else { continue };
-            for (n, hot) in page.hot.iter().enumerate() {
-                // Let go only once it answers no more (its key cleared).
-                if hot.view.load(Relaxed).is_null() || hot.key.load(Acquire) != 0 {
-                    continue;
-                }
-                // (Busy: a making; looked at again next time.)
-                let Ok(mut held) = page.cold[n].kept.try_lock() else { continue };
-                if hot.key.load(Acquire) != 0 {
-                    continue;
-                }
-                // Its key cleared, then its place: it answers no more, and
-                // ends.
-                hot.view.store(std::ptr::null_mut(), Release);
-                if let Some(kept) = held.take() {
-                    if kept.range.is_some() {
-                        ranged_drop.push((p * PAGE + n) as u32);
+    let cur_moved = moved();
+    if SWEPT_MOVED.load(Relaxed) != cur_moved {
+        let mut skipped_busy = false;
+        for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+            let mut ranged_drop: Vec<u32> = Vec::new();
+            let mut evicted = 0u64;
+            for (p, page) in table.0.iter().enumerate() {
+                let Some(page) = page.get() else { continue };
+                for (n, hot) in page.hot.iter().enumerate() {
+                    // Let go only once it answers no more (its key cleared).
+                    if hot.view.load(Relaxed) == 0 || hot.key.load(Acquire) != 0 {
+                        continue;
                     }
-                    evicted += 1;
-                    ended.push(Ended::Kept(kept));
-                }
-            }
-        }
-        if evicted != 0 {
-            count_n(let_go, evicted);
-        }
-        // Remove ranged entries under one lock; skip any entry that was
-        // concurrently repopulated with a new ranged view since eviction.
-        if !ranged_drop.is_empty()
-            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        {
-            for idx in ranged_drop {
-                if let Some(e) = table.made(idx) {
-                    if e.view().load(Acquire).is_null() {
-                        ranged.remove(idx);
-                    } else if let Ok(held) = e.cold().kept.try_lock()
-                        && held.as_ref().is_none_or(|k| k.range.is_none())
-                    {
-                        ranged.remove(idx);
+                    // (Busy: a making; looked at again next time.)
+                    let Ok(mut held) = page.cold[n].kept.try_lock() else {
+                        skipped_busy = true;
+                        continue;
+                    };
+                    if hot.key.load(Acquire) != 0 {
+                        continue;
+                    }
+                    // Its key cleared, then its place: it answers no more, and
+                    // ends.
+                    hot.view.store(0, Release);
+                    if let Some(kept) = held.take() {
+                        if kept.range.is_some() {
+                            ranged_drop.push((p * PAGE + n) as u32);
+                        }
+                        evicted += 1;
+                        ended.push(Ended::Kept(kept));
                     }
                 }
             }
+            if evicted != 0 {
+                count_n(let_go, evicted);
+            }
+            // Remove ranged entries under one lock; skip any entry that was
+            // concurrently repopulated with a new ranged view since eviction.
+            if !ranged_drop.is_empty()
+                && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            {
+                for idx in ranged_drop {
+                    if let Some(e) = table.made(idx) {
+                        if e.view().load(Acquire) == 0 {
+                            ranged.remove(idx);
+                        } else if let Ok(held) = e.cold().kept.try_lock()
+                            && held.as_ref().is_none_or(|k| k.range.is_none())
+                        {
+                            ranged.remove(idx);
+                        }
+                    }
+                }
+            }
+        }
+        if !skipped_busy {
+            SWEPT_MOVED.store(cur_moved, Relaxed);
         }
     }
     for shared in &SHARED {
+        // Check under a shared read lock first so recording threads in
+        // `take_placed` are never blocked by `.write()` on shards with no idle views.
+        let has_idle = shared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|m| m.values().any(|view| view.used.load(Relaxed) + IDLE_FRAMES < now));
+        if !has_idle {
+            continue;
+        }
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
@@ -2819,7 +2855,7 @@ mod resolve_tests {
         let e = table.entry(4097).expect("allocates page 1");
         assert!(table.made(4097).is_some());
         assert_eq!(e.key().load(Relaxed), 0);
-        assert!(e.view().load(Relaxed).is_null());
+        assert_eq!(e.view().load(Relaxed), 0);
         assert_eq!(e.cold().generation.load(Relaxed), 0);
 
         let packed = (7u64 << 32) | 42;

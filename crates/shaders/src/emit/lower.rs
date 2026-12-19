@@ -562,6 +562,16 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     /// [`legacy_tests`].
     legacy: FxHashMap<usize, u8>,
+    packed_uv: Option<[usize; 2]>,
+    deferred_roots: Option<[usize; 6]>,
+    pose_terms: Option<[usize; 6]>,
+    dissolve_cos: Option<usize>,
+    velocity_reciprocal: Option<usize>,
+    bin_readback: Option<((usize, usize), V)>,
+    seed_inputs: Vec<usize>,
+    noise_sines: Vec<usize>,
+    tangent_rotation: Option<[usize; 2]>,
+    normal_frame: Option<[usize; 4]>,
     vals: FxHashMap<Value, Val>,
     floats: FxHashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
@@ -700,7 +710,7 @@ struct Lower<'a> {
     /// console wave holds alike and where the wave stands together ([`super::alike`]),
     /// instead of `uniform`.
     alike: Option<super::alike::Alike>,
-    /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
+    /// With `exchange` and [`lane_batch_slots`]: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
     batch_slots: Option<(u32, u32)>,
@@ -771,13 +781,13 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// Backward branch target and watchdog limit for a recognized pixel loop.
+    pixel_loop: Option<(usize, u32)>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
-    /// What is overridden for this one program ([`super::by_hash`]).
-    rules: super::by_hash::Rules,
     /// The lanes of the host wave (two words; in a pixel program, the quad's positions) that
     /// reached each block below a branch whose region reads across lanes ([`Self::note_presence`]).
     presence: FxHashMap<usize, [V; 2]>,
@@ -821,8 +831,11 @@ struct Lower<'a> {
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
-    /// Last block's source lane and presence bit for each heat haze gradient input.
-    haze_sources: Option<(usize, [(V, V); 3])>,
+    /// Lazily check the output layout for f16 transcendental operations.
+    half_rows: std::cell::OnceCell<bool>,
+    half_blend: std::cell::OnceCell<HalfBlend>,
+    /// Last block's source lane and presence bit for each masked gradient input.
+    quad_sources: Option<(usize, [(V, V); 3])>,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -830,6 +843,8 @@ struct Lower<'a> {
     /// The round mode of 16-bit float results (MODE bits 3:2) each IR block starts with, and
     /// the one in force at the instruction being lowered ([`round16`]).
     round16: &'a [Option<u8>],
+    /// Packed tile maximum and minimum, in ds_read2 result order.
+    water_extrema: [Option<V>; 2],
     mode16: Option<u8>,
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
@@ -862,6 +877,51 @@ fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
         }
         _ => mode,
     }
+}
+
+// Normalized half blends can feed a coverage decision. Truncating D16
+// inputs before weighting them biases the sum downward. When the program
+// explicitly restores nearest rounding, preserve the intermediate weights too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HalfBlend {
+    Default,
+    Samples,
+    SamplesAndWeights,
+}
+
+fn half_blend<'a>(ops: impl Iterator<Item = (&'a str, bool)>, nvidia: bool) -> HalfBlend {
+    let (mut reciprocal, mut mixed, mut mask, mut nearest) = (false, false, false, false);
+    for (name, sets_nearest) in ops {
+        nearest |= sets_nearest;
+        match name {
+            "v_rcp_f16" => reciprocal = true,
+            "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => mixed = true,
+            "v_cmpx_gt_f16" | "v_cmpx_lt_f16" => mask = true,
+            _ => {}
+        }
+    }
+    if !reciprocal || !mixed || !mask {
+        HalfBlend::Default
+    } else if nearest {
+        HalfBlend::SamplesAndWeights
+    } else if nvidia {
+        HalfBlend::Samples
+    } else {
+        HalfBlend::Default
+    }
+}
+
+#[test]
+fn normalized_half_blends_only_round_explicit_weights() {
+    let ops = [("v_rcp_f16", false), ("v_cmpx_gt_f16", false), ("v_fma_mixlo_f16", false)];
+    assert_eq!(half_blend(ops.into_iter(), true), HalfBlend::Samples);
+    assert_eq!(half_blend(ops.into_iter(), false), HalfBlend::Default);
+    for skip in 0..3 {
+        let partial = ops.into_iter().filter(|op| *op != ops[skip]);
+        assert_eq!(half_blend(partial, true), HalfBlend::Default);
+    }
+    let reset = [("s_setreg_imm32_b32", true)];
+    assert_eq!(half_blend(reset.into_iter().chain(ops), false), HalfBlend::SamplesAndWeights);
 }
 
 /// The round mode of 16-bit float results each block starts with: nearest even at the
@@ -987,6 +1047,51 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+/// RTX PRO 6000 under Wine can exchange dv/dx and du/dy on 2D
+/// SampleGrad. Rectangular mip chains make the difference observable.
+/// Split waves need the exchange even in loops. For native wave32 the
+/// observed workaround only holds for coordinates made together in a
+/// block without a join. Keep the ordinary order after reconvergence.
+fn transpose_quad_gradients(split_wave: bool, local_coords: bool, predecessors: usize) -> bool {
+    split_wave || (local_coords && predecessors <= 1)
+}
+
+#[test]
+fn quad_gradient_order_depends_on_where_the_coordinates_were_made() {
+    assert!(transpose_quad_gradients(false, true, 1));
+    assert!(!transpose_quad_gradients(false, true, 2));
+    assert!(!transpose_quad_gradients(false, false, 1));
+    assert!(transpose_quad_gradients(true, false, 2));
+}
+
+/// A sample followed by a compare that narrows EXEC and skips the next
+/// block on an empty mask. Coordinates computed in that fallthrough block
+/// can lack neighbors even when the first sample had a complete quad.
+fn masked_followup(p: &Program, here: usize) -> bool {
+    let &[pred] = p.blocks[here].preds.as_slice() else { return false; };
+    let block = &p.blocks[pred];
+    if !matches!(block.exit, crate::ir::Exit::Branch { not_taken, .. } if not_taken == here) {
+        return false;
+    }
+    let [before @ .., cmp, branch] = block.insts.as_slice() else { return false; };
+    branch.name() == "s_cbranch_execz" && cmp.name().starts_with("v_cmpx_")
+        && before.iter().any(|i| i.name() == "image_sample")
+}
+
+#[test]
+fn only_guard_the_masked_followup_to_an_implicit_sample() {
+    let check = |prefix: &[u32]| {
+        let code = prefix.iter().copied().chain([0xbf880002, 0xf0800708, 0x01440504, 0xbf810000])
+            .flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = crate::ir::build(&code, true, 64).unwrap();
+        let here = p.blocks.iter().position(|b| b.offset == (prefix.len() + 1) * 4).unwrap();
+        masked_followup(&p, here)
+    };
+    assert!(check(&[0xf0800708, 0x01440504, 0x7da41480]));
+    assert!(!check(&[0x7da41480]));
+    assert!(!check(&[0xf0800708, 0x01440504, 0xbf800000]));
+}
+
 /// Where the reads of a quad's lanes for an implicit derivative in block `here` take a
 /// value made in block `made` (None: a program input, there on entry), `every` the blocks
 /// every lane runs ([`all_lane_blocks`]) and `rpo` the blocks' reverse postorder numbers:
@@ -1000,13 +1105,16 @@ pub(super) fn quad_block(blocks: &[crate::ir::Block], rpo: &[usize], every: Opti
     let runs = |b: usize| every.is_some_and(|e| e.get(b).copied().unwrap_or(false));
     let left = |d: usize| {
         (0..blocks.len()).any(|h| {
-            let inside = crate::ir::natural_loop(blocks, h, |q| rpo[q] != usize::MAX && rpo[h] <= rpo[q]);
+            // Avoid allocating a block mask for every non-header on each coordinate.
+            let back = |q: usize| rpo[q] != usize::MAX && rpo[h] <= rpo[q];
+            if !blocks[h].preds.iter().copied().any(back) { return false; }
+            let inside = crate::ir::natural_loop(blocks, h, back);
             inside[d] && !inside[here]
         })
     };
     match made {
         _ if runs(here) => Some(here),
-        Some(d) if !runs(d) && left(d) => Some(here),
+        Some(d) if d != here && !runs(d) && left(d) => Some(here),
         made => made,
     }
 }
@@ -2271,20 +2379,27 @@ fn lds_meetings(
                 continue;
             }
             if name.starts_with("ds_read") {
+                // Do not fuse multiple reduction steps into one meeting.
+                // Even within a host wave a later read may depend on a
+                // neighbor's write. Multi-block mixed regions fail below
+                // regardless of the order in which we visit their blocks.
+                if writes[r] {
+                    return None;
+                }
                 reads[r] = true;
             } else {
                 writes[r] = true;
             }
         }
     }
-    let halves = lane.map(|v| half_atoms(p, v));
+    let mut halves = None;
     let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]) {
         // the region's one block, between a branch of an all-lane block and that branch's
         // other way
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        let one_half = match (&blocks[..], &halves) {
-            (&[b], Some((lower, upper))) => {
+        let one_half = match (&blocks[..], lane) {
+            (&[b], Some(v)) => {
                 let skipped = match (&p.blocks[b].preds[..], st.exits[b]) {
                     (&[d], LaneExit::Jump(j)) => all[d] && all[j] && succ(d).contains(&j),
                     _ => false,
@@ -2292,7 +2407,12 @@ fn lds_meetings(
                 let only = |atoms: &[Atom], memo: &mut HashMap<(Bool, Atom), bool>| {
                     atoms.iter().any(|&a| holds_only_with(st, st.reach[b], a, memo))
                 };
-                skipped && (only(lower, &mut memo) || only(upper, &mut memo))
+                if !skipped {
+                    return None;
+                }
+                // Scan the comparisons only when a mixed read/write region needs proof.
+                let (lower, upper) = halves.get_or_insert_with(|| half_atoms(p, v));
+                only(lower, &mut memo) || only(upper, &mut memo)
             }
             _ => false,
         };
@@ -2336,6 +2456,34 @@ struct LdsLeft {
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
+}
+
+/// Which part of a guarded LDS read needs a safe value outside EXEC.
+/// All arguments are in bytes. A wrapped sum cannot prove a bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LdsMask {
+    Base,
+    Index,
+}
+
+fn lds_read_mask(max_base: u32, offset: u32, limit: u32) -> Option<LdsMask> {
+    if max_base.saturating_add(offset) < limit {
+        None
+    } else if offset < limit {
+        Some(LdsMask::Base)
+    } else {
+        Some(LdsMask::Index)
+    }
+}
+
+#[test]
+fn inactive_lds_reads_check_each_offset_before_sharing_a_masked_base() {
+    // The two words of a read2 can fall on opposite sides of the bound.
+    assert_eq!(lds_read_mask(60, 0, 64), None);
+    assert_eq!(lds_read_mask(60, 4, 64), Some(LdsMask::Base));
+    assert_eq!(lds_read_mask(u32::MAX, 4, 64), Some(LdsMask::Base));
+    // Here even a zero base cannot bring the offset inside the array.
+    assert_eq!(lds_read_mask(0, 64, 64), Some(LdsMask::Index));
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
@@ -2452,11 +2600,10 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
 }
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
-/// group is one console wave in a row (64 x 1 x 1: the thread id's x on entry, `v0`), where
-/// `by_hash` asks for it (`by_hash::HALF_WAVE_LDS`).
+/// group is one console wave in a row (64 x 1 x 1: the thread id's x on entry, `v0`).
 fn half_lane(p: &Program, native: &crate::native::NativeProgram) -> Option<Value> {
     let StageIo::Cs(cs) = &native.io else { return None };
-    if !super::by_hash::current_lowering().halves || !native.wave64 || cs.threads != [64, 1, 1] {
+    if !native.wave64 || cs.threads != [64, 1, 1] {
         return None;
     }
     p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1)
@@ -2472,7 +2619,7 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
         let name = inst.name();
         let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) else { continue };
         let Some(test) = rest.strip_suffix("_u32").or_else(|| rest.strip_suffix("_i32")) else { continue };
-        if v.dpp.is_some() || v.sdwa.is_some() {
+        if v.dpp.is_some() || v.sdwa.is_some() || v.neg != 0 || v.abs != 0 || v.opsel != 0 {
             continue;
         }
         let k = |o: &Operand| match *o {
@@ -2509,6 +2656,22 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
         if low { lower.extend(atoms) } else { upper.extend(atoms) }
     }
     (lower, upper)
+}
+
+#[test]
+fn half_wave_lds_requires_a_compare_that_excludes_the_other_half() {
+    // v_cmpx_gt_u32 K, v0 followed by s_endpgm.
+    let check = |k: u32| {
+        let code = [0x7da80080 + k, 0xbf810000].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = crate::ir::build(&code, true, 64).unwrap();
+        let lane = p.inputs.iter().find(|i| i.0 == Reg::V(0)).unwrap().1;
+        let (lower, upper) = half_atoms(&p, lane);
+        assert!(upper.is_empty());
+        !lower.is_empty()
+    };
+    assert!(check(16));
+    assert!(check(32));
+    assert!(!check(33));
 }
 
 /// Whether `b` holds only in lanes where `a` does.
@@ -2607,8 +2770,6 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_unordered_turns`]; with `.1`, [`take_turns_apart`].
     static UNORDERED_TURNS: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// See [`with_idle_lds_reads`].
-    static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
@@ -2646,15 +2807,6 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     crate::scoped(&LOCAL_ANY, true, || with_local_waves(f))
-}
-
-/// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
-/// such a lane reads dword 0, where it otherwise reads at whatever its address register
-/// holds (the result is dropped either way; `Lower::ds`). For the programs
-/// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
-/// before.
-pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    crate::scoped(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -2762,7 +2914,6 @@ fn a_panic_inside_a_mode_wrapper_restores_the_mode_before() {
             ("console branches", CONSOLE_BRANCHES.get()),
             ("local any", LOCAL_ANY.get()),
             ("local waves", LOCAL_WAVES.get()),
-            ("idle lds reads", IDLE_LDS_READS.get()),
             ("measured", MEASURED.get()),
             ("quad mask", QUAD_MASK.get()),
             ("lane pairs", LANE_PAIRS.get()),
@@ -2770,12 +2921,11 @@ fn a_panic_inside_a_mode_wrapper_restores_the_mode_before() {
             ("link", LINK.get().is_some()),
         ]
     };
-    let wrappers: [(&str, fn()); 10] = [
+    let wrappers: [(&str, fn()); 9] = [
         ("with_link", || with_link(Some(0), || panic!("a lowering that panics"))),
         ("with_made", || with_made(|| panic!("a lowering that panics"))),
         ("with_console_branches", || with_console_branches(|| panic!("a lowering that panics"))),
         ("with_local_waves_any", || with_local_waves_any(|| panic!("a lowering that panics"))),
-        ("with_idle_lds_reads", || with_idle_lds_reads(true, || panic!("a lowering that panics"))),
         ("with_local_waves", || with_local_waves(|| panic!("a lowering that panics"))),
         ("with_measured_descriptors", || with_measured_descriptors(|| panic!("a lowering that panics"))),
         ("with_quad_mask", || with_quad_mask(|| panic!("a lowering that panics"))),
@@ -2822,6 +2972,39 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
         }
     }
     n
+}
+
+// Leave space for the wave counter within the 32 KiB group limit.
+const MAX_BATCH_SLOTS: u32 = 32;
+
+/// Reserve scratch only for long runs of broadcasts from one fixed lane.
+/// Eight reads can save fourteen group barriers. Short or alternating
+/// reads keep the shared exchange pair. Lower::lane_reads checks the
+/// actual SSA operands before combining reads.
+fn lane_batch_slots(p: &Program) -> Option<u32> {
+    let mut most = 0;
+    let mut batch = false;
+    for block in &p.blocks {
+        let mut previous = None;
+        let mut run = 0;
+        let mut reads = 0;
+        for inst in &block.insts {
+            if inst.name() != "v_readlane_b32" {
+                continue;
+            }
+            reads += 1;
+            let lane = match &inst.fields {
+                Fields::Valu(v) => v.src.get(1).filter(|op| matches!(op, Operand::Const(128..=191))),
+                _ => None,
+            };
+            run = if lane == previous { run + 1 } else { 1 };
+            previous = lane;
+            batch |= lane.is_some() && run >= 8;
+        }
+        most = most.max(reads);
+    }
+    // A larger batch can reuse these slots after the second barrier.
+    batch.then_some(most.min(MAX_BATCH_SLOTS))
 }
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
@@ -3290,19 +3473,11 @@ impl<'a> Lower<'a> {
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
-                                // by hash: a dword for each lane read of the block that has
-                                // the most, per console wave
-                                if super::by_hash::current_lowering().batch && group > 32 {
-                                    let most = p
-                                        .blocks
-                                        .iter()
-                                        .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
-                                        .max()
-                                        .unwrap_or(0) as u32;
-                                    if most > 1 {
-                                        batch_slots = Some((s.lds_dwords, most));
-                                        s.lds_dwords += most * group.div_ceil(64);
-                                    }
+                                if group == 64 && s.lds_dwords + MAX_BATCH_SLOTS < 8192
+                                    && let Some(most) = lane_batch_slots(p)
+                                {
+                                    batch_slots = Some((s.lds_dwords, most));
+                                    s.lds_dwords += most;
                                 }
                             }
                         }
@@ -3310,9 +3485,9 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
+                // Two full waves vote for their halves. Other groups need a counter in wave_base.
                 halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                s.lds_dwords += u32::from(group != 64);
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -3396,6 +3571,35 @@ impl<'a> Lower<'a> {
             bad,
             lane_fail: HashMap::new(),
             legacy: legacy_tests(p, Some(x.st)),
+            packed_uv: if super::by_hash::current_lowering().packed_uv {
+                super::feedback::packed_uv(p)
+            } else { None },
+            normal_frame: if super::by_hash::current_lowering().normal_frame {
+                super::feedback::normal_frame(p)
+            } else { None },
+            bin_readback: None,
+            velocity_reciprocal: if matches!(x.native.io, StageIo::Cs(cs) if cs.lds_bytes() > 0) {
+                super::feedback::velocity_reciprocal(p)
+            } else { None },
+            seed_inputs: super::by_hash::current_lowering().water_seed
+                .map(|axes| super::feedback::seed_inputs(p, axes)).unwrap_or_default(),
+            noise_sines: if x.native.stage == HwStage::Ps {
+                super::feedback::noise_sines(p, &x.native.code)
+            } else { Vec::new() },
+            dissolve_cos: if x.native.stage == HwStage::Ps {
+                super::feedback::dissolve_cos(p, &x.native.code)
+            } else { None },
+            tangent_rotation: if super::by_hash::current_lowering().tangent_rotation {
+                super::feedback::tangent_rotation(p)
+            } else { None },
+            pose_terms: if super::by_hash::current_lowering().pose_terms {
+                super::feedback::pose_terms(p)
+            } else { None },
+            deferred_roots: match &x.native.io {
+                StageIo::Ps { patches, .. } if super::by_hash::current_lowering().deferred_roots =>
+                    patches.iter().find_map(|patch| super::feedback::deferred_roots(p, patch)),
+                _ => None,
+            },
             vals: FxHashMap::default(),
             floats: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
@@ -3501,9 +3705,9 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            pixel_loop: None,
             counters: HashMap::new(),
             abort: None,
-            rules: super::by_hash::current(),
             presence: FxHashMap::default(),
             reading: std::cell::OnceCell::new(),
             meets: Vec::new(),
@@ -3513,7 +3717,9 @@ impl<'a> Lower<'a> {
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
-            haze_sources: None,
+            half_rows: Default::default(),
+            half_blend: Default::default(),
+            quad_sources: None,
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
@@ -3526,6 +3732,7 @@ impl<'a> Lower<'a> {
             span: None,
             live_guards: HashMap::new(),
             round16: &fixed.round16,
+            water_extrema: [None; 2],
             mode16: Some(0),
             ray_queries: HashMap::new(),
         }
@@ -4272,6 +4479,9 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        if self.s.pixel && !self.counters.is_empty() {
+            self.pixel_loop = super::extended_pixel_loop(&self.x.native.code);
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -5064,11 +5274,16 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
-    /// For a program of `by_hash::COUNTED_VIEWS`: the used-resource entry of the buffer view
-    /// whose four dwords the scalar load at `site` reads from the start of a table entry, a
-    /// shader resource view with a stride; none for anything else and for every other program.
-    fn counted_view(&self, site: Site, count: u32) -> Option<&'a UsedResource> {
-        if !super::by_hash::current_lowering().counted || count != 4 {
+    /// A structured SRV loaded only for its record count. Require an exact
+    /// table entry and no consumers of the address or format words.
+    fn counted_view(&self, site: Site, inst: &Inst, code: u8, count: u32) -> Option<&'a UsedResource> {
+        if count != 4 {
+            return None;
+        }
+        let live = |k| inst.write(Reg::S(code + k)).is_some_and(|v| {
+            self.readers.insts.contains_key(&v) || self.readers.phis.contains_key(&v)
+        });
+        if !live(2) || live(0) || live(1) || live(3) {
             return None;
         }
         let a = self.scalar.get(&site)?;
@@ -5701,6 +5916,12 @@ impl<'a> Lower<'a> {
     // in clip position can change which pixels the star covers.
     fn guest_mad(&mut self, offset: usize, a: V, b: V, c: V) -> V {
         let rules = super::by_hash::current_lowering();
+        // PreSkinSimGuides and PreSkinSimNodes form two XYZ vectors from the weighted matrices.
+        // Native Windows can split the middle term of each dot product.
+        // Keep it fused before the final subtraction amplifies the difference.
+        if self.pose_terms.is_some_and(|sites| sites.contains(&offset)) {
+            return self.wide_mad(a, b, c);
+        }
         // Mixed fusion in the vertex decode and transforms shifts clip
         // position and the previous frame projection. Only two variants also need a row
         // of the previous frame matrix for the software rasterizer.
@@ -5715,7 +5936,7 @@ impl<'a> Lower<'a> {
         }
         // A one-ULP coordinate change before WaterSim hashes the
         // particle position can change the integer seed at byte 32.
-        let position = rules.water_seed && matches!(offset, 2612 | 3940);
+        let position = self.seed_inputs.contains(&offset);
         // A split rotation changes particle lengths at byte 48.
         // The tree velocity shader packs the resulting tangent frame.
         if ((rules.star_hash && offset <= 0x2e0) || position || rules.dynamic_particle || rules.skin_roots) && !under_wine()
@@ -5733,7 +5954,7 @@ impl<'a> Lower<'a> {
         // preserves the rounded sum for skin, star, mirror and mesh transforms
         // while saving one double operation per guest multiply-add.
         let rules = super::by_hash::current_lowering();
-        let r = if (rules.skin_roots || rules.star_hash || rules.mirror_frame || !rules.mesh_projection.is_empty()) && !under_wine() {
+        let r = if (rules.skin_roots || rules.star_hash || rules.mirror_frame || self.pose_terms.is_some() || !rules.mesh_projection.is_empty()) && !under_wine() {
             self.s.op(self.cur, "tertiary.f64", Attr::ReadNone, double, 47, &[x, y, z])
         } else {
             let p = self.s.m.bin(self.cur, Bin::Mul, x, y);
@@ -5750,15 +5971,29 @@ impl<'a> Lower<'a> {
         let double = self.s.m.double();
         let one = self.s.m.f64(1.0f64.to_bits());
         let [a, x] = [a, r].map(|v| self.s.m.cast(c, Cast::FpExt, v, double));
-        let ax = self.s.m.bin(c, Bin::Mul, a, x);
-        let product = if sqrt { self.s.m.bin(c, Bin::Mul, ax, x) } else { ax };
-        let mut error = self.s.m.bin(c, Bin::Sub, one, product);
-        if sqrt {
-            let half = self.s.m.f64(0.5f64.to_bits());
-            error = self.s.m.bin(c, Bin::Mul, half, error);
-        }
-        let delta = self.s.m.bin(c, Bin::Mul, x, error);
-        let result = self.s.m.bin(c, Bin::Add, x, delta);
+        let result = if matches!(super::by_hash::current_lowering().transform_scale, Some(super::by_hash::TransformScale::Octa { .. })) {
+            // Fuse the Newton residual and update on the tile projection.
+            // Both estimates can affect which texture the next stage reads.
+            let zero = self.s.m.f64(0);
+            let neg_a = self.s.m.bin(c, Bin::Sub, zero, a);
+            let factor = if sqrt { self.s.m.bin(c, Bin::Mul, neg_a, x) } else { neg_a };
+            let error = self.s.op(c, "tertiary.f64", Attr::ReadNone, double, 47, &[factor, x, one]);
+            let scale = if sqrt {
+                let half = self.s.m.f64(0.5f64.to_bits());
+                self.s.m.bin(c, Bin::Mul, half, x)
+            } else { x };
+            self.s.op(c, "tertiary.f64", Attr::ReadNone, double, 47, &[scale, error, x])
+        } else {
+            let ax = self.s.m.bin(c, Bin::Mul, a, x);
+            let product = if sqrt { self.s.m.bin(c, Bin::Mul, ax, x) } else { ax };
+            let mut error = self.s.m.bin(c, Bin::Sub, one, product);
+            if sqrt {
+                let half = self.s.m.f64(0.5f64.to_bits());
+                error = self.s.m.bin(c, Bin::Mul, half, error);
+            }
+            let delta = self.s.m.bin(c, Bin::Mul, x, error);
+            self.s.m.bin(c, Bin::Add, x, delta)
+        };
         let result = self.s.m.cast(c, Cast::FpTrunc, result, self.s.t.f32);
         let valid = self.s.m.cmp(c, pred::OEQ, result, result);
         self.s.m.select(c, valid, result, r)
@@ -5791,13 +6026,46 @@ impl<'a> Lower<'a> {
             ])
         };
         let rules = super::by_hash::current_lowering();
-        let high = if rules.histogram_luminance || rules.probe_endpoints { 3 } else { 1 };
+        // On wave32 Wine, compensate the linear term in f32. Extending
+        // it to double here increased block compression time by half.
+        let probe_log = log && rules.probe_endpoints.is_some() && under_wine() && host_uses_wave32();
+        let high = if rules.histogram_luminance || (rules.probe_endpoints.is_some() && !probe_log) {
+            3
+        } else if rules.water_seed.is_some() && !log {
+            // A one-ULP exp2 error can change the quantized position hash.
+            // Keep the quadratic term wide as well as the linear term.
+            2
+        } else { 1 };
         let (leading, rest) = coeff.split_at(high);
         let (last, terms) = rest.split_last().unwrap();
         let mut p = self.s.m.f32((*last as f32).to_bits());
         for &k in terms.iter().rev() {
             let v = self.s.m.f32((k as f32).to_bits());
             p = self.fmad(x, p, v);
+        }
+        if probe_log || (rules.srgb_round_trip.is_some() && !rules.wet_decal && !rules.dust_skin)
+            || (log && (rules.deferred_srgb.is_some() || rules.color_logs.is_some() || rules.aces_transform.is_some()))
+        {
+            // Split the linear coefficient so its rounding error
+            // stays in the tail for both log2 and exp2.
+            let k = self.s.m.f32((leading[0] as f32).to_bits());
+            p = self.fmad(x, p, k);
+            let low = self.s.m.f32(((linear - linear as f32 as f64) as f32).to_bits());
+            let high = self.s.m.f32((linear as f32).to_bits());
+            let head = self.fmad(x, high, base);
+            let rem = self.s.m.bin(c, Bin::Sub, base, head);
+            let err = self.fmad(x, high, rem);
+            // Keeping only the rounded quadratic coefficient biases the
+            // log of darker material colors upward. Fold its residual
+            // into the linear correction before evaluating the tail.
+            let low = if log && rules.color_logs.is_some() {
+                let residual = leading[0] - leading[0] as f32 as f64;
+                let correction = self.s.m.f32((residual as f32).to_bits());
+                self.fmad(x, correction, low)
+            } else { low };
+            let tail = self.fmad(x, p, low);
+            let tail = self.fmad(x, tail, err);
+            return self.s.m.bin(c, Bin::Add, head, tail);
         }
         self.s.flags |= flags::DOUBLES;
         let double = self.s.m.double();
@@ -5855,6 +6123,17 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, name, Attr::ReadNone, ty, 46, &[a, b, c])
     }
 
+    // A half4 tensor row can feed another pass. Truncating intermediate
+    // roots twice can lose two half ULPs. Half exponentials also show a
+    // systematic downward bias in sigmoid activations. Keep ordinary RTZ conversions
+    // elsewhere, including when the console explicitly requests them.
+    fn round_half_rows(&self) -> bool {
+        self.mode16 == Some(0) && *self.half_rows.get_or_init(|| {
+            self.x.native.stage == HwStage::Cs && host_uses_wave32() && under_wine()
+                && crate::native::half_row_math(self.x.p.blocks.iter().flat_map(|b| &b.insts).map(Inst::name))
+        })
+    }
+
     /// Whether `inst` is computed in the host's own 16-bit floats: min/max/med3,
     /// rounding ops, sums, products, fused multiply-adds, and transcendentals
     /// (`rcp`, `rsq`, `sqrt`, `exp`, `log`) of halves (packed ones too), which the
@@ -5870,6 +6149,9 @@ impl<'a> Lower<'a> {
             return false;
         }
         let op = inst.name().trim_start_matches("v_").trim_start_matches("pk_");
+        if matches!(op, "sqrt_f16" | "rcp_f16" | "exp_f16") && self.round_half_rows() {
+            return false;
+        }
         let exact = matches!(
             op,
             "min_f16"
@@ -5926,6 +6208,15 @@ impl<'a> Lower<'a> {
         self.f16_bits(f)
     }
 
+    /// Make truncation visible when the driver folds a half round trip into
+    /// the next operation. Keep ten fraction bits before narrowing to half.
+    fn truncate_half_mantissa(&mut self, f: V) -> V {
+        let bits = self.as_int(f);
+        let keep = self.s.m.i32(0xffff_e000);
+        let bits = self.s.m.bin(self.cur, Bin::And, bits, keep);
+        self.as_float(bits)
+    }
+
     /// `f` as an f16 in the low bits, toward zero: DXIL `legacyF32ToF16` (an overflow is
     /// the largest half, `0x7BFF`).
     fn f16_bits(&mut self, f: V) -> V {
@@ -5979,10 +6270,30 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, special, native, packed)
     }
 
+    fn pixel_half_blend(&self) -> HalfBlend {
+        if self.x.native.stage != HwStage::Ps {
+            return HalfBlend::Default;
+        }
+        *self.half_blend.get_or_init(|| {
+            let rules = super::by_hash::current_lowering();
+            if rules.octa_pixel_rtz || rules.octa_tint_green.is_some() {
+                return HalfBlend::Default;
+            }
+            let insts = self.x.p.blocks.iter().flat_map(|b| &b.insts);
+            half_blend(insts.map(|i| (i.name(), round16_after(i, None) == Some(0))), super::nvidia_wine())
+        })
+    }
+
     // The two results packed at byte 100 in CS_UpdateProjDecalTrails
     // feed the next update. Truncation loses a half ULP or more on
     // successive additions. Leave the unrelated pair at byte 172 alone.
     fn narrow_at(&mut self, f: V, offset: usize) -> V {
+        // OctaTint needs consistent truncation for the mixed multiply-adds
+        // and conversions as well as the implicit texture samples.
+        if self.s.m.type_of(f) == self.s.t.f32 && super::by_hash::current_lowering().octa_tint_green.is_some() {
+            let f = self.truncate_half_mantissa(f);
+            return self.f16_bits(f);
+        }
         if self.mode16 == Some(0) && self.s.m.type_of(f) == self.s.t.f32 {
             let rules = super::by_hash::current_lowering();
             // The alpha transmission blur accumulates a downward error
@@ -5997,11 +6308,34 @@ impl<'a> Lower<'a> {
                 let rounded = self.s.m.cast(self.cur, Cast::FpTrunc, f, half);
                 return self.f16_narrow(rounded);
             }
+            // In Octa SLOD the accumulated blend feeds a dithered discard.
+            // Truncating intermediate weights can drop a covered pixel.
+            if self.pixel_half_blend() == HalfBlend::SamplesAndWeights {
+                return self.round_normal_half(f);
+            }
             if rules.decal_trail_rne && matches!(offset, 9592 | 9600) {
                 return self.f16_nearest(f);
             }
         }
         self.f16_narrow(f)
+    }
+
+    // For normal half values, bias the f32 mantissa by just under half
+    // a step, plus one bit when the retained half mantissa is odd.
+    // The final RTZ conversion can still truncate subnormal half values.
+    fn round_normal_half(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let shift = self.s.m.i32(13);
+        let one = self.s.m.i32(1);
+        let lsb = self.bfe(x, shift, one, false);
+        let bias = self.s.m.i32(0xfff);
+        let up = self.s.m.bin(c, Bin::Add, x, bias);
+        let up = self.s.m.bin(c, Bin::Add, up, lsb);
+        let mask = self.s.m.i32(0xffff_e000);
+        let rounded = self.s.m.bin(c, Bin::And, up, mask);
+        let rounded = self.as_float(rounded);
+        self.f16_bits(rounded)
     }
 
     // Round normal halves with a tie correction from the retained low bit.
@@ -6260,6 +6594,50 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Add, sum, correction)
     }
 
+    // The packed 10-bit angle is already in turns. Sending it through
+    // radians again moves both tangent vectors before the dot products
+    // in parameter 12. Fold to [0, 1/8] so sin and cos share the reduction.
+    fn lit_turns(&mut self, part: V, cosine: bool) -> V {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let quarter = self.s.m.f32(0.25f32.to_bits());
+        let half = self.s.m.f32(0.5f32.to_bits());
+        let size = self.unary(6, part);
+        let other = self.s.m.bin(c, Bin::Sub, half, size);
+        let folded = self.max_min(false, size, other);
+        let complement = self.s.m.bin(c, Bin::Sub, quarter, folded);
+        let x = self.max_min(false, folded, complement);
+        let square = self.s.m.bin(c, Bin::Mul, x, x);
+        let swap = self.s.m.cmp(c, pred::OGT, folded, complement);
+
+        // Cubics in x² for (sin(t*x)/x - t)/x² and (cos(t*x) - 1)/x²,
+        // t = 2π. Interpolate at the Chebyshev nodes on [0, 1/64],
+        // compensating the linear coefficients for f32 rounding of the
+        // constants. Keep the low part of t until the final multiply-add.
+        let tau = std::f32::consts::TAU;
+        let low = (std::f64::consts::TAU - f64::from(tau)) as f32;
+        let mut p = self.s.m.f32(41.589542f32.to_bits());
+        for term in [-76.70129f32, 81.60512, -41.3417, low] {
+            let k = self.s.m.f32(term.to_bits());
+            p = self.fmad(p, square, k);
+        }
+        let correction = self.s.m.bin(c, Bin::Mul, p, x);
+        let high = self.s.m.f32(tau.to_bits());
+        let sin = self.fmad(x, high, correction);
+        let mut cos = self.s.m.f32(59.424107f32.to_bits());
+        for term in [-85.44882f32, 64.93931, -19.739208, 1.0] {
+            let k = self.s.m.f32(term.to_bits());
+            cos = self.fmad(cos, square, k);
+        }
+        let (value, negative) = if cosine {
+            (self.s.m.select(c, swap, sin, cos), self.s.m.cmp(c, pred::OGT, size, quarter))
+        } else {
+            (self.s.m.select(c, swap, cos, sin), self.s.m.cmp(c, pred::OLT, part, zero))
+        };
+        let neg = self.s.m.bin(c, Bin::Sub, zero, value);
+        self.s.m.select(c, negative, neg, value)
+    }
+
     /// Sine, or cosine, of an angle in turns, as the hardware takes it. The
     /// whole turns are taken off first (`x - round_even(x)`, exact, within
     /// half a turn), so a large angle keeps its fraction; scaling to radians
@@ -6273,13 +6651,18 @@ impl<'a> Lower<'a> {
     /// The sine of a half turn and the cosine of a quarter turn are exactly
     /// +0 on the hardware, where another host's function of the rounded
     /// angle gives about 1e-7. Infinities and NaN give NaN.
-    fn trig_turns(&mut self, x: V, cosine: bool) -> V {
+    fn trig_turns(&mut self, x: V, cosine: bool, offset: usize) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
+        let rules = super::by_hash::current_lowering();
+        if rules.footage_hue.is_some() || self.tangent_rotation.is_some_and(|pair| pair.contains(&offset))
+            || matches!(rules.transform_scale, Some(super::by_hash::TransformScale::Lit { .. })) {
+            return self.lit_turns(part, cosine);
+        }
         let k = self.s.m.f32(((1.0 / std::f64::consts::TAU) as f32).to_bits());
         let angle = self.s.m.bin(c, Bin::SDiv, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
@@ -6551,7 +6934,7 @@ impl<'a> Lower<'a> {
         let group: u32 = self.s.threads.expect("compute").iter().product();
         // Two full host waves can assign both halves without a shared counter.
         // Exactly one contains group thread zero, regardless of lane layout.
-        if group == 64 && super::by_hash::current_lowering().two_wave_vote {
+        if group == 64 {
             let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
             let zero = self.s.m.i32(0);
             let k32 = self.s.m.i32(32);
@@ -7901,7 +8284,7 @@ impl<'a> Lower<'a> {
     /// read has no value to give. So the lanes are read in the block [`quad_block`] picks.
     fn quad_lanes(&mut self, v: Value, x: V, masked: bool) -> [V; 3] {
         self.s.flags |= flags::WAVE_OPS;
-        let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st)).clone();
+        let every = self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st));
         // (a program input: there on entry)
         let made = self.def_block.get(&v).copied();
         let mut at = match quad_block(&self.x.p.blocks, &self.rpo, every.as_deref(), self.cur_ir, made) {
@@ -7926,9 +8309,9 @@ impl<'a> Lower<'a> {
         if masked {
             // A masked-out neighbor never supplied its sample coordinates.
             // Substitute the reference's zero for missing coordinates instead
-            // of consuming an undefined WaveReadLaneAt result. All six taps
+            // of consuming an undefined WaveReadLaneAt result. Taps
             // in the same DXIL block share the ballot and source indices.
-            let sources = match self.haze_sources {
+            let sources = match self.quad_sources {
                 Some((block, sources)) if block == at => sources,
                 _ => {
                     let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
@@ -7954,7 +8337,7 @@ impl<'a> Lower<'a> {
                         let src = self.s.m.bin(at, Bin::Or, first, offset);
                         (src, present)
                     });
-                    self.haze_sources = Some((at, sources));
+                    self.quad_sources = Some((at, sources));
                     sources
                 }
             };
@@ -8169,7 +8552,7 @@ impl<'a> Lower<'a> {
         self.s.op(self.cur, "waveReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 117, &[x, lane])
     }
 
-    /// `by_hash::BATCHED_LANE_READS`: the lane read `inst` (`x` of console lane `lane`) of a console
+    /// The lane read `inst` (`x` of console lane `lane`) of a console
     /// wave run as two host waves, in a block every lane runs. As one read alone: the lane
     /// that holds the value stores it to LDS, the group meets, every lane loads it, and the
     /// group meets again before the dword is written anew. The reads that follow it in the
@@ -8371,6 +8754,36 @@ impl<'a> Lower<'a> {
             Some(Operand::Vector { reg, .. }) => Some(*reg),
             _ => None,
         };
+        // This tile fits one native wave. Reduce the packed depth and pixel
+        // coordinates before EXEC changes at 0x468. Inactive lanes must
+        // contribute the original LDS initializers, even if lane 0 exited.
+        if super::by_hash::current_lowering().water_extrema && self.s.wave_size == Some(64)
+            && !LANE_PAIRS.get() && self.exchange.is_none()
+        {
+            match (inst.machine.offset, name) {
+                (0x244, "ds_write2_b32") => return Ok(()),
+                (0x41c, "ds_min_u32") | (0x454, "ds_max_u32") => {
+                    let min = name == "ds_min_u32";
+                    let mut x = self.vgprs(inst, data.first().ok_or("tile extrema")?, 1)?[0];
+                    if let Some(g) = guard {
+                        let neutral = self.s.m.i32(if min { u32::MAX } else { 0 });
+                        x = self.s.m.select(c, g, x, neutral);
+                    }
+                    let k = self.s.m.i8(if min { 2 } else { 3 });
+                    let unsigned = self.s.m.i8(1);
+                    self.water_extrema[min as usize] = Some(self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, self.s.t.i32, 119, &[x, k, unsigned]));
+                    return Ok(());
+                }
+                (0x4e4, "ds_read2_b32") => {
+                    let reg = dst_reg.ok_or("tile extrema read")?;
+                    for (i, x) in self.water_extrema.into_iter().enumerate() {
+                        self.write(inst, Reg::V(reg + i as u8), x.ok_or("tile reduction missing")?, guard);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if name == "ds_swizzle_b32" {
             // Bit 15 set: each lane of a quad picks a lane of it; else lanes
             // of each group of 32 combine their index with and/or/xor masks.
@@ -8469,25 +8882,30 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // A read is a load every lane that gets here makes, whose result a lane outside EXEC
-        // drops (`write`): such a lane's address register holds whatever it last got (a
-        // texel's float bits in CS_ScanMip0 at 0x424), and the load would follow it out of
-        // the group's memory. A console wave run as two host waves has its skips left out so
-        // that every lane walks to the barriers, which puts many lanes there outside EXEC:
-        // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
-        let idle = match guard {
-            Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
-            _ => None,
-        };
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let mut a_dw = None;
+        // Loads execute even for lanes outside EXEC. Their old address
+        // can be unrelated data (e.g. texel bits), though the destination
+        // discards the result. Bound the byte address once for all words.
+        let idle = guard.filter(|_| name.starts_with("ds_read"))
+            .map(|g| (g, !(self.s.m.known_zero_bits(a, 6) as u32)));
+        let mut guarded_base = None;
+        let mut a_dw = [None; 2];
         let mut dword = |l: &mut Self, bytes: u32| -> V {
             let c = l.cur;
+            let limit = l.s.lds_dwords * 4;
+            // A single masked base keeps read2 and wide loads contiguous.
+            // If the offset alone exceeds LDS, mask the final index instead.
+            let check = idle.and_then(|(g, max)| lds_read_mask(max, bytes, limit).map(|mask| (g, mask)));
+            let addr = match check {
+                Some((g, LdsMask::Base)) => *guarded_base.get_or_insert_with(|| {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(c, g, a, zero)
+                }),
+                _ => a,
+            };
             let mut index = if bytes & 3 == 0 {
-                let base = *a_dw.get_or_insert_with(|| {
+                let base = *a_dw[usize::from(addr != a)].get_or_insert_with(|| {
                     let two = l.s.m.i32(2);
-                    l.s.m.bin(c, Bin::LShr, a, two)
+                    l.s.m.bin(c, Bin::LShr, addr, two)
                 });
                 if bytes == 0 {
                     base
@@ -8497,11 +8915,11 @@ impl<'a> Lower<'a> {
                 }
             } else {
                 let o = l.s.m.i32(bytes);
-                let at = l.s.m.bin(c, Bin::Add, a, o);
+                let at = l.s.m.bin(c, Bin::Add, addr, o);
                 let two = l.s.m.i32(2);
                 l.s.m.bin(c, Bin::LShr, at, two)
             };
-            if let Some(g) = idle {
+            if let Some((g, LdsMask::Index)) = check {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
             }
@@ -10052,8 +10470,8 @@ impl<'a> Lower<'a> {
                 _ => return Err("a scalar memory read as data"),
             };
             (first, src, props, image, uav, used)
-        } else if let Some(used) = self.counted_view(site, count) {
-            // A buffer view the program only counts (`by_hash::COUNTED_VIEWS`): a raw view of
+        } else if let Some(used) = self.counted_view(site, inst, code, count) {
+            // A buffer view the program only counts. A raw view of
             // it, as a used one is read, whose size in bytes over the entry's stride is the
             // record count below. A null view has none, as the console's has none.
             let src = Source::Loaded {
@@ -11165,11 +11583,11 @@ impl<'a> Lower<'a> {
         Ok(phi)
     }
 
-    /// By hash ([`super::by_hash::CHOSEN_SAMPLERS`]): for a sampler `src` that control flow picks
+    /// For a sampler `src` that control flow picks
     /// from immediate samplers (a phi whose every edge gives one), a handle for each sampler it
     /// can be, in the current block, and the number among them of the one the lanes came by: a
     /// phi at the join of each edge's number, its incoming values placed as in
-    /// [`Self::descriptor_phi`]. `None` for any other sampler, or with the list off.
+    /// [`Self::descriptor_phi`]. `None` for any other sampler.
     fn chosen_samplers(
         &mut self,
         site: Site,
@@ -11180,9 +11598,9 @@ impl<'a> Lower<'a> {
         let Source::Phi { block, args } = src else {
             return Ok(None);
         };
-        if !super::by_hash::current_lowering().chosen_samplers
-            || !args.iter().all(|a| matches!(a, Source::Constant(w) if w.len() >= 4))
-        {
+        // DXIL cannot merge sampler handles. Merge their indices when every
+        // incoming edge supplies a complete static sampler descriptor.
+        if !args.iter().all(|a| matches!(a, Source::Constant(w) if w.len() >= 4)) {
             return Ok(None);
         }
         let p = self.x.p;
@@ -12075,8 +12493,8 @@ impl<'a> Lower<'a> {
                     // The three lower endpoints use min(x - y, span) + y.
                     // If x is NaN, keep its sign through the subtraction.
                     // The sign is observable in the packed integer result.
-                    "v_sub_f32" if matches!(inst.machine.offset, 1936 | 1972 | 2044)
-                        && super::by_hash::current_lowering().probe_endpoints && !under_wine() =>
+                    "v_sub_f32" if !under_wine() && super::by_hash::current_lowering().probe_endpoints
+                        .is_some_and(|s| s.lower.iter().any(|p| usize::from(p[0]) == inst.machine.offset)) =>
                     {
                         let diff = self.s.m.bin(c, Bin::Sub, a, bb);
                         let nan = self.is_nan_f32(a);
@@ -12084,12 +12502,24 @@ impl<'a> Lower<'a> {
                     }
                     // Both endpoints can be NaNs with opposite signs. The
                     // first source supplies the sign packed into the block.
-                    "v_add_f32" if matches!(inst.machine.offset, 2004 | 2040 | 2080)
-                        && super::by_hash::current_lowering().probe_endpoints && !under_wine() =>
+                    "v_add_f32" if !under_wine() && super::by_hash::current_lowering().probe_endpoints
+                        .is_some_and(|s| s.lower.iter().any(|p| usize::from(p[1]) == inst.machine.offset)) =>
                     {
                         let sum = self.s.m.bin(c, Bin::Add, a, bb);
                         let nan = self.is_nan_f32(a);
                         self.s.m.select(c, nan, a, sum)
+                    }
+                    // Keep the four-channel contribution separate from the
+                    // loop sum. Native Windows AMD otherwise reassociates
+                    // the dot product with the accumulator. Subtracting
+                    // the sign-flipped term preserves the f32 boundary.
+                    "v_add_f32" if inst.machine.offset == 916 && super::by_hash::current_lowering().glass_sum =>
+                        {
+                        let bits = self.as_int(a);
+                        let sign = self.s.m.i32(0x8000_0000);
+                        let flipped = self.s.m.bin(c, Bin::Xor, bits, sign);
+                        let neg = self.as_float(flipped);
+                        self.s.m.bin(c, Bin::Sub, bb, neg)
                     }
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -12219,8 +12649,8 @@ impl<'a> Lower<'a> {
                 // indices, and the timestep reciprocal at the velocity clamp.
                 // A one-ulp clamp error propagates to neighboring cells.
                 let lowering = super::by_hash::current_lowering();
-                let depth_scale = lowering.histogram_depth && matches!(inst.machine.offset, 0x140 | 0x154);
-                let timestep = lowering.water_timestep && inst.machine.offset == 0x2e8;
+                let depth_scale = lowering.histogram_depth.is_some_and(|sites| sites.contains(&inst.machine.offset));
+                let timestep = self.velocity_reciprocal == Some(inst.machine.offset);
                 // A low reciprocal of the waveform range sends saturated
                 // samples to the penultimate bin when the product is floored.
                 let waveform = lowering.scope_bins && inst.machine.offset == 0x184;
@@ -12245,43 +12675,69 @@ impl<'a> Lower<'a> {
                 // The f32 correction still crosses a blend boundary on WARP.
                 // A one-step shift in reconstructed depth survives the
                 // decal's cross product and changes the blend at 0x4c78.
-                let decal_reciprocal = (lowering.wet_skin && inst.machine.offset == 0x49bc)
+                let projection = (lowering.srgb_round_trip.is_some() || lowering.default_decal)
+                    && super::feedback::projected_depth(&self.x.native.code, inst.machine.offset);
+                let decal_reciprocal = projection
+                    || (lowering.srgb_round_trip.is_some() && super::feedback::normal_reciprocal(&self.x.native.code, inst.machine.offset))
+                    || (lowering.wet_skin && inst.machine.offset == 0x49bc)
                     // At 0x109c a low reciprocal shifts the skin blend
                     // across 1, changing sqrt(1 - blend) from NaN to finite.
-                    || (lowering.dust_skin && matches!(inst.machine.offset, 0x109c | 0x2a6c | 0x2ae8 | 0x2b48 | 0x2bb0 | 0x2c10))
+                    || (lowering.dust_skin && inst.machine.offset == 0x109c)
                     // The weight from 0x8e8 moves the final blend across 1.
-                    || (lowering.default_decal && matches!(inst.machine.offset, 0x8e8 | 0x19cc | 0x1a48 | 0x1aa8 | 0x1b10 | 0x1b70))
-                    || (lowering.wet_decal && matches!(inst.machine.offset, 0x488c | 0x4908 | 0x4968 | 0x49d0 | 0x4a30));
+                    || (lowering.default_decal && inst.machine.offset == 0x8e8);
                 // One ULP in the cube reciprocal changes the sine hash
                 // by a third of a turn on the second star of seed 3.
                 let star = lowering.star_hash && inst.machine.offset == 0x250;
                 // The constraint weight and inverse length feed both copies
                 // of the projected position. Refine the roots below as well.
                 let spline = lowering.spline_estimate && matches!(inst.machine.offset, 0xbfc | 0x10d4);
-                // Coordinate scales, displacement and interpolation weights
-                // feed the WaterSim particle hash before byte 5508.
-                let water = lowering.water_seed && matches!(inst.machine.offset,
-                    172 | 176 | 824 | 872 | 2452 | 2484 | 2580 | 2596 | 3220 | 3248 | 3904);
+                let water = self.seed_inputs.contains(&inst.machine.offset);
                 // A low reciprocal moved the mirror coordinates toward zero.
-                use super::by_hash::MirrorScale;
+                use super::by_hash::TransformScale;
                 let offset = inst.machine.offset;
+                let octa = matches!(lowering.transform_scale, Some(TransformScale::Octa { reciprocals, .. }) if reciprocals.contains(&offset));
                 let mirror = (lowering.mirror_frame && matches!(offset, 0x8cc | 0x8e4))
-                    || matches!(lowering.mirror_scale, Some(MirrorScale::Wide(sites)) if sites.contains(&offset));
-                let mirror_float = matches!(lowering.mirror_scale, Some(MirrorScale::Float(sites)) if sites.contains(&offset));
+                    || matches!(lowering.transform_scale, Some(TransformScale::Wide(sites)) if sites.contains(&offset));
+                let transform_float = match lowering.transform_scale {
+                    Some(TransformScale::Single(site)) => site == offset,
+                    Some(TransformScale::Float(sites)) => sites.contains(&offset),
+                    Some(TransformScale::Lit { reciprocals, .. }) => reciprocals.contains(&offset),
+                    _ => false,
+                };
                 // Both decal normals are packed to 12 bits and read on later draws.
                 // A one-step packing error can grow even with unchanged inputs.
                 let normal_feedback = (lowering.wet_decal && matches!(inst.machine.offset, 0x164 | 0x4f08 | 0x5254))
                     || (lowering.dust_skin && matches!(inst.machine.offset, 0x16c | 0x30f4 | 0x48f4));
+                // Hue and Color amplify errors when converting the blended
+                // channels back from x / (1 + x). Refining every reciprocal
+                // can produce NaNs on finite reference draws.
+                let footage_scale = lowering.footage_hue.is_some_and(|[end, restore]| {
+                    inst.machine.offset < end || inst.machine.offset >= restore
+                });
+                let blend = lowering.blend_start.is_some_and(|pc| inst.machine.offset >= pc);
+                let probe_index = lowering.probe_indices.is_some_and(|sites|
+                    sites.iter().any(|&pc| usize::from(pc) == inst.machine.offset));
+                let saturation = lowering.deferred_roots
+                    && super::feedback::saturation_reciprocal(&self.x.native.code, inst.machine.offset);
                 let r = if normal_feedback
-                    || ((star || spline || water || mirror || decal_reciprocal || lowering.dynamic_particle || lowering.skin_roots) && !under_wine())
+                    || ((octa || star || spline || water || mirror || decal_reciprocal || lowering.dynamic_particle || lowering.skin_roots) && !under_wine())
                 {
                     self.wide_inverse(a, r, false)
-                } else if self.cascade.is_some() || lowering.mesh_depth || lowering.caustics || lowering.skinning || lowering.histogram_luminance || lowering.occlusion_depth || depth_scale || timestep || waveform || interior || attenuation || weather || mirror_float || decal_reciprocal || transmission || lowering.dissolve || bloom || lowering.temporal_static || star || spline || water || lowering.ray_prepass || lowering.octa_projection || lowering.skin_roots || lowering.particle_roots || lowering.skin_frame.is_some() {
+                } else if blend || saturation || (lowering.bvh_velocity && inst.machine.offset == 0x2114) || self.cascade.is_some() || lowering.mesh_depth || lowering.caustics || lowering.skinning || lowering.histogram_luminance || lowering.occlusion_depth || depth_scale || timestep || waveform || interior || attenuation || weather || transform_float || decal_reciprocal || transmission || self.dissolve_cos.is_some() || footage_scale || probe_index || bloom || lowering.temporal_static.is_some() || star || spline || water || lowering.ray_prepass.is_some() || lowering.octa_projection || lowering.skin_roots || lowering.particle_roots || lowering.skin_frame.is_some() {
                     let zero = self.s.m.f32(0);
                     let neg = self.s.m.bin(c, Bin::Sub, zero, a);
                     let error = self.fmad(neg, r, one);
                     let corrected = self.fmad(r, error, r);
-                    let valid = self.s.m.cmp(c, pred::OEQ, corrected, corrected);
+                    // A black or white channel can give a zero denominator.
+                    // Preserve its infinite reciprocal before the correction
+                    // forms 0 * infinity, even under relaxed NaN handling.
+                    let valid = if blend {
+                        let magnitude = self.unary(6, r);
+                        let limit = self.s.m.f32(f32::INFINITY.to_bits());
+                        self.s.m.cmp(c, pred::OLT, magnitude, limit)
+                    } else {
+                        self.s.m.cmp(c, pred::OEQ, corrected, corrected)
+                    };
                     self.s.m.select(c, valid, corrected, r)
                 } else {
                     r
@@ -12306,23 +12762,78 @@ impl<'a> Lower<'a> {
                     _ => 12,
                 };
                 let rules = super::by_hash::current_lowering();
-                // The two decals decode and re-encode sRGB in place. Small log2 and
+                // Weathering decals decode and re-encode sRGB in place. Small log2 and
                 // exp2 errors darken even unchanged texels over repeated draws.
-                let decal_color = (rules.wet_decal && matches!(inst.machine.offset,
-                    600 | 612 | 660 | 672 | 720 | 732 | 19920 | 19940 | 19984 | 20004 | 20048 | 20068))
-                    || (rules.dust_skin && matches!(inst.machine.offset,
-                        472 | 484 | 532 | 544 | 592 | 604 | 12208 | 12228 | 12272 | 12292 | 12336 | 12356));
+                let decal_color = rules.srgb_round_trip.is_some_and(|sites| sites.contains(inst.machine.offset));
+                let aces = rules.in_aces_transform(inst.machine.offset);
+                // The 2.4 multiplier amplifies log2 error. Even with the log
+                // corrected, native exp2 can move the subsequent material
+                // blend by several ULPs. The literal multiply occupies two
+                // words between the log2 and exp2 in material_log.
+                let color_log = aces || decal_color || rules.deferred_srgb.or(rules.color_logs)
+                    .is_some_and(|sites| sites.contains(&(inst.machine.offset as u32)));
+                use super::by_hash::TransformScale;
+                let lit_basis = matches!(rules.transform_scale, Some(TransformScale::Lit { inverse_roots, .. })
+                    if inverse_roots.contains(&inst.machine.offset));
+                // Subtracting the inner root from one amplifies its error.
+                // Correcting just that root leaves the outer root biased low.
+                let deferred_root = op == 24 && self.deferred_roots.as_ref().is_some_and(|sites| sites.contains(&inst.machine.offset));
+                let lit_length = matches!(rules.transform_scale, Some(TransformScale::Lit { length, .. })
+                    if length == Some(inst.machine.offset));
                 // Octa subtracts dot(p, axis) / dot(normalize(p), axis)
                 // from length(p). Errors in the basis and either length
                 // can dominate the small residual exported in parameter 6.
                 // Reflection rays pack two 12-bit octahedral coordinates.
                 // A one-ULP error in the basis can move a coordinate.
-                let refine_rsq = rules.ray_prepass || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || rules.octa_projection || rules.star_hash
+                let octa_basis = matches!(rules.transform_scale, Some(TransformScale::Octa { inverse_roots, .. })
+                    if inverse_roots.contains(&inst.machine.offset));
+                // A unit in either normalized vector can change the sign
+                // of the projection. Missing the full blend leaves values
+                // above one at sqrt(1 - color).
+                let feedback_normal = op == 25 && rules.srgb_round_trip.is_some()
+                    && super::feedback::normal_length(&self.x.native.code, inst.machine.offset);
+                let refine_rsq = feedback_normal
+                    || (op == 25 && self.normal_frame.as_ref().is_some_and(|sites| sites.contains(&inst.machine.offset)))
+                    || octa_basis || rules.ray_prepass.is_some() || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || rules.octa_projection || rules.star_hash
                     || (rules.ray_miss && inst.machine.offset == 1168)
                     || (rules.voxel_resolve && inst.machine.offset == 1004)
                     || (rules.spline_estimate && inst.machine.offset == 0xa4c)
-                    || (rules.water_seed && matches!(inst.machine.offset, 1380 | 3744));
+                    || self.seed_inputs.contains(&inst.machine.offset);
+                // The hue blend divides sine by cosine. A last-bit error
+                // in either component survives the RGB reconstruction.
+                let blend = rules.blend_start.is_some_and(|pc| inst.machine.offset >= pc);
                 let r = match op {
+                    21 if blend || aces || rules.footage_hue.is_some() || rules.volume_weight == Some(inst.machine.offset)
+                        || rules.deferred_srgb.is_some_and(|sites| sites.iter().any(|&log| log as usize + 12 == inst.machine.offset)) => {
+                        let n = self.unary(26, a);
+                        let x = self.s.m.bin(c, Bin::Sub, a, n);
+                        // Keep the rounding residual of 1 + x ln(2). A single
+                        // rounded slope skews 1 - exp2(x) toward positive errors.
+                        let mut r = self.s.m.f32(1.3246388e-6f32.to_bits());
+                        for coeff in [1.5297324e-5f32, 0.00015403492, 0.0013333502,
+                                      0.009618129, 0.05550411, 0.2402265] {
+                            let v = self.s.m.f32(coeff.to_bits());
+                            r = self.fmad(x, r, v);
+                        }
+                        let one = self.s.m.f32(1f32.to_bits());
+                        let ln2 = self.s.m.f32(std::f32::consts::LN_2.to_bits());
+                        let hi = self.fmad(x, ln2, one);
+                        let rem = self.s.m.bin(c, Bin::Sub, one, hi);
+                        let e = self.fmad(x, ln2, rem);
+                        let lo = std::f64::consts::LN_2 - f64::from(std::f32::consts::LN_2);
+                        let lo = self.s.m.f32((lo as f32).to_bits());
+                        let e = self.fmad(x, lo, e);
+                        let t = self.s.m.bin(c, Bin::Mul, x, r);
+                        let tail = self.fmad(x, t, e);
+                        let r = self.s.m.bin(c, Bin::Add, hi, tail);
+                        let scale = self.unary(21, n);
+                        let y = self.s.m.bin(c, Bin::Mul, r, scale);
+                        let limit = self.s.m.f32(127.5f32.to_bits());
+                        let magnitude = self.unary(6, a);
+                        let regular = self.s.m.cmp(c, pred::OLT, magnitude, limit);
+                        let native = self.unary(21, a);
+                        self.s.m.select(c, regular, y, native)
+                    }
                     21 if rules.volumetric_miss && matches!(inst.machine.offset, 8156 | 8180 | 8208) => {
                         // A one-step error in exp2 can zero the weight 1 - exp2(x).
                         // A legacy multiply then discards even an infinite factor.
@@ -12353,31 +12864,41 @@ impl<'a> Lower<'a> {
                         let inv = self.s.m.bin(c, Bin::SDiv, half, denom);
                         self.fmad(inv, error, r)
                     }
+                    // Wet decal feedback subtracts the first root from one.
+                    // A one-step root error grows across subsequent draws.
                     // Dust encodes entry 15 with paired square roots before reading
                     // it on the next draw. On RTX PRO 6000 a five-ULP error here
                     // shifts the color in entry 11 by 53 ULP after sixteen draws.
-                    24 if (rules.dust_skin && (18008..=18440).contains(&inst.machine.offset))
-                        || rules.length_sqrt == Some(inst.machine.offset) || rules.ray_prepass || rules.octa_projection || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || (rules.spline_estimate && inst.machine.offset == 0x10c4) => {
+                    24 if deferred_root || lit_length || (rules.mirror_normal && inst.machine.offset == 0x32c)
+                        || (rules.wet_decal && (20652..=20952).contains(&inst.machine.offset))
+                        || (rules.dust_skin && (18008..=18440).contains(&inst.machine.offset))
+                        || rules.length_sqrt == Some(inst.machine.offset) || rules.ray_prepass.is_some() || rules.octa_projection || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || (rules.spline_estimate && inst.machine.offset == 0x10c4) => {
                         // One Newton step for the length. The residual a-r*r
                         // needs a fused product even on native Windows.
                         let r = self.unary(24, a);
                         let zero = self.s.m.f32(0);
                         let neg = self.s.m.bin(c, Bin::Sub, zero, r);
-                        let error = if under_wine() { self.fmad(neg, r, a) } else { self.wide_mad(neg, r, a) };
+                        let error = if rules.static_particle() || under_wine() || rules.wet_decal { self.fmad(neg, r, a) } else { self.wide_mad(neg, r, a) };
                         let half = self.s.m.f32(0.5f32.to_bits());
                         // Zero is valid for both ray lengths and decal channels.
                         // Avoid inf * 0 in the correction, which can survive the
                         // NaN check on Wine. All positive f32 roots exceed this floor.
-                        let denom = if rules.ray_prepass || rules.dust_skin {
+                        let denom = if deferred_root || rules.ray_prepass.is_some() || rules.dust_skin || rules.wet_decal {
                             let floor = self.s.m.f32(1e-30f32.to_bits());
                             self.max_min(true, r, floor)
                         } else { r };
                         let inv = self.s.m.bin(c, Bin::SDiv, half, denom);
-                        let result = if under_wine() { self.fmad(inv, error, r) } else { self.wide_mad(inv, error, r) };
+                        let result = if rules.static_particle() || under_wine() || rules.wet_decal || rules.mirror_normal { self.fmad(inv, error, r) } else { self.wide_mad(inv, error, r) };
                         // sqrt(1 - 2^-24) is just below the midpoint to 1.
                         // The Newton step can round up, biasing the ray
                         // weight down when the length is in its denominator.
-                        let result = if rules.ray_prepass {
+                        let result = if deferred_root || rules.wet_decal {
+                            // Rounding this root up to one erases 2^-12 from
+                            // the encoded channel on every subsequent draw.
+                            let below_one = self.s.m.f32(0x3f7f_ffff);
+                            let edge = self.s.m.cmp(c, pred::OEQ, a, below_one);
+                            self.s.m.select(c, edge, below_one, result)
+                        } else if rules.ray_prepass.is_some() {
                             let below_one = self.s.m.f32(0x3f7f_ffff);
                             let edge = self.s.m.cmp(c, pred::OEQ, a, below_one);
                             // The same edge at the next power of four
@@ -12391,9 +12912,13 @@ impl<'a> Lower<'a> {
                         let valid = self.s.m.cmp(c, pred::OEQ, result, result);
                         self.s.m.select(c, valid, result, r)
                     }
-                    23 if decal_color || rules.histogram_luminance || (rules.skin_frame.is_some() && inst.machine.offset == 0x112f4)
-                        || (rules.water_seed && matches!(inst.machine.offset, 2304 | 2348))
-                        || (rules.probe_endpoints && inst.machine.offset == 1948) => {
+                    23 if color_log || rules.histogram_luminance || rules.skin_frame.and_then(|s| s.falloff).is_some_and(|s| s.log.contains(&inst.machine.offset))
+                        || self.seed_inputs.contains(&inst.machine.offset)
+                        || rules.probe_endpoints.is_some_and(|s| {
+                            usize::from(s.log) == inst.machine.offset
+                                || (under_wine() && host_uses_wave32()
+                                    && s.lower_logs.iter().any(|&pc| usize::from(pc) == inst.machine.offset))
+                        }) => {
                         // The secondary skin position uses pow(abs(cos), k).
                         // Unlike the water seeds, this can start below one.
                         // Center the mantissa around one with a signed exponent.
@@ -12414,13 +12939,17 @@ impl<'a> Lower<'a> {
                         let power = self.s.m.bin(c, Bin::AShr, e, shift);
                         let power = self.s.m.cast(c, Cast::SiToFp, power, self.s.t.f32);
                         let r = self.water_curve(x, power, true);
-                        if decal_color || rules.histogram_luminance || rules.skin_frame.is_some() || rules.probe_endpoints {
+                        if rules.color_logs.is_some_and(|logs| logs.contains(&(inst.machine.offset as u32))) {
+                            // The nonlinear arm starts above 0.04045, so
+                            // zero and subnormals take the linear path.
+                            self.s.m.select(c, finite, r, a)
+                        } else if color_log || rules.histogram_luminance || rules.skin_frame.is_some() || rules.probe_endpoints.is_some() {
                             // Preserve native log2 for zero and subnormal inputs.
                             let min = self.s.m.f32(f32::MIN_POSITIVE.to_bits());
                             let normal = self.s.m.cmp(c, pred::OGE, a, min);
                             let native = self.unary(23, a);
                             // A histogram range can overflow when divided by a tiny minimum.
-                            let normal = if decal_color || rules.histogram_luminance || rules.probe_endpoints {
+                            let normal = if color_log || rules.histogram_luminance || rules.probe_endpoints.is_some() {
                                 self.s.m.bin(c, Bin::And, normal, finite)
                             } else {
                                 normal
@@ -12434,9 +12963,9 @@ impl<'a> Lower<'a> {
                     // near one survives the 24-bit position packing.
                     // Both water prepasses multiply the ray weight
                     // by exp2. A low estimate biases the result.
-                    21 if (rules.ray_prepass && matches!(inst.machine.offset, 0x848 | 0x974))
-                        || decal_color || rules.histogram_luminance || (rules.skin_frame.is_some() && matches!(inst.machine.offset, 0xe740 | 0x10558 | 0x11200))
-                        || (rules.water_seed && matches!(inst.machine.offset, 2316 | 2360)) => {
+                    21 if rules.ray_prepass.is_some_and(|pass| pass.weight == Some(inst.machine.offset))
+                        || decal_color || rules.histogram_luminance || rules.skin_frame.and_then(|s| s.falloff).is_some_and(|s| s.exp.contains(&inst.machine.offset))
+                        || self.seed_inputs.contains(&inst.machine.offset) => {
                         let n = self.unary(26, a);
                         let x = self.s.m.bin(c, Bin::Sub, a, n);
                         let one = self.s.m.f32(1f32.to_bits());
@@ -12449,7 +12978,7 @@ impl<'a> Lower<'a> {
                         let native = self.unary(21, a);
                         // A zero input can send log2(0) into exp2. Subtracting
                         // round(-inf) from -inf would turn zero into a NaN.
-                        let regular = if decal_color || rules.histogram_luminance || rules.ray_prepass {
+                        let regular = if decal_color || rules.histogram_luminance || rules.ray_prepass.is_some() || rules.skin_frame.is_some() {
                             let low = self.s.m.f32((-126.0f32).to_bits());
                             let normal = self.s.m.cmp(c, pred::OGE, a, low);
                             self.s.m.bin(c, Bin::And, regular, normal)
@@ -12473,7 +13002,8 @@ impl<'a> Lower<'a> {
                         let rounded = self.s.m.f32(0x3f80_0001);
                         self.s.m.select(c, correct, rounded, refined)
                     }
-                    25 if rules.wet_normal && inst.machine.offset == 0x2938 => {
+                    25 if (rules.wet_normal && inst.machine.offset == 0x2938)
+                        || (rules.underwater_dust_skin && inst.machine.offset == 0x2bf0) => {
                         // rsqrt(1 - 2^-23) is just above 1 + 2^-24. A float
                         // Newton step lands on the midpoint and rounds down.
                         // The next projection cancels nearly the entire normal.
@@ -12483,11 +13013,11 @@ impl<'a> Lower<'a> {
                         let rounded = self.s.m.f32(0x3f80_0001);
                         self.s.m.select(c, correct, rounded, r)
                     }
-                    25 if refine_rsq && !under_wine() => {
+                    25 if refine_rsq && !rules.static_particle() && !under_wine() => {
                         let r = self.unary(25, a);
                         self.wide_inverse(a, r, true)
                     }
-                    25 if refine_rsq => {
+                    25 if rules.mirror_normal || refine_rsq || lit_basis || (rules.bvh_velocity && matches!(inst.machine.offset, 0x1a04 | 0x1a08 | 0x21c0)) => {
                         // Split a*r to retain its low bits in 1 - a*r*r.
                         let r = self.unary(25, a);
                         let zero = self.s.m.f32(0);
@@ -12504,7 +13034,7 @@ impl<'a> Lower<'a> {
                         // UnpackVB normalizes twice. At 1 - 2^-23 the second
                         // rsqrt rounds down at the Newton midpoint (as for
                         // wet_normal above), shrinking the displacement.
-                        let refined = if rules.ray_prepass || rules.particle_roots || (rules.unpack_normal && inst.machine.offset == 0xc78) {
+                        let refined = if feedback_normal || rules.mirror_normal || rules.bvh_velocity || rules.ray_prepass.is_some() || rules.particle_roots || (rules.unpack_normal && inst.machine.offset == 0xc78) {
                             // The same midpoint shortens the particle length
                             // stored at byte 48. It also moves the alpha SSR ray
                             // across a 12-bit coordinate boundary.
@@ -12528,7 +13058,7 @@ impl<'a> Lower<'a> {
                     // normalized cross product of nearly parallel vectors.
                     // The later cosines set the deformation weight. An error
                     // there shifted the packed Y positions toward smaller values.
-                    13 if rules.ray_prepass || rules.particle_roots || rules.bvh_angles || rules.skin_frame.is_some_and(|sites| sites[0] == inst.machine.offset)
+                    13 if blend || self.noise_sines.contains(&inst.machine.offset) || rules.ray_prepass.is_some() || rules.particle_roots || rules.bvh_angles || rules.skin_frame.is_some_and(|sites| sites.rotation[0] == inst.machine.offset)
                         || (rules.star_hash && inst.machine.offset == 0x2cc)
                         || (rules.glare_jitter && matches!(inst.machine.offset, 320 | 432)) => {
                         let whole = self.unary(26, a);
@@ -12538,14 +13068,15 @@ impl<'a> Lower<'a> {
                         let folded = self.s.m.bin(c, Bin::Sub, half, t);
                         let x = self.max_min(false, t, folded);
                         let zero = self.s.m.f32(0);
-                        let r = if rules.glare_jitter || (under_wine() && !rules.dynamic_particle) { self.quarter_sine(x, zero) } else { self.sine_in_turns(x, false) };
+                        let r = if self.noise_sines.contains(&inst.machine.offset) || rules.glare_jitter || rules.static_particle() || (under_wine() && !rules.dynamic_particle) { self.quarter_sine(x, zero) } else { self.sine_in_turns(x, false) };
                         let neg = self.s.m.bin(c, Bin::Sub, zero, r);
                         let below = self.s.m.cmp(c, pred::OLT, part, zero);
                         self.s.m.select(c, below, neg, r)
                     }
                     24 if {
                         let l = super::by_hash::current_lowering();
-                        self.cascade.is_some() || l.shadow_sqrt || l.material_resolve || l.caustics || l.skinning
+                        l.caustics || l.skinning
+                            || (l.material_resolve && !super::by_hash::native_material_sqrt())
                     } => {
                         // Correct the output's last bit with the residual
                         // a - r*r evaluated by one fused multiply-add. Preserve
@@ -12558,15 +13089,7 @@ impl<'a> Lower<'a> {
                         let inv = self.s.m.bin(c, Bin::SDiv, half, r);
                         let res = self.fmad(inv, err, r);
                         let ok = self.s.m.cmp(c, pred::OEQ, res, res);
-                        let out = self.s.m.select(c, ok, res, r);
-                        if self.cascade.is_some() || super::by_hash::current_lowering().shadow_sqrt {
-                            // Negative roots produce the console's indefinite NaN.
-                            let bad = self.s.m.cmp(c, pred::OLT, a, zero);
-                            let nan = self.s.m.f32(0xffc00000);
-                            self.s.m.select(c, bad, nan, out)
-                        } else {
-                            out
-                        }
+                        self.s.m.select(c, ok, res, r)
                     }
                     25 if self.cascade.is_some() || super::by_hash::current_lowering().caustics || super::by_hash::current_lowering().skinning => {
                         // One Newton step r + r/2 * (1 - a*r*r). Split a*r into
@@ -12588,9 +13111,9 @@ impl<'a> Lower<'a> {
                         let valid = self.s.m.cmp(c, pred::OEQ, refined, refined);
                         self.s.m.select(c, valid, refined, r)
                     }
-                    12 if rules.ray_prepass || rules.particle_roots || rules.bvh_angles || rules.skin_frame.is_some_and(|sites| sites[1..].contains(&inst.machine.offset))
-                        || rules.dissolve || (rules.glare_jitter && inst.machine.offset == 316) => self.dissolve_cosine(a),
-                    12 | 13 => self.trig_turns(a, op == 12),
+                    12 if blend || rules.ray_prepass.is_some() || rules.particle_roots || rules.bvh_angles || rules.skin_frame.is_some_and(|sites| sites.rotation[1..].contains(&inst.machine.offset))
+                        || self.dissolve_cos == Some(inst.machine.offset) || (rules.glare_jitter && inst.machine.offset == 316) => self.dissolve_cosine(a),
+                    12 | 13 => self.trig_turns(a, op == 12, inst.machine.offset),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
                 };
@@ -12835,6 +13358,21 @@ impl<'a> Lower<'a> {
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
+                    return float(self, r);
+                }
+                // Keep material channel choices in float SSA. Routing these through
+                // integer bitcasts can make wave32 drivers reuse a neighboring
+                // channel for the default case of a chain of selects.
+                if self.x.native.stage == HwStage::Cs && host_uses_wave32()
+                    && v.sdwa.is_none() && v.dpp.is_none() && !v.clamp && v.omod == 0
+                    && let [Operand::Vector { reg: a, .. }, Operand::Vector { reg: b, .. }, ..] = v.src.as_slice()
+                    && let Some(&a) = inst.read(Reg::V(*a)).and_then(|x| self.floats.get(&x))
+                    && let Some(&b) = inst.read(Reg::V(*b)).and_then(|x| self.floats.get(&x))
+                    && let Some(cmp) = mask.and_then(|m| self.def_inst(m))
+                    && let Some(index) = record_selector(cmp)
+                    && self.def_inst(index).is_some_and(indexed_dword)
+                {
+                    let r = self.s.m.select(c, cond, b, a);
                     return float(self, r);
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
@@ -13951,6 +14489,18 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
+            if super::by_hash::current_lowering().octa_tint_green == Some(inst.machine.offset) {
+                // On Windows AMD the green output can retain f32 precision
+                // across the last packed half FMA. Flip the sign in the
+                // half bits and restore it after expansion to keep the round.
+                let h = self.half_src(inst, 0, true)?;
+                let sign = self.s.m.i32(0x8000);
+                let h = self.s.m.bin(c, Bin::Xor, h, sign);
+                let f = self.half_value(h, false);
+                let neg_zero = self.s.m.f32(0x8000_0000);
+                let f = self.s.m.bin(c, Bin::Sub, neg_zero, f);
+                return self.write_f(inst, f, guard);
+            }
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
@@ -13966,13 +14516,20 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
+            // The native half operations truncate on wave32 Wine. In a chain
+            // of square roots the error reaches two half ULPs on pass two.
+            if matches!(name, "v_sqrt_f16" | "v_rcp_f16" | "v_exp_f16") && l.round_half_rows() {
+                let half = l.s.m.half();
+                f = l.s.m.cast(l.cur, Cast::FpTrunc, f, half);
+            }
             let h = l.narrow_at(f, inst.machine.offset);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
             let mut f = self.fsrc(inst, 0)?;
-            if self.mode16 == Some(0) && super::by_hash::current_lowering().shadow_mask_rne {
+            if self.mode16 == Some(0) && super::by_hash::current_lowering().shadow_mask_rne
+                && super::feedback::mask_sample(&self.x.native.code, inst.machine.offset)
+            {
                 // The nine samples of CS_DenoiseShadowMaskLDS and its packed
                 // variant are bytes or nibbles scaled by 1/255 or 1/15.
                 // No nonzero sample is subnormal or halfway between halves.
@@ -13988,15 +14545,11 @@ impl<'a> Lower<'a> {
                 let rounded = self.s.m.bin(self.cur, Bin::And, rounded, keep);
                 f = self.as_float(rounded);
             }
-            if super::by_hash::current_lowering().ped_uv_rtz {
-                // These prepasses convert just the two interpolated UVs. NVIDIA
-                // under Wine can fold the half round trip into the A16 sample,
-                // shifting the normal used by the dependent lookup. Discard the
-                // low mantissa bits explicitly before the native RTZ conversion.
-                let bits = self.as_int(f);
-                let keep = self.s.m.i32(0xffff_e000);
-                let bits = self.s.m.bin(self.cur, Bin::And, bits, keep);
-                f = self.as_float(bits);
+            let rules = super::by_hash::current_lowering();
+            if rules.octa_pixel_rtz || self.packed_uv.is_some_and(|sites| sites.contains(&inst.machine.offset)) {
+                // Prevent the driver from carrying f32 coordinates through a
+                // packed half round trip into dependent texture lookups.
+                f = self.truncate_half_mantissa(f);
             }
             return float_result(self, f);
         }
@@ -14088,7 +14641,7 @@ impl<'a> Lower<'a> {
                         _ => 12,
                     };
                     match op {
-                        12 | 13 => self.trig_turns(a, op == 12),
+                        12 | 13 => self.trig_turns(a, op == 12, inst.machine.offset),
                         // Any f16 in (-2^-11, 0) has fract >= 1 - 2^-12; clamp to 0x3bff (1 - 2^-11).
                         22 => self.fract(a, 1.0 - 1.0 / 4096.0, 1.0 - 1.0 / 2048.0),
                         _ => self.unary(op, a),
@@ -14773,14 +15326,22 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                // The two-layer material reads scalar flags such as 0x00000003
-                // as floats. Console comparisons flush these subnormals to zero.
-                // Preserve the distinction between ordered lg and unordered neq.
+                // Raw material flags can hold bit patterns such as 0x00000050.
+                // GFX10 compares these as zero. A bitcast from an indexed buffer
+                // load can preserve the subnormal through a host float compare.
                 if ty == "f32" && matches!(op, "eq" | "neq" | "lg")
-                    && super::by_hash::current_lowering().layered_resolve
                     && let Fields::Valu(v) = &inst.fields
                     && let Some(i) = v.src.iter().take(2).position(|src| matches!(src, Operand::Const(128)))
-                    && matches!(v.src.get(1 - i), Some(Operand::Scalar { .. }))
+                    && match v.src.get(1 - i) {
+                        Some(Operand::Scalar { .. }) => super::by_hash::current_lowering().layered_resolve,
+                        Some(&Operand::Vector { reg, .. })
+                            if op == "eq" && self.x.native.stage == HwStage::Cs && host_uses_wave32() =>
+                        {
+                            inst.read(Reg::V(reg)).and_then(|value| self.def_inst(value))
+                                .is_some_and(indexed_dword)
+                        }
+                        _ => false,
+                    }
                 {
                     let bits = self.as_int(if i == 0 { b } else { a });
                     let mask = self.s.m.i32(0x7fff_ffff);
@@ -15727,14 +16288,16 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                     let bias = if op == 61 { Some(read_bias(self)?) } else { None };
                     let mut lanes: [Vec<V>; 3] = Default::default();
+                    let mut local = true;
                     for (j, &x) in raw.iter().enumerate() {
                         let r = *regs.get(coord_base + j).ok_or("an image address")?;
                         let v = inst.read(Reg::V(r)).ok_or("an image address")?;
-                        // The earlier sample has coordinates computed before
-                        // the tile mask. Only guard the six later taps.
-                        let masked = super::by_hash::current_lowering().heat_haze
-                            && matches!(inst.machine.offset, 1352 | 1360 | 1396 | 1408 | 1444 | 1456
-                                | 1484 | 1496 | 1532 | 1544 | 1580 | 1592);
+                        let made_here = self.def_block.get(&v) == Some(&self.cur_ir);
+                        local &= made_here;
+                        let masked = made_here
+                            && masked_followup(self.x.p, self.cur_ir)
+                            && self.quad_every.get_or_insert_with(|| all_lane_blocks(self.x.st))
+                                .as_ref().is_some_and(|all| !all[self.cur_ir]);
                         let q = self.quad_lanes(v, x, masked);
                         for (l, x) in lanes.iter_mut().zip(q) {
                             l.push(x);
@@ -15752,6 +16315,11 @@ impl<'a> Lower<'a> {
                         }
                         g[k] = dx;
                         g[3 + k] = dy;
+                    }
+                    if kind == 2 && self.s.wave_size == Some(32) && super::nvidia_wine()
+                        && transpose_quad_gradients(self.x.native.wave64, local, self.x.p.blocks[self.cur_ir].preds.len())
+                    {
+                        g.swap(1, 3);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -15972,11 +16540,11 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.i32(0)
             };
-            // PS_TemporalStatic takes a 3x3 maximum for alpha. On native
+            // Both temporal passes take a 3x3 maximum for alpha. On native
             // AMD the edge loads can change that maximum. Match the
             // console's zero for negative coordinates without a size query.
-            if (0x424..=0x49c).contains(&inst.machine.offset)
-                && super::by_hash::current_lowering().temporal_static && !under_wine()
+            if super::by_hash::current_lowering().temporal_static.is_some_and(|pass| pass.alpha_load(inst.machine.offset))
+                && !under_wine()
                 && kind == 2 && !uav && !int_load
             {
                 let xy = self.s.m.bin(c, Bin::Or, cs[0], cs[1]);
@@ -16038,7 +16606,21 @@ impl<'a> Lower<'a> {
                 // shortcut: d16 results are taken as floats, narrowed toward zero as every
                 // f32 ([`Self::f16_narrow`]; the memory unit rounds to nearest even);
                 // integer formats would keep 16 bits.
-                self.f16_bits(x)
+                // Match the implicit and biased D16 sample replay. The
+                // explicit level-zero sample feeds quad differences.
+                let rules = super::by_hash::current_lowering();
+                let x = if rules.octa_pixel_rtz
+                    || (rules.octa_tint_green.is_some() && matches!(name, "image_sample" | "image_sample_b"))
+                {
+                    self.truncate_half_mantissa(x)
+                } else {
+                    x
+                };
+                if self.pixel_half_blend() != HalfBlend::Default {
+                    self.round_normal_half(x)
+                } else {
+                    self.f16_bits(x)
+                }
             } else if int_load {
                 x
             } else {
@@ -16229,6 +16811,14 @@ impl<'a> Lower<'a> {
             u.kind == ResourceType::Uav && u.slot == 1 && u.stride == 4
                 && matches!(u.table_offset_dwords, 16 | 24 | 32 | 40)
         });
+        if scope_bin && name == "buffer_load_format_x"
+            && let Some((read, value)) = self.bin_readback.take()
+            && read == site
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else { return Err("missing bin readback"); };
+            self.write(inst, Reg::V(reg), value, guard);
+            return Ok(());
+        }
         if scope_bin && atomic.is_some() {
             if atomic != Some(0) || *offen || *offset != 0 || matches!(off, V::Inst(_))
                 || matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc)
@@ -16240,8 +16830,21 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (10 | 0x1000, 0x105))?;
             let iu = self.s.m.undef(self.s.t.i32);
             let at = self.begin_guarded(guard);
-            self.buffer_atomic(0, h, [element, iu, iu], &vals);
-            self.end_guarded(at, &[]);
+            let old = self.buffer_atomic(0, h, [element, iu, iu], &vals);
+            // A non-atomic reload can see a stale count on another wave.
+            // The maximum of all post-increment values includes the final
+            // count of every bin. Reuse the atomic result for this reduction.
+            if super::feedback::immediate_peak(&self.x.native.code, inst.machine.offset)
+                && let Some(next) = self.x.p.blocks[b].insts.get(i + 1)
+                && next.machine.offset == inst.machine.offset + 8
+                && self.x.st.guards[b][i] == self.x.st.guards[b][i + 1]
+            {
+                let sum = self.s.m.bin(self.cur, Bin::Add, old, vals[0]);
+                let value = self.end_guarded(at, &[(sum, iu)])[0];
+                self.bin_readback = Some(((b, i + 1), value));
+            } else {
+                self.end_guarded(at, &[]);
+            }
             return Ok(());
         }
         let scalar_uint = typed && !d16 && (scope_bin || used.is_some_and(|u| {
@@ -17391,7 +17994,7 @@ impl<'a> Lower<'a> {
         // yet.) A compute loop's limit is back at 65,536, where it was, a net
         // for data not mirrored: under it a title's loop runs in full.
         let limit = if self.s.pixel {
-            super::by_hash::extended_pixel_loop(&self.x.native.code)
+            self.pixel_loop
                 .filter(|&(target, _)| {
                     // A backward branch can land on a mask restore that
                     // jumps to the actual loop header. The interpreter
@@ -17446,8 +18049,7 @@ impl<'a> Lower<'a> {
     /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
     /// (Between a join and the edge into the join that reads it, a lane crosses no back edge
     /// of a loop holding the first join, whose value dominates that edge, so a condition
-    /// names the same values on both edges; the control flow is reducible.) An edge the
-    /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
+    /// names the same values on both edges; the control flow is reducible.)
     fn live_edges(&self) -> HashSet<(Value, usize)> {
         let (p, st) = (self.x.p, self.x.st);
         let empty = ([(Bool::TRUE, false); MAX_KNOWN], 0usize);
@@ -17465,16 +18067,6 @@ impl<'a> Lower<'a> {
             }
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
-                    continue;
-                }
-                let (join, from) = (p.blocks[b].offset, p.blocks[q].offset);
-                let reg = p.blocks[b].phis[i].reg;
-                if self
-                    .rules
-                    .unread
-                    .iter()
-                    .any(|u| u.join == join && u.from == from && u.regs.contains(&reg))
-                {
                     continue;
                 }
                 let mut next = empty;
@@ -18038,6 +18630,59 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                 && !data.is_some_and(|d| operand_has_reg(d, r))
         }),
         _ => false,
+    }
+}
+
+fn record_selector(cmp: &Inst) -> Option<Value> {
+    let Fields::Valu(v) = &cmp.fields else { return None };
+    if cmp.name() != "v_cmp_eq_u32" || v.sdwa.is_some() || v.dpp.is_some() {
+        return None;
+    }
+    let [Operand::Const(128..=192), Operand::Vector { reg, .. }, ..] = v.src.as_slice() else {
+        return None;
+    };
+    cmp.read(Reg::V(*reg))
+}
+
+fn indexed_dword(load: &Inst) -> bool {
+    load.name() == "buffer_load_dword"
+        && matches!(load.fields, Fields::Buffer { idxen: true, offen: false, .. })
+}
+
+#[cfg(test)]
+#[test]
+fn record_selector_follows_the_unsigned_comparison_input() {
+    // v25 selects successive channels through vcc, then gets overwritten.
+    let code = [
+        0xe03023b0u32, 0x800a1916, // buffer_load_dword v25, v22, s[40:43], 0 idxen offset:944
+        0xbf8c3f70,                // s_waitcnt vmcnt(0)
+        0x7d843280, 0x02347337,    // compare with 0 and select v55 or v57
+        0x7d843281, 0x0234711a,    // compare with 1 and select v26 or v56
+        0x7d843282, 0x02324926,    // compare with 2 and overwrite v25
+        0x7c043280, 0xbf810000,    // v_cmp_eq_f32, s_endpgm
+    ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let p = crate::ir::build(&code, false, 64).unwrap();
+    let insts = &p.blocks[0].insts;
+    let index = insts[0].write(Reg::V(25)).unwrap();
+    assert!(indexed_dword(&insts[0]));
+    let selectors = insts.iter().filter_map(record_selector).collect::<Vec<_>>();
+    assert_eq!(selectors, [index; 3]);
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_flag_compare_requires_a_direct_record_load() {
+    // buffer_load_dword v21, v88, s[40:43], 0 idxen offset:48
+    // s_waitcnt vmcnt(0); v_cmp_eq_f32 vcc_lo, 0, v21
+    for (op, expected) in [(0xe0302030u32, true), (0xe0301030, false), (0xe0303030, false)] {
+        let code = [op, 0x800a1558, 0xbf8c3f70, 0x7c042a80, 0xbf810000]
+            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = crate::ir::build(&code, false, 96).unwrap();
+        let insts = &p.blocks[0].insts;
+        let cmp = insts.iter().find(|i| i.name() == "v_cmp_eq_f32").unwrap();
+        assert_eq!(cmp.read(Reg::V(21)), insts[0].write(Reg::V(21)));
+        assert_eq!(indexed_dword(&insts[0]), expected);
+        assert!(!indexed_dword(cmp));
     }
 }
 
@@ -18684,6 +19329,26 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn lane_batch_slots_require_repeated_broadcasts_from_a_fixed_lane() {
+        let slots = |lanes: &[u16]| {
+            let mut words = Vec::new();
+            for (i, &lane) in lanes.iter().enumerate() {
+                // A normal vector write keeps this VGPR out of scalar spill recovery.
+                words.push(vop1(0x001, i as u8, 256 + 63));
+                words.extend(vop3(0x360, i as u8, 256 + i as u16, lane, 0));
+            }
+            words.push(S_ENDPGM);
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            super::lane_batch_slots(&ir::build(&code, true, 64).unwrap())
+        };
+        assert_eq!(slots(&[128; 7]), None);
+        assert_eq!(slots(&[128, 129, 128, 129, 128, 129, 128, 129]), None);
+        assert_eq!(slots(&[64; 8]), None);
+        assert_eq!(slots(&[129; 8]), Some(8));
+        assert_eq!(slots(&[128; 40]), Some(32));
     }
 
     #[test]

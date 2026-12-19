@@ -10,6 +10,7 @@ pub const FORCE_NON_OPAQUE: u8 = 8;
 pub type Triangle = [[f32; 3]; 3];
 
 /// A geometry of a mesh: PrimitiveIndex is a triangle's place in it.
+#[derive(Clone)]
 pub struct Geometry {
     pub opaque: bool,
     pub triangles: Vec<Triangle>,
@@ -17,6 +18,7 @@ pub struct Geometry {
 
 /// An instance of the mesh `mesh` (a bottom level; GeometryIndex is a geometry's place in
 /// it): InstanceIndex is its place among the scene's.
+#[derive(Clone)]
 pub struct Instance {
     pub mesh: usize,
     /// Object to world, as D3D12 takes it: three rows of four.
@@ -28,6 +30,7 @@ pub struct Instance {
     pub flags: u8,
 }
 
+#[derive(Clone)]
 pub struct Scene {
     pub meshes: Vec<Vec<Geometry>>,
     pub instances: Vec<Instance>,

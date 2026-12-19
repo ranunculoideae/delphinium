@@ -596,6 +596,9 @@ impl Module {
                 }
             }
         }
+        if passes & FOLD != 0 {
+            self.fold_infinite_scale();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
@@ -618,6 +621,45 @@ impl Module {
             && self.schedule_pedestrian_exports().is_some()
         {
             self.drop_dead();
+        }
+    }
+
+    // An infinite scale can appear when a quantizer's range (e.g. 65535)
+    // rounds to half. For a saturated factor and a finite addend, the MAD
+    // is +infinity for positive inputs and NaN for zero. Console signed
+    // conversion gives INT_MAX and zero respectively. Express that choice
+    // directly so no host conversion has to consume a nonfinite value.
+    fn fold_infinite_scale(&mut self) {
+        let Some(&half) = self.type_ids.get(&TypeDef::Half) else { return };
+        let Some(&inf) = self.const_ids.get(&(Ty(half), Const::Float(0x7c00))) else { return };
+        for b in 0..self.blocks.len() {
+            for at in (0..self.blocks[b].body.len()).rev() {
+                let i = self.blocks[b].body[at] as usize;
+                let Op::Cast(Cast::FpToSi, V::Inst(wide)) = self.insts[i].op else { continue };
+                if Some(self.insts[i].ty) != self.ty_i32 { continue; }
+                let Op::Call(f, args) = &self.insts[wide as usize].op else { continue };
+                if self.funcs[*f as usize].name != "dx.op.legacyF16ToF32" { continue; }
+                let &[_, V::Inst(bits)] = args.as_slice() else { continue };
+                let Op::Cast(Cast::ZExt, V::Inst(lo)) = self.insts[bits as usize].op else { continue };
+                let Op::Cast(Cast::Bitcast, V::Inst(mad)) = self.insts[lo as usize].op else { continue };
+                let Op::Call(f, args) = &self.insts[mad as usize].op else { continue };
+                let &[op, a, x, V::Const(c)] = args.as_slice() else { continue };
+                if self.funcs[*f as usize].name != "dx.op.tertiary.f16" || self.int_k(op) != Some((32, 46))
+                    || !matches!(self.consts[c as usize].1, Const::Float(v) if v & 0x7c00 != 0x7c00)
+                {
+                    continue;
+                }
+                let x = if a == V::Const(inf) { x } else if x == V::Const(inf) { a } else { continue };
+                let V::Inst(sat) = x else { continue };
+                let Op::Call(f, args) = &self.insts[sat as usize].op else { continue };
+                if self.funcs[*f as usize].name != "dx.op.unary.f16" || self.int_k(args[0]) != Some((32, 7)) {
+                    continue;
+                }
+                let zero = self.f16(0);
+                let positive = self.cmp(b, pred::OGT, x, zero);
+                self.blocks[b].body[at..].rotate_right(1);
+                self.insts[i].op = Op::Select(positive, self.i32(i32::MAX as u32), self.i32(0));
+            }
         }
     }
 
@@ -2566,6 +2608,41 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn only_fold_infinite_scales_on_saturated_half_inputs() {
+        let check = |scale, bias, saturated| {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let (h, i16t, i32t, f) = (m.half(), m.int(16), m.int(32), m.float());
+            let mut call = |name, ty, params| {
+                let sig = m.func_ty(ty, params);
+                m.function(name, sig, None, false)
+            };
+            let unary = call("dx.op.unary.f16", h, vec![i32t, h]);
+            let mad = call("dx.op.tertiary.f16", h, vec![i32t, h, h, h]);
+            let widen = call("dx.op.legacyF16ToF32", f, vec![i32t, i32t]);
+            let (sat, fmad, ext) = (m.i32(7), m.i32(46), m.i32(131));
+            let (a, x, y) = (m.f16(scale), m.f16(0x3800), m.f16(bias));
+            let x = if saturated { m.call(b, unary, vec![sat, x]) } else { x };
+            let v = m.call(b, mad, vec![fmad, a, x, y]);
+            let bits = m.cast(b, Cast::Bitcast, v, i16t);
+            let bits = m.cast(b, Cast::ZExt, bits, i32t);
+            let wide = m.call(b, widen, vec![ext, bits]);
+            let V::Inst(out) = m.cast(b, Cast::FpToSi, wide, i32t) else { unreachable!() };
+            m.fold_infinite_scale();
+            let Op::Select(V::Inst(cmp), yes, no) = m.insts[out as usize].op else { return false };
+            assert_eq!(m.blocks[b].body.last(), Some(&out));
+            assert_eq!(m.int_k(yes), Some((32, 0x7fff_ffff)));
+            assert_eq!(m.int_k(no), Some((32, 0)));
+            matches!(m.insts[cmp as usize].op, Op::Cmp(pred::OGT, v, _) if v == x)
+        };
+        assert!(check(0x7c00, 0x3800, true));
+        assert!(!check(0x7bff, 0x3800, true));
+        assert!(!check(0xfc00, 0x3800, true));
+        assert!(!check(0x7c00, 0xfc00, true));
+        assert!(!check(0x7c00, 0x3800, false));
+    }
 
     #[test]
     fn pruning_declarations_twice_ignores_detached_calls() {

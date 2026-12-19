@@ -1265,7 +1265,10 @@ impl HostHeap {
 
     fn mark_changed(&self, index: u32) {
         if let Some(w) = self.changed.get((index as usize) >> 6) {
-            w.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
+            let bit = 1u64 << (index & 63);
+            if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -1342,9 +1345,13 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < shaders::emit::SLOT_STRIDES_COUNT
         {
-            let write_wc = if let Some(held) = self.strides_held.get(index as usize)
-            {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+            let write_wc = if let Some(held) = self.strides_held.get(index as usize) {
+                if held.load(std::sync::atomic::Ordering::Relaxed) != stride_val {
+                    held.store(stride_val, std::sync::atomic::Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
             } else {
                 true
             };
@@ -1359,7 +1366,9 @@ impl HostHeap {
         };
         let bit = 1u64 << (index & 63);
         let was = if stride_word.is_some() {
-            w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            }
             true
         } else if w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0 {
             false
@@ -1537,66 +1546,38 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
-    /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
-    /// root UAV with a size, whose accesses past it do nothing instead of
-    /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    /// `len` bytes of `buffer` from byte `offset` (a multiple of 16), or of
+    /// nothing when `buffer` is `None`.
+    fn write_raw_uav(&self, index: u32, buffer: Option<&ID3D12Resource>, offset: u64, len: u64) {
+        self.set_shift(index, 0);
+        match buffer {
+            Some(b) => self.keep_shown(index, b),
+            None => self.keep(index, None),
+        }
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
                     FirstElement: offset / 4,
-                    NumElements: elements,
-                    StructureByteStride: 0,
-                    CounterOffsetInBytes: 0,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                },
-            },
-        };
-        // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                buffer,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.cpu(index),
-            );
-            crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
-        };
-        self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
-    }
-
-    /// Makes slot `index` (a dynamic one) a raw unordered access view of
-    /// nothing: reads give zeros, writes are dropped.
-    pub(crate) fn null_raw_uav_at(&self, index: u32) {
-        self.keep(index, None);
-        self.set_shift(index, 0);
-        let Some(host) = host() else { return };
-        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
+                    NumElements: if buffer.is_some() { (len / 4).clamp(1, u64::from(u32::MAX)) as u32 } else { 1 },
                     Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                     ..Default::default()
                 },
             },
         };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.cpu(index),
-            )
-        };
-        crate::shows::wrote(self.cpu(index), None, "null");
+        // SAFETY: a slot of our heap and a live buffer (or null with a desc).
+        unsafe { host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), buffer, if buffer.is_some() { "as a root view's raw buffer view" } else { "null" });
+    }
+
+    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.write_raw_uav(index, Some(buffer), offset, len);
+    }
+
+    pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        self.write_raw_uav(index, None, 0, 0);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -1616,10 +1597,32 @@ impl HostHeap {
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
-    pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+    pub(crate) fn mirror_written(&self, index: u32, handle: u64, by: By, view: Option<&View>, again: bool) {
         #[cfg(feature = "diagnostics")]
-        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        if again {
+            super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Lock-free fast path for buffer writes (CBV / buffer SRV / UAV / placed buffer)
+        // into an already-deferred untracked slot of the same null kind: avoids
+        // `made_locks` Mutex, `read_record`, and `view_at` decode.
+        if !cfg!(feature = "diagnostics")
+            && by == By::Write
+            && !self.sampler
+            && index < self.count
+            && let Some(v) = view
+            && v.is_buffer()
+            && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            let wanted = null_kind_for(v);
+            if wanted != NULL_KIND_OTHER
+                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+            {
+                self.note_buffer(index, Some(v));
+                self.set_shift(index, 0);
+                return;
+            }
+        }
+        let _ = self.make_from(index, handle, by, again);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -3831,17 +3834,17 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
     desc
 }
 
+fn write_null_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+    crate::shows::wrote(at, None, "null");
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = null_buffer_view_desc();
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    write_null_srv(&null_buffer_view_desc(), at);
 }
 
 /// [`null_buffer_view`]'s description.
@@ -3863,16 +3866,10 @@ fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(desc) = null_like_desc(words) else {
-        return null_view(at);
-    };
-    let Some(host) = host() else { return };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    match null_like_desc(words) {
+        Some(desc) => write_null_srv(&desc, at),
+        None => null_view(at),
+    }
 }
 
 /// [`null_like`]'s description; `None` if `words` names no texture
@@ -3888,7 +3885,6 @@ fn null_like_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> 
     w[1] = words[1];
     match words[1] {
         6 => {}
-        7 => w[5] = 1,
         3 | 5 | 10 => (w[5], w[7]) = (1, 1),
         _ => w[5] = 1,
     }
@@ -3903,14 +3899,7 @@ fn null_like_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> 
 /// view; null buffer views there did not stop the world's low-address
 /// page faults, so they are not the cause.
 pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = null_view_desc();
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    write_null_srv(&null_view_desc(), at);
 }
 
 /// [`null_view`]'s description.

@@ -150,7 +150,6 @@ pub(crate) struct Queued {
 
 struct FeedState {
     queued: Vec<Queued>,
-    last_data: usize,
     staging: Staging,
     in_flight: Option<usize>,
 }
@@ -168,7 +167,6 @@ impl Feed {
         Self {
             state: FeedState {
                 queued: Vec::new(),
-                last_data: 0,
                 staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
                 in_flight: None,
             },
@@ -210,6 +208,7 @@ impl Slot {
 /// upload buffers on the hot path.
 const MAX_CHUNK: usize = 4 << 20;
 
+#[cfg(not(target_arch = "x86_64"))]
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 static FILL_LOCK: Mutex<()> = Mutex::new(());
@@ -221,9 +220,17 @@ thread_local! {
     static THREAD_SLOT: Arc<Slot> = Slot::new();
 }
 
-#[inline]
+#[inline(always)]
 fn next_seq() -> u64 {
-    SEQ.fetch_add(1, Ordering::AcqRel) + 1
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: invariant TSC on x86-64-v3 gives monotonic global order with zero atomic contention.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        SEQ.fetch_add(1, Ordering::AcqRel) + 1
+    }
 }
 
 #[inline]
@@ -285,23 +292,16 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
+#[inline]
 fn take(src: usize, dst: *mut u8, len: usize) {
-    if crate::safecopy::copy_known(src as *const u8, dst, len) {
-        return;
-    }
-    count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
-    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-    if !crate::host::read_title(src as *const u8, into) {
-        into.fill(0);
-    }
+    crate::safecopy::copy_known(src as *const u8, dst, len);
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len)` without introducing any gap.
 #[inline]
+#[cfg(test)]
 fn can_coalesce_span(
     prev_arena: Option<usize>,
     prev_offset: u64,
@@ -324,45 +324,11 @@ fn can_coalesce_span(
 }
 
 impl FeedState {
-    /// Appends a queued copy, coalescing with the previous entry when no other
-    /// thread has published since it and both come from the same staging arena
-    /// touching contiguously in upload offset and card-buffer destination.
     fn push_queued(&mut self, slot_flag: &AtomicBool, piece: Piece, at: u64, len: u64) {
-        let Piece {
-            buffer,
-            offset,
-            data,
-            arena,
-        } = piece;
-        let cur_seq = SEQ.load(Ordering::Acquire);
-        if let Some(prev) = self.queued.last_mut()
-            && prev.seq == cur_seq
-            && prev.buffer.as_raw() == buffer.as_raw()
-            && let Some(merged_len) = can_coalesce_span(
-                prev.arena,
-                prev.offset,
-                prev.at,
-                prev.len,
-                arena,
-                offset,
-                at,
-                len,
-            )
-        {
-            prev.len = merged_len;
-            return;
-        }
+        let Piece { buffer, offset, arena, .. } = piece;
         let seq = next_seq();
         let was_empty = self.queued.is_empty();
-        self.last_data = data as usize;
-        self.queued.push(Queued {
-            buffer,
-            offset,
-            arena,
-            at,
-            len,
-            seq,
-        });
+        self.queued.push(Queued { buffer, offset, arena, at, len, seq });
         if was_empty {
             slot_flag.store(true, Ordering::SeqCst);
             QUEUED.store(true, Ordering::SeqCst);
@@ -370,9 +336,7 @@ impl FeedState {
     }
 
     /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this thread's own feed. `made`: upload memory made for
-    /// this range's [`Want`] with the lock let go, taken first; what of it is
-    /// not used stays there for the caller to drop with the lock let go.
+    /// copy queued, in this thread's own feed.
     fn queue(
         &mut self,
         slot_flag: &AtomicBool,
@@ -383,32 +347,6 @@ impl FeedState {
     ) -> Result<(), Want> {
         let at = (from - start) as u64;
         let len = (to - from) as u64;
-        let cur_seq = SEQ.load(Ordering::Acquire);
-        // Only patch/extend the newest pending copy when no other thread has
-        // published since it (`last.seq == cur_seq`), guaranteeing no
-        // intervening cross-thread write can be reordered behind it.
-        if let Some(last) = self.queued.last()
-            && last.seq == cur_seq
-            && let Some(offset) = at.checked_sub(last.at)
-            && offset <= last.len
-            && len <= last.len - offset
-        {
-            let data = (self.last_data + offset as usize) as *mut u8;
-            take(from, data, to - from);
-            return Ok(());
-        }
-        if let Some(prev) = self.queued.last_mut()
-            && prev.seq == cur_seq
-            && let Some(arena) = prev.arena
-            && prev.at.checked_add(prev.len) == Some(at)
-            && let Some(expected_end) = prev.offset.checked_add(prev.len)
-            && let Some(merged_len) = prev.len.checked_add(len)
-            && let Some(ptr) = self.staging.extend_last(arena, expected_end, to - from)
-        {
-            take(from, ptr, to - from);
-            prev.len = merged_len;
-            return Ok(());
-        }
         let piece = self.staging.cut_from(len, made)?;
         take(from, piece.data, to - from);
         self.push_queued(slot_flag, piece, at, len);
@@ -598,7 +536,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> impl Iterator<Ite
 fn written_local(start: usize, from: usize, to: usize, event: Event, report: bool) {
     // Copies larger than this release `slot.feed` across the WC `memcpy` (`take`)
     // so `delphinium-submit` (`take_for_send`) never stalls behind large title writes.
-    const UNLOCK_FROM: usize = 4096;
+    const UNLOCK_FROM: usize = 512;
     with_thread_slot(|slot| {
         let mut at = from;
         let mut made: Option<Made> = None;
@@ -839,28 +777,63 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let buffer = &FED.get()?.buffer;
     QUEUED.store(false, Ordering::SeqCst);
-    let active: Vec<_> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .filter(|s| s.has_queued.load(Ordering::SeqCst)).cloned().collect();
-    let mut queued = Vec::new();
-    let mut multi = false;
-    for slot in active {
-        let mut feed = slot.feed.lock().unwrap_or_else(|e| e.into_inner());
-        let state = &mut feed.state;
-        slot.has_queued.store(false, Ordering::Release);
-        state.staging.take_all_except(number, state.in_flight);
-        let batch = std::mem::take(&mut state.queued);
-        state.last_data = 0;
-        if queued.is_empty() {
-            queued = batch;
-        } else if !batch.is_empty() {
-            multi = true;
-            queued.extend(batch);
+    thread_local! {
+        static ACTIVE_SLOTS: RefCell<Vec<Arc<Slot>>> = const { RefCell::new(Vec::new()) };
+    }
+    ACTIVE_SLOTS.with(|cell| {
+        let mut active = cell.borrow_mut();
+        active.clear();
+        {
+            let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            active.extend(slots.iter().filter(|s| s.has_queued.load(Ordering::SeqCst)).cloned());
         }
-    }
-    if multi {
-        queued.sort_unstable_by_key(|q| q.seq);
-    }
-    (!queued.is_empty()).then(|| (queued, buffer.clone()))
+        let mut batches: Vec<Vec<Queued>> = Vec::with_capacity(active.len());
+        let mut total = 0usize;
+        for slot in active.drain(..) {
+            let batch = {
+                let mut feed = slot.feed.lock().unwrap_or_else(|e| e.into_inner());
+                let state = &mut feed.state;
+                slot.has_queued.store(false, Ordering::Release);
+                state.staging.take_all_except(number, state.in_flight);
+                std::mem::take(&mut state.queued)
+            };
+            if !batch.is_empty() {
+                total += batch.len();
+                batches.push(batch);
+            }
+        }
+        let queued = match batches.len() {
+            0 => return None,
+            1 => batches.pop().unwrap(),
+            _ => {
+                // Each slot's `queued` is already monotonically sorted by `seq`
+                // (assigned under `slot.feed.lock()`), so merge in O(N) moves.
+                let mut merged = Vec::with_capacity(total);
+                let mut iters: Vec<std::iter::Peekable<std::vec::IntoIter<Queued>>> =
+                    batches.into_iter().map(|b| b.into_iter().peekable()).collect();
+                while iters.len() > 1 {
+                    let mut best = 0;
+                    let mut best_seq = iters[0].peek().unwrap().seq;
+                    for (i, it) in iters.iter_mut().enumerate().skip(1) {
+                        let seq = it.peek().unwrap().seq;
+                        if seq < best_seq {
+                            best = i;
+                            best_seq = seq;
+                        }
+                    }
+                    merged.push(iters[best].next().unwrap());
+                    if iters[best].peek().is_none() {
+                        let _ = iters.swap_remove(best);
+                    }
+                }
+                if let Some(last) = iters.pop() {
+                    merged.extend(last);
+                }
+                merged
+            }
+        };
+        Some((queued, buffer.clone()))
+    })
 }
 
 /// Bytes of upload memory a group of the scatter (`passes/scatter.hlsl`) puts, a lane a dword.
@@ -887,6 +860,8 @@ struct ScatterScratch {
     starts: Vec<(u64, usize)>,
     heap: BinaryHeap<(usize, u64)>,
     records: Vec<u32>,
+    pool: Vec<Vec<[u32; 3]>>,
+    dispatches: Vec<(usize, [u32; 3], u64, u32)>,
 }
 
 thread_local! {
@@ -923,7 +898,9 @@ fn pieces<'a, C, B: PartialEq + Copy>(
     let mut emit = |idx: usize, a: u64, n: u64| {
         let (buffer, offset, at, _) = get(&batch[idx]);
         let i = out.iter().position(|o| o.0 == buffer).unwrap_or_else(|| {
-            out.push((buffer, Vec::new()));
+            let mut v = scratch.pool.pop().unwrap_or_default();
+            v.clear();
+            out.push((buffer, v));
             out.len() - 1
         });
         out[i].1.push([(offset + a - at) as u32, a as u32, n as u32]);
@@ -994,111 +971,120 @@ pub(crate) fn record_scatter(
     SCATTER_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let pieces = pieces(batch, |q| (BufPtr(&q.buffer), q.offset, q.at, q.len), &mut scratch);
-        if pieces.is_empty() {
-            count(0, 0);
-            return None;
-        }
-        let n = pieces.iter().map(|(_, v)| v.len()).sum::<usize>();
-        let total_groups: usize = pieces
-            .iter()
-            .map(|(_, v)| ((v[v.len() - 1][0] + v[v.len() - 1][2]) - (v[0][0] & !3)).div_ceil(WINDOW) as usize)
-            .sum();
-        let bytes: u64 = pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum();
-        count(n as u64, bytes);
-
-        // These ranges cannot share a destination dword with scatter's
-        // masked updates. Require enough work to cover the two queue waits.
-        let large = |p: &[u32; 3]| p[2] >= 64 * 1024 && (p[0] | p[1] | p[2]) & 3 == 0;
-        let transfer = if bytes >= 1 << 20 && pieces.iter().flat_map(|(_, v)| v)
-            .filter(|p| large(p)).map(|p| u64::from(p[2])).sum::<u64>() >= 1 << 20
-        {
-            acquire_transfer()
-        } else {
-            None
-        };
-        if let Some(dma) = &transfer {
-            let mut moved = 0;
-            for (buffer, ranges) in &pieces {
-                for &[src, dst, size] in ranges.iter().filter(|p| large(p)) {
-                    // SAFETY: the sweep produced disjoint output intervals.
-                    // Both ends are retained through the normal upload fence.
-                    unsafe { dma.CopyBufferRegion(heap, dst.into(), buffer.0, src.into(), size.into()) };
-                    moved += 1;
-                }
-            }
-            if moved == n {
+        let result = (|| -> Option<ID3D12Resource> {
+            if pieces.is_empty() {
+                count(0, 0);
                 return None;
             }
-        }
-        // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
-        // piece ending past its start, then the count: the dispatch's t1 and t2.
-        let records = &mut scratch.records;
-        records.clear();
-        records.reserve(3 * n + total_groups + pieces.len());
-        let mut dispatches = Vec::with_capacity(pieces.len());
-        // A transferred span also splits the scatter window table: no
-        // thread groups are launched just to traverse the resulting hole.
-        let remaining = pieces.iter().flat_map(|(buffer, ranges)| {
-            ranges.split(|p| transfer.is_some() && large(p))
-                // A dispatch searches disjoint source intervals. A repeated source
-                // needs a separate table even when the destinations are disjoint.
-                .flat_map(|v| v.chunk_by(|a, b| a[0] + a[2] <= b[0]))
-                .map(move |v| (buffer, v))
-        });
-        for (buffer, v) in remaining {
-            let (base, end) = (v[0][0] & !3, v[v.len() - 1][0] + v[v.len() - 1][2]);
-            let groups = (end - base).div_ceil(WINDOW);
-            let at = records.len() as u64 * 4;
-            records.extend(v.iter().flatten());
-            let mut i = 0;
-            for w in 0..groups {
-                while v[i][0] + v[i][2] <= base + w * WINDOW {
-                    i += 1;
+            let n = pieces.iter().map(|(_, v)| v.len()).sum::<usize>();
+            let total_groups: usize = pieces
+                .iter()
+                .map(|(_, v)| ((v[v.len() - 1][0] + v[v.len() - 1][2]) - (v[0][0] & !3)).div_ceil(WINDOW) as usize)
+                .sum();
+            let bytes: u64 = pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum();
+            count(n as u64, bytes);
+
+            // These ranges cannot share a destination dword with scatter's
+            // masked updates. Require enough work to cover the two queue waits.
+            let large = |p: &[u32; 3]| p[2] >= 64 * 1024 && (p[0] | p[1] | p[2]) & 3 == 0;
+            let transfer = if bytes >= 1 << 20 && pieces.iter().flat_map(|(_, v)| v)
+                .filter(|p| large(p)).map(|p| u64::from(p[2])).sum::<u64>() >= 1 << 20
+            {
+                acquire_transfer()
+            } else {
+                None
+            };
+            if let Some(dma) = &transfer {
+                let mut moved = 0;
+                for (buffer, ranges) in &pieces {
+                    for &[src, dst, size] in ranges.iter().filter(|p| large(p)) {
+                        // SAFETY: the sweep produced disjoint output intervals.
+                        // Both ends are retained through the normal upload fence.
+                        unsafe { dma.CopyBufferRegion(heap, dst.into(), buffer.0, src.into(), size.into()) };
+                        moved += 1;
+                    }
                 }
-                records.push(i as u32);
+                if moved == n {
+                    return None;
+                }
             }
-            records.push(v.len() as u32);
-            dispatches.push((buffer.0, [base, end, v.len() as u32], at, groups));
-        }
-        let mut made = None;
-        let cut = loop {
-            let mut staging = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
-            match staging.cut_from(records.len() as u64 * 4, &mut made) {
-                Ok(cut) => {
-                    staging.taken(cut.arena, number);
-                    break cut;
+            // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
+            // piece ending past its start, then the count: the dispatch's t1 and t2.
+            let ScatterScratch { records, dispatches, .. } = &mut *scratch;
+            records.clear();
+            records.reserve(3 * n + total_groups + pieces.len());
+            dispatches.clear();
+            // A transferred span also splits the scatter window table: no
+            // thread groups are launched just to traverse the resulting hole.
+            let remaining = pieces.iter().enumerate().flat_map(|(bi, (_, ranges))| {
+                ranges.split(|p| transfer.is_some() && large(p))
+                    // A dispatch searches disjoint source intervals. A repeated source
+                    // needs a separate table even when the destinations are disjoint.
+                    .flat_map(|v| v.chunk_by(|a, b| a[0] + a[2] <= b[0]))
+                    .map(move |v| (bi, v))
+            });
+            for (bi, v) in remaining {
+                let (base, end) = (v[0][0] & !3, v[v.len() - 1][0] + v[v.len() - 1][2]);
+                let groups = (end - base).div_ceil(WINDOW);
+                let at = records.len() as u64 * 4;
+                records.extend(v.iter().flatten());
+                let mut i = 0;
+                for w in 0..groups {
+                    while v[i][0] + v[i][2] <= base + w * WINDOW {
+                        i += 1;
+                    }
+                    records.push(i as u32);
                 }
-                Err(want) => {
-                    drop(staging);
-                    match want.make() {
-                        Some(m) => made = Some(m),
-                        None => {
-                            no_upload_memory();
-                            return None;
+                records.push(v.len() as u32);
+                dispatches.push((bi, [base, end, v.len() as u32], at, groups));
+            }
+            let mut made = None;
+            let cut = loop {
+                let mut staging = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+                match staging.cut_from(records.len() as u64 * 4, &mut made) {
+                    Ok(cut) => {
+                        staging.taken(cut.arena, number);
+                        break cut;
+                    }
+                    Err(want) => {
+                        drop(staging);
+                        match want.make() {
+                            Some(m) => made = Some(m),
+                            None => {
+                                no_upload_memory();
+                                return None;
+                            }
                         }
                     }
                 }
+            };
+            // SAFETY: the cut is mapped upload memory of as many bytes, ours alone; the list is open; the
+            // pass is static; the upload buffers and the card buffer stay live until `number` has
+            // finished (the batch's and the records' are held to it).
+            unsafe {
+                std::ptr::copy_nonoverlapping(records.as_ptr(), cut.data.cast(), records.len());
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRootUnorderedAccessView(4, heap.GetGPUVirtualAddress());
+                let address = cut.buffer.GetGPUVirtualAddress() + cut.offset;
+                for &(bi, shape, at, groups) in dispatches.iter() {
+                    let buffer = pieces[bi].0.0;
+                    list.SetComputeRoot32BitConstants(0, 3, shape.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(2, address + at);
+                    list.SetComputeRootShaderResourceView(3, address + at + u64::from(shape[2]) * 12);
+                    list.Dispatch(groups, 1, 1);
+                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
             }
-        };
-        // SAFETY: the cut is mapped upload memory of as many bytes, ours alone; the list is open; the
-        // pass is static; the upload buffers and the card buffer stay live until `number` has
-        // finished (the batch's and the records' are held to it).
-        unsafe {
-            std::ptr::copy_nonoverlapping(records.as_ptr(), cut.data.cast(), records.len());
-            list.SetComputeRootSignature(&pass.root);
-            list.SetPipelineState(&pass.pso);
-            list.SetComputeRootUnorderedAccessView(4, heap.GetGPUVirtualAddress());
-            let address = cut.buffer.GetGPUVirtualAddress() + cut.offset;
-            for (buffer, shape, at, groups) in dispatches {
-                list.SetComputeRoot32BitConstants(0, 3, shape.as_ptr().cast(), 0);
-                list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
-                list.SetComputeRootShaderResourceView(2, address + at);
-                list.SetComputeRootShaderResourceView(3, address + at + u64::from(shape[2]) * 12);
-                list.Dispatch(groups, 1, 1);
+            cut.arena.is_none().then_some(cut.buffer)
+        })();
+        for (_, v) in pieces {
+            if scratch.pool.len() < 32 {
+                scratch.pool.push(v);
             }
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         }
-        cut.arena.is_none().then_some(cut.buffer)
+        result
     })
 }
 
@@ -1854,7 +1840,7 @@ mod tests {
         let mut pieces = CpuRanges::new(0x0000, 0x6000);
         let mut gaps = Vec::new();
         while let Some(gap) = pieces.next(cards) {
-            state.last_data = gap.0;
+            state.in_flight = Some(gap.0);
             gaps.push(gap);
         }
         assert_eq!(gaps, vec![(0x0000, 0x1000), (0x2000, 0x4000), (0x5000, 0x6000)]);

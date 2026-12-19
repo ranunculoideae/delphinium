@@ -327,7 +327,7 @@ pub struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
-    /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
+    /// Every UAV heap handle is rasterizer ordered (`NativeProgram::ordered_wait`).
     pub ordered_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
@@ -1065,7 +1065,7 @@ impl Shader {
         // forming the inverse square root residual in the Octa passes.
         // Trail readback sums four clamped samples with an exact 1/4
         // weight. Reassociation changes the result even without fusion.
-        if rules.occlusion_depth || rules.ray_prepass || rules.skin_roots || rules.particle_roots || rules.skin_frame.is_some() || rules.trail_readback || rules.alpha_blur || rules.star_hash || rules.spline_estimate || (rules.water_seed && super::lower::under_wine()) || rules.pre_skin_hit || (rules.interior_color && super::lower::under_wine()) || rules.ray_miss || rules.volumetric_miss || rules.octa_projection {
+        if rules.occlusion_depth || rules.ray_prepass.is_some() || rules.skin_roots || (rules.dynamic_particle || (rules.static_particle() && super::lower::under_wine())) || rules.skin_frame.is_some() || rules.trail_readback || rules.alpha_blur || rules.star_hash || rules.spline_estimate || (rules.water_seed.is_some() && super::lower::under_wine()) || rules.pre_skin_hit || (rules.interior_color && super::lower::under_wine()) || rules.ray_miss || rules.volumetric_miss || rules.octa_projection {
             // For pre-skin hits, keep the two fused subtractions forming
             // the third barycentric weight (1 - u/4095 - v/4095).
             let factor = rules.pre_skin_hit.then_some((-1.0f32 / 4095.0).to_bits());

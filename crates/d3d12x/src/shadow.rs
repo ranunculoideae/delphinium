@@ -1072,13 +1072,6 @@ pub(crate) fn wide(jobs: Vec<Job>) {
     });
 }
 
-/// [`wide`], for the host's own work on host copies (a submission's
-/// refreshes, the merge of what shaders wrote to card copies).
-#[allow(dead_code)]
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
-}
-
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -1859,6 +1852,11 @@ impl Shadow {
     }
 
     #[inline]
+    pub(crate) fn is_fed(&self) -> bool {
+        self.fed
+    }
+
+    #[inline]
     pub(crate) fn open_uploaded(&self) -> Option<&Arc<crate::bufobj::Object>> {
         self.uploaded.as_ref().filter(|o| o.lock_open())
     }
@@ -2168,11 +2166,6 @@ impl Shadow {
     /// class ([`Shadow::uploaded_copy`]).
     pub(crate) fn uploaded(&self) -> bool {
         self.uploaded.is_some()
-    }
-
-    /// Object whose open write locks must be observed when a list uses this copy.
-    pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
-        self.uploaded.as_ref()
     }
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
@@ -3458,24 +3451,24 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+/// `f` of a kept answer of the calling thread for `[address, end)`, if one
+/// exists; on miss with `prune`, drops any entries invalidated by [`OPENED`]
+/// in the same borrow.
+fn kept_or_prune<R>(address: u64, end: u64, prune: bool, f: impl FnOnce(&Kept) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
-    })
-}
-
-/// Kept answer plus its `[from, until)` and `end` validity span.
-fn kept_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        let mut stale = false;
+        for k in kept.iter() {
+            if k.opened != opened {
+                stale = true;
+            } else if k.from <= address && address < k.until && end <= k.end {
+                return Some(f(k));
+            }
+        }
+        if prune && stale {
+            kept.retain(|k| k.opened == opened);
+        }
+        None
     })
 }
 
@@ -3905,11 +3898,6 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, range: Option<(usize, usize)>
         return;
     };
     let mut made: Option<crate::staging::Made> = None;
-    let Some(piece) = cut_owned_piece(len, &mut made) else {
-        no_upload(shadow);
-        return;
-    };
-    drop(made);
     // The first upload at creation precedes publication of this shadow and
     // leaves no baseline. Later updates must queue in comparison order.
     let mut previous = shadow.previous.as_ref().map(|slot| slot.lock().unwrap());
@@ -3917,50 +3905,53 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, range: Option<(usize, usize)>
         let full = at == 0 && len == shadow.len && shadow.readback.is_none()
             && shadow.uploaded.as_ref().is_some_and(|o| o.in_class());
         if delta::Snapshot::prepare(slot, shadow.len as usize, full) {
-            thread_local! {
-                static TEMP: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
-            let range = TEMP.with_borrow_mut(|bytes| {
-                // Keep initialized scratch space across differently sized uploads.
-                // read_title overwrites the active prefix or we clear it on failure.
-                if bytes.len() < len as usize {
-                    bytes.resize(len as usize, 0);
-                }
-                let bytes = &mut bytes[..len as usize];
-                let snapshot = slot.as_mut().unwrap();
-                let src = src_addr as *const u8;
-                let mut skip = 0;
-                let copied = !cfg!(feature = "diagnostics") && crate::safecopy::with_readable(src, bytes.len(), || {
-                    let Some(prefix) = snapshot.read_suffix(bytes, |at, dst| {
-                        crate::safecopy::copy_known(src.wrapping_add(at), dst.as_mut_ptr(), dst.len())
-                    }) else {
-                        return false;
-                    };
-                    skip = prefix;
-                    true
-                });
-                if !copied && !crate::host::read_title(src, bytes) {
-                    bytes.fill(0);
-                }
-                let range = snapshot.update_suffix(skip, &bytes[..bytes.len() - skip]);
-                if !range.is_empty() {
-                    // SAFETY: the piece was cut for the entire upload. Its
-                    // mapped prefix and our private scratch do not overlap.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes[range.clone()].as_ptr(), piece.data, range.len());
-                    }
-                }
-                skip + range.start..skip + range.end
+            let snapshot = slot.as_mut().unwrap();
+            let src = src_addr as *const u8;
+            let len_usize = len as usize;
+            let mut dirty = 0..0;
+            let direct = !cfg!(feature = "diagnostics") && crate::safecopy::with_readable(src, len_usize, || {
+                // SAFETY: `with_readable` confirmed `[src, src + len_usize)` is readable title memory.
+                dirty = snapshot.update_direct(unsafe { std::slice::from_raw_parts(src, len_usize) });
+                true
             });
-            crate::bufobj::sent(crate::bufobj::Sent::Close, range.len());
-            if range.is_empty() {
-                discard_piece(piece);
-            } else {
-                push_owned_send(piece, shadow, range.start as u64, range.len() as u64);
+            if !direct {
+                thread_local! {
+                    static TEMP: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                dirty = TEMP.with_borrow_mut(|bytes| {
+                    if bytes.len() < len_usize {
+                        bytes.resize(len_usize, 0);
+                    }
+                    let buf = &mut bytes[..len_usize];
+                    if !crate::host::read_title(src, buf) {
+                        buf.fill(0);
+                    }
+                    snapshot.update_direct(buf)
+                });
             }
+            crate::bufobj::sent(crate::bufobj::Sent::Close, dirty.len());
+            if dirty.is_empty() {
+                return;
+            }
+            let Some(piece) = cut_owned_piece(dirty.len() as u64, &mut made) else {
+                no_upload(shadow);
+                return;
+            };
+            drop(made);
+            let changed = snapshot.slice(dirty.clone());
+            // SAFETY: `piece` was cut for `dirty.len()` bytes of mapped upload memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(changed.as_ptr(), piece.data, changed.len());
+            }
+            push_owned_send(piece, shadow, dirty.start as u64, dirty.len() as u64);
             return;
         }
     }
+    let Some(piece) = cut_owned_piece(len, &mut made) else {
+        no_upload(shadow);
+        return;
+    };
+    drop(made);
     fill_upload(&piece, shadow, why, src_addr, len);
     push_owned_send(piece, shadow, at, len);
 }
@@ -4114,17 +4105,11 @@ pub(crate) fn find_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    if let Some(hit) = kept_span(address, end) {
+    if let Some(hit) = kept_or_prune(address, end, true, |k| (Arc::clone(&k.copy), k.from, k.until, k.end)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(hit);
     }
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup_span(address, len, end)
 }
 
@@ -4145,19 +4130,11 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     }
     // The fed heap, asked about by the thread before, the table as it was
     // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    if let Some(copy) = kept_or_prune(address, end, true, |k| std::rc::Rc::clone(&k.copy)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4309,7 +4286,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
-    if kept(base, end, |_| ()).is_some() {
+    if kept_or_prune(base, end, false, |_| ()).is_some() {
         return width;
     }
     let map = buffers();

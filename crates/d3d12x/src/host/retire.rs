@@ -610,12 +610,13 @@ fn retire_inner<T>(
     object: T,
     push_pending: impl FnOnce(&mut SubmitWindow, u64, T),
     push_retired: impl FnOnce(u64, T) -> Option<T>,
+    drop_now: impl FnOnce(T),
 ) {
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        drop_now(object);
         return;
     }
     let started = {
@@ -630,12 +631,12 @@ fn retire_inner<T>(
     };
     if started <= FINISHED.load(Ordering::SeqCst) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        drop_now(object);
         return;
     }
     if let Some(object) = push_retired(started, object) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        drop_now(object);
     }
 }
 
@@ -656,19 +657,15 @@ pub(crate) fn retire<T: 'static>(object: T) {
                 None
             }
         },
+        drop,
     );
 }
 
-/// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
-/// never completion side effects such as `rt::Remake`.
+/// Async background reaper for release-only GPU objects (upload buffers,
+/// textures, shadow Arcs) whose `Drop` performs only COM `Release()` / memory
+/// free — never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `delphinium-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` (when already non-empty)
-/// drop inline instead.
-static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retire_inner(
@@ -685,29 +682,19 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
                 None
             }
         },
+        |object| reap_now(bytes, object),
     );
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
-        OnceLock::new();
+fn reaper_tx() -> Option<&'static std::sync::mpsc::Sender<Vec<ReleaseEntry>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<Vec<ReleaseEntry>>>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(256);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<ReleaseEntry>>();
         std::thread::Builder::new()
             .name("delphinium-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                while let Ok((bytes, batch)) = rx.recv() {
+                while let Ok(batch) = rx.recv() {
                     drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
                 }
             })
             .ok()
@@ -716,44 +703,18 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     .as_ref()
 }
 
-/// Sends `batch` to `delphinium-reaper` when within `REAPER_BYTE_BUDGET`
-/// (always for unbudgeted `bytes == 0`), returning `Err(batch)` to drop inline
-/// otherwise.
-fn send_to_reaper(bytes: usize, batch: Vec<ReleaseEntry>) -> Result<(), Vec<ReleaseEntry>> {
-    if bytes > REAPER_BYTE_BUDGET {
-        return Err(batch);
+/// Sends `batch` to `delphinium-reaper` asynchronously (never blocks or drops
+/// inline unless the reaper thread failed to spawn).
+fn send_to_reaper(batch: Vec<ReleaseEntry>) {
+    if let Some(tx) = reaper_tx() {
+        let _ = tx.send(batch);
     }
-    let Some(tx) = reaper_tx() else {
-        return Err(batch);
-    };
-    let prev = if bytes == 0 {
-        0
-    } else {
-        REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed)
-    };
-    if bytes == 0 || prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-        match tx.try_send((bytes, batch)) {
-            Ok(()) => return Ok(()),
-            Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) => {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                return Err(batch);
-            }
-        }
-    }
-    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-    Err(batch)
 }
 
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `delphinium-reaper` worker when
-/// within `REAPER_BYTE_BUDGET` (or idle), falling back to inline drop otherwise.
+/// resources) is always handed asynchronously to `delphinium-reaper`.
 pub(super) fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -772,28 +733,14 @@ pub(super) fn bury(finished: u64) {
         }
         done
     };
-    if release_done.is_empty() {
-        return;
-    }
-    let batch_bytes = release_done
-        .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if let Err(release_done) = send_to_reaper(batch_bytes, release_done) {
-        // Budgeted upload bytes exceeded REAPER_BYTE_BUDGET: still offload
-        // unbudgeted COM drops so `relay_worker` never stalls in `DestroyAllocation2`.
-        let (unbudgeted, budgeted): (Vec<_>, Vec<_>) =
-            release_done.into_iter().partition(|(_, b, _)| *b == 0);
-        if !unbudgeted.is_empty() {
-            let _ = send_to_reaper(0, unbudgeted);
-        }
-        drop(budgeted);
+    if !release_done.is_empty() {
+        send_to_reaper(release_done);
     }
 }
 
-/// Immediately offloads an already-settled release-only object to `delphinium-reaper`
-/// when the reaper has capacity (or is idle), falling back to an inline drop.
+/// Immediately offloads an already-settled release-only object to `delphinium-reaper`.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    let _ = send_to_reaper(bytes, vec![(0, bytes, Box::new(object))]);
+    send_to_reaper(vec![(0, bytes, Box::new(object))]);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1894,9 +1841,8 @@ mod execute_own_retirement_tests {
             }
         }
 
-        // Queue an oversized upload batch (> REAPER_BYTE_BUDGET) alongside 24
-        // slow unbudgeted texture drops (24 * 3 ms = 72 ms total).
-        retire_release(REAPER_BYTE_BUDGET + (16 << 20), FlagOnDrop(Arc::clone(&upload_dropped)));
+        // Queue a large upload batch alongside 24 slow texture drops (24 * 3 ms = 72 ms total).
+        retire_release(512 << 20, FlagOnDrop(Arc::clone(&upload_dropped)));
         for _ in 0..24 {
             retire_release(
                 0,
@@ -1912,17 +1858,15 @@ mod execute_own_retirement_tests {
         bury(500);
         let bury_elapsed = t0.elapsed();
 
-        // Budgeted upload item drops inline to enforce upload memory backpressure,
-        // while `bury()` returns immediately without stalling on the 72 ms texture burst.
-        assert!(upload_dropped.load(Ordering::SeqCst));
+        // All release-only drops are offloaded to `delphinium-reaper` without stalling `bury()`.
         assert!(
             bury_elapsed < Duration::from_millis(25),
-            "bury() stalled {bury_elapsed:?} instead of offloading unbudgeted texture drops"
+            "bury() stalled {bury_elapsed:?} instead of offloading drops to reaper"
         );
 
         let deadline = Instant::now() + Duration::from_secs(3);
-        while dropped_total.load(Ordering::SeqCst) < 24 {
-            assert!(Instant::now() < deadline, "reaper did not drain texture drops in time");
+        while !upload_dropped.load(Ordering::SeqCst) || dropped_total.load(Ordering::SeqCst) < 24 {
+            assert!(Instant::now() < deadline, "reaper did not drain drops in time");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(dropped_on_reaper.load(Ordering::SeqCst), 24);

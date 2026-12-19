@@ -429,11 +429,7 @@ void comp_main()
                         RayDesc _6ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
                         _1363.TraceRayInline(_40, 21u, 64u, _6ident);
-                        bool _1366;
-                        do
-                        {
-                            _1366 = _1363.Proceed();
-                        } while (_1366);
+                        _1363.Proceed();
                         uint _1367 = _1363.CommittedStatus();
                         _1369 = _1367 == 1u;
                     }
@@ -482,11 +478,7 @@ void comp_main()
                             RayDesc _7ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
                             // Site 1 (console entry 0x6c0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
                             _1212.TraceRayInline(_39, 5u, 128u, _7ident);
-                            bool _1217;
-                            do
-                            {
-                                _1217 = _1212.Proceed();
-                            } while (_1217);
+                            _1212.Proceed();
                             uint _1218 = _1212.CommittedStatus();
                             _1220 = _1218 == 1u;
                         }
@@ -532,11 +524,7 @@ void comp_main()
                                 RayDesc _8ident = {float3(_872, _875, _876), _1144, float3(_1173, _1174, _1175), _1145};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
                                 _1260.TraceRayInline(_40, 21u, 64u, _8ident);
-                                bool _1264;
-                                do
-                                {
-                                    _1264 = _1260.Proceed();
-                                } while (_1264);
+                                _1260.Proceed();
                                 uint _1265 = _1260.CommittedStatus();
                                 _1267 = _1265 == 1u;
                             }

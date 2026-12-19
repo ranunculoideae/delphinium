@@ -509,9 +509,7 @@ void comp_main()
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                             RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
                             rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
-                            while (rq1.Proceed())
-                            {
-                            }
+                            rq1.Proceed();
                             rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                             rq1_t = rq1.CommittedRayT();
                         }

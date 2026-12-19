@@ -6,7 +6,7 @@
 //! ```text
 //! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
-//!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
+//!     Proceed(q)               (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
 //!     t = CommittedRayT(q)    (when an output gives it)
 //! else: a miss
@@ -119,8 +119,7 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
-        let (trace, walk, done, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -131,24 +130,24 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
-        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        // Sites without a candidate body force opaque triangles in derive.rs.
+        // With procedural primitives skipped, one Proceed completes traversal.
+        debug_assert!(site.body.is_none() && site.flags & sites::FORCE_OPAQUE != 0);
+        self.s.op(trace, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        let status = self.s.op(trace, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
-        let hit = self.s.m.cmp(done, pred::EQ, status, one);
+        let hit = self.s.m.cmp(trace, pred::EQ, status, one);
         // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        let t = site.needs_t().then(|| self.s.op(trace, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        self.s.m.set_phi(phi, vec![(hit, trace), (fls, c)]);
         let mut values = vec![(phi, fls)];
         if let Some(t) = t {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            self.s.m.set_phi(phi_t, vec![(t, trace), (no_t, c)]);
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);

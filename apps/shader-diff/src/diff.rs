@@ -3440,10 +3440,10 @@ enum InstanceBatch { Standard, Inverse, Slod }
 enum GraphOp { Product, Vector, Broadcast }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ProbePass { Verify, Bins { hits: usize }, Activate, Change, Depth }
+enum ProbePass { Verify, Bins { hits: usize }, Schedule, Activate, Change, Depth }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BufferCase { DepthPyramid { init: bool }, Surface, GeometryImage, WaterGenerate, ParticleCollision, HairVisibility, MeshletBatch, AeroWake, WaterEmit, Vegetation { obb: bool }, Underwater { meshlets: bool }, WaterJobs(WaterJob), HairResolve, CascadeTile { inputs: [u32; 4] }, EntityEdge, HdrLuminance, DecodePatches, FarScatter, RiverPatches { lanes: u32 }, WindBoundary { cell: bool }, Autofocus, VehicleLights { occlusion: bool }, GuidePose { slot: u8 }, Scope { chroma: bool, waveform: bool }, Blendshapes, FlareBins, RemoveTrail, WeatherTiles, TrailIndices, FacingCounts { bounded: bool }, FoamArgs, ShallowWater { output: usize, params: usize }, FireVolumes, FireReduce { reverse: bool }, FreeRequests, Defrag { trail: bool }, Compact { counter: usize, reverse: bool }, VertexMoves, ScatterMips { prefilter: bool }, ShadowMask { packed: bool }, ShadowGenerate { hair: bool }, ShadowLists { rt: bool }, DofBoundary, LightAtlas { trail: bool }, DecalTile { resolve: bool }, ShadowDenoise { packed: bool }, Luminance { weighted: bool }, HistogramMean { weighted: bool }, DecalHit, Probe(ProbePass), WaterTile { slot: u8, params: usize }, Matrix(GraphOp), Instances(InstanceBatch), SparseClear, SparseDecode, SparseEncode, ParticleTriangle { count_only: bool }, Allocation, MeshletCount, Relocate { constants: usize }, Terrain { mesh: usize, params: usize, counter: usize } }
+enum BufferCase { DepthPyramid { init: bool }, Surface, GeometryImage, WaterGenerate, ParticleCollision, HairVisibility, MeshletBatch, AeroWake, WaterEmit, Vegetation { obb: bool }, Underwater { meshlets: bool }, WaterJobs(WaterJob), HairResolve, CascadeTile { inputs: [u32; 4] }, EntityEdge, HdrLuminance, DecodePatches, FarScatter, RiverPatches { lanes: u32 }, WindBoundary { cell: bool }, Autofocus, VehicleLights { occlusion: bool }, GuidePose { slot: u8 }, Scope { chroma: bool, waveform: bool }, Blendshapes, FlareBins, RemoveTrail, WeatherTiles, TrailIndices, FacingCounts { bounded: bool }, FoamArgs, WaterDownscale, ShallowWater { output: usize, params: usize }, FireVolumes, FireReduce { reverse: bool }, FreeRequests, Defrag { trail: bool }, Compact { counter: usize, reverse: bool }, VertexMoves, ScatterMips { prefilter: bool }, ShadowMask { packed: bool }, ShadowGenerate { hair: bool }, ShadowLists { rt: bool }, DofBoundary, LightAtlas { trail: bool }, DecalTile { resolve: bool }, ShadowDenoise { packed: bool }, Luminance { weighted: bool }, HistogramMean { weighted: bool }, DecalHit, Probe(ProbePass), WaterTile { slot: u8, params: usize }, Matrix(GraphOp), Instances(InstanceBatch), SparseClear, SparseDecode, SparseEncode, ParticleTriangle { count_only: bool }, Allocation, MeshletCount, Relocate { constants: usize }, Terrain { mesh: usize, params: usize, counter: usize } }
 
 // MSTS terrain and cascade variants. The descriptor indices vary with
 // the material, even though the meshlet header layout stays the same.
@@ -3483,6 +3483,29 @@ fn terrain_case(code: &[u8]) -> Option<BufferCase> {
 // random seeds.
 fn bounded_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
     let in_table = |slot, entry, kind, uav| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav });
+    // The downscaler reads two 4x4 neighborhoods, RGBA from the current
+    // simulation and RGB from the previous one. Ignore the NSA address bit.
+    if shape.entries.len() == 6 && shape.draw.is_none()
+        && (3..6).all(|i| in_table(0, i, Kind::Constants, false))
+        && [(0, 4), (1, 3), (2, 1)].into_iter().all(|(entry, channels)| {
+            shape.entries.iter().any(|e| e.place == (Place::Table { slot: 0, entry })
+                && e.uav == (entry == 2)
+                && matches!(e.kind, Kind::Image(u) if u.dim == 1 && u.floats && u.channels == channels))
+        })
+    {
+        let mut loads = [0, 0];
+        for bytes in code.chunks_exact(4) {
+            match u32::from_le_bytes(bytes.try_into().unwrap()) & !2 {
+                0xf0001f08 => loads[0] += 1,
+                0xf0001708 => loads[1] += 1,
+                _ => {}
+            }
+        }
+        if loads == [16, 16] { return Some(BufferCase::WaterDownscale); }
+    }
+    if let Some(job) = WaterJob::detect(code, shape) {
+        return Some(BufferCase::WaterJobs(job));
+    }
     match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
         0x86d021ca03fef9cc | 0xfd35281603fea19e if in_table(1, 1, Kind::Structured(164), false)
             && in_table(1, 3, Kind::Structured(1420), false) && in_table(1, 4, Kind::Structured(4), true) =>
@@ -3504,20 +3527,6 @@ fn bounded_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
             if shape.draw.is_none() && in_table(0, 0, Kind::Typed(22), false) && in_table(0, 1, Kind::Structured(288), false)
                 && in_table(0, 2, Kind::Structured(16), false) && in_table(0, 4, Kind::Typed(77), true)
                 && in_table(0, 5, Kind::Raw, true) && in_table(0, 6, Kind::Constants, false) => Some(BufferCase::MeshletBatch),
-        0xf627cb2403fead8e | 0xd771fa3203ffd9b5
-            if shape.draw.is_none() && in_table(0, 5, Kind::Raw, true) && in_table(0, 6, Kind::Structured(8), true)
-            && [9, 10, 12].iter().all(|&i| in_table(0, i, Kind::Constants, false)) =>
-            Some(BufferCase::WaterJobs(WaterJob::Glue)),
-        tag @ (0xc70a764203ff77c8 | 0xeb021ad703febdcc | 0x77ca2e5103fe0b8e)
-            if shape.draw.is_none() && in_table(0, 146, Kind::Constants, false)
-            && (11..=14).all(|i| in_table(1, i, Kind::Constants, false)) => {
-            let job = match tag {
-                0xc70a764203ff77c8 => WaterJob::Primary,
-                0xeb021ad703febdcc => WaterJob::Secondary,
-                _ => WaterJob::Finest,
-            };
-            in_table(1, job.header() as _, Kind::Raw, true).then_some(BufferCase::WaterJobs(job))
-        }
         0x71dca0b203feddf2
             if shape.draw.is_none() && in_table(1, 1, Kind::Structured(16), true) && in_table(1, 2, Kind::Structured(48), true)
                 && in_table(1, 3, Kind::Structured(48), true) && in_table(1, 4, Kind::Constants, false)
@@ -3581,6 +3590,21 @@ fn bounded_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
     }
 }
 
+// One lane reserves a range with atomic_add, minimizes the first
+// index with the returned base, then adds the length at byte four.
+fn range_append(code: &[u8]) -> bool {
+    let words = code.as_chunks::<4>().0;
+    let mut ops = words.windows(2).filter_map(|pair| {
+        let op = u32::from_le_bytes(pair[0]);
+        matches!(op, 0xe0c84000 | 0xe0d82000 | 0xe0c82004)
+            .then_some((op, u32::from_le_bytes(pair[1])))
+    });
+    let Some((0xe0c84000, base)) = ops.next() else { return false };
+    let Some((0xe0d82000, first)) = ops.next() else { return false };
+    let Some((0xe0c82004, count)) = ops.next() else { return false };
+    base & 0xff00 == first & 0xff00 && first & 0xff1f00ff == count & 0xff1f00ff
+}
+
 fn buffer_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
     if shape.draw.is_some() { return None; }
     let in_table = |slot, entry, kind, uav| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav });
@@ -3605,10 +3629,9 @@ fn buffer_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
                 && (2..=4).all(|entry| shape.entries.iter().any(|e| e.place == Place::Table { slot: 0, entry }
                     && e.uav == (entry == 4) && matches!(e.kind, Kind::Image(u) if u.dim == 1))) =>
             Some(BufferCase::GeometryImage),
-        0xe66aa6e203fe3160
-            if in_table(1, 0, Kind::Structured(16), false) && in_table(1, 1, Kind::Structured(48), true)
+        _ if in_table(1, 0, Kind::Structured(16), false) && in_table(1, 1, Kind::Structured(48), true)
                 && in_table(1, 2, Kind::Structured(8), true) && in_table(1, 3, Kind::Structured(4), true)
-                && in_table(1, 4, Kind::Constants, false) => Some(BufferCase::WaterGenerate),
+                && in_table(1, 4, Kind::Constants, false) && range_append(code) => Some(BufferCase::WaterGenerate),
         0x2d66361e03ff1331
             if in_table(1, 0, Kind::Structured(12), false) && in_table(1, 1, Kind::Typed(22), false)
                 && in_table(1, 2, Kind::Structured(288), false) && in_table(1, 3, Kind::Structured(12), false)
@@ -3626,12 +3649,11 @@ fn buffer_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
                 && in_table(1, 1, Kind::Structured(796), false)
                 && shape.entries.iter().any(|e| e.place == Place::Table { slot: 1, entry: 2 } && e.uav && matches!(e.kind, Kind::Image(_))) =>
             Some(BufferCase::AeroWake),
-        0xf236748003fee96c | 0xeb4d9bdf03ffe128
-            if has(55, Kind::Structured(2048), false) && has(194, Kind::Constants, false)
+        _ if has(55, Kind::Structured(2048), false) && has(194, Kind::Constants, false)
                 && has(196, Kind::Constants, false) && in_table(1, 0, Kind::Structured(1420), false)
                 && in_table(1, 4, Kind::Structured(48), true) && in_table(1, 5, Kind::Structured(8), true)
                 && in_table(1, 6, Kind::Structured(4), true) && in_table(1, 7, Kind::Constants, false)
-                && in_table(1, 8, Kind::Constants, false) => Some(BufferCase::WaterEmit),
+                && in_table(1, 8, Kind::Constants, false) && range_append(code) => Some(BufferCase::WaterEmit),
         tag @ (0x654a0b5503fed316 | 0x48b5dde903fe1b28)
             if has(2, Kind::Structured(48), true) && has(3, Kind::Structured(8), true)
                 && has(4, Kind::Structured(4), true) && has(5, Kind::Constants, false) => {
@@ -3800,6 +3822,10 @@ fn buffer_case(code: &[u8], shape: &Shape) -> Option<BufferCase> {
             && in_table(1, 6, Kind::Structured(4), true) => Some(BufferCase::Probe(ProbePass::Bins { hits: 2 })),
         0x8788cd3903fe2f43 if in_table(1, 1, Kind::Typed(22), false) && in_table(1, 6, Kind::Structured(4), true) =>
             Some(BufferCase::Probe(ProbePass::Bins { hits: 1 })),
+        0x6898a3eb03ffb176 if in_table(1, 0, Kind::Typed(22), false)
+            && [1, 4, 5, 6, 8].into_iter().all(|i| in_table(1, i, Kind::Typed(77), true))
+            && in_table(1, 7, Kind::Typed(22), true) && in_table(1, 9, Kind::Constants, false) =>
+            Some(BufferCase::Probe(ProbePass::Schedule)),
         0xea73edc303ff0db9 if has(9, Kind::Structured(28), false) && in_table(1, 0, Kind::Typed(77), true) =>
             Some(BufferCase::Probe(ProbePass::Activate)),
         0x2b547a9a03ffbb41 if in_table(1, 1, Kind::Typed(22), false) && in_table(1, 4, Kind::Constants, false) =>
@@ -4017,9 +4043,9 @@ pub fn particle_triangle(w: &mut World, count_only: bool, seed: u32) -> Option<(
 
 // The seed is a u32 at byte 32 of each particle. Small integers
 // compare as nearly identical subnormals under float tolerance.
-fn water_seed_words(w: &World) -> Option<impl Iterator<Item = (usize, usize)>> {
+fn water_seed_words(w: &World, entry: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
     let table = w.tables.iter().find(|t| t.slot == 1)?;
-    let view = w.views.get((*table.entries.get(1)?)?)?;
+    let view = w.views.get((*table.entries.get(entry)?)?)?;
     if !view.uav || view.kind != Kind::Structured(48) {
         return None;
     }
@@ -4506,19 +4532,180 @@ fn dof_boundary(w: &mut World, seed: u32) -> Option<()> {
     Some(())
 }
 
+// Water clipping quantizes coordinates at 24 bits and permutes the
+// bytes into two dwords. Neither the vertex pairs nor their raw list
+// counters can be compared as floats, even when their bits look finite.
+fn packed_water_records(code: &[u8]) -> bool {
+    let words = code.as_chunks::<4>().0;
+    words.contains(&0x4b7ff2e4u32.to_le_bytes()) && words.contains(&0x07020100u32.to_le_bytes())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaterJob { Glue, Primary, Secondary, Finest }
+enum WaterJob { RootClip, Clip, Glue, PrimaryDispatch, Primary, Secondary { header: usize }, Finest }
 
 impl WaterJob {
-    fn header(self) -> usize {
-        match self {
-            Self::Glue => 5,
-            Self::Primary => 6,
-            Self::Secondary | Self::Finest => 7,
+    fn detect(code: &[u8], shape: &Shape) -> Option<Self> {
+        if shape.draw.is_some() { return None; }
+        let has = |slot, entry, kind, uav| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav });
+        let glue = has(0, 5, Kind::Raw, true) && has(0, 6, Kind::Structured(8), true)
+            && [9, 10, 12].into_iter().all(|i| has(0, i, Kind::Constants, false));
+        let header = |entry| has(1, entry, Kind::Raw, true);
+        let config = |first| (first..first + 4).all(|i| has(1, i, Kind::Constants, false));
+        let root = header(5) && [7, 8, 10].into_iter().all(|i| has(1, i, Kind::Constants, false)) && has(1, 6, Kind::Structured(8), true)
+            && has(0, 146, Kind::Constants, false);
+        let clip = has(0, 3, Kind::Raw, true) && has(0, 4, Kind::Structured(8), true)
+            && (7..=9).all(|i| has(0, i, Kind::Constants, false));
+        let primary = header(6) && config(10);
+        if !root && !clip && !glue && !((header(6) || header(7)) && has(0, 146, Kind::Constants, false)
+            && (primary || config(11))) { return None; }
+
+        // Two ds_write2 instructions transpose each uint4 into four LDS
+        // columns of 19 words. The first ds_read selects the job count
+        // in column one, at row 15 (clip), 16 (glue), 17 (secondary), or 18 (scan).
+        let words = code.as_chunks::<4>().0;
+        let start = words.windows(4).position(|w| {
+            u32::from_le_bytes(w[0]) == 0xd8383926 && u32::from_le_bytes(w[2]) == 0xd8381300
+                && w[1][0] == w[3][0]
+        })?;
+        if root && words[start + 4..].iter().take(32).any(|w| u32::from_le_bytes(*w) == 0xd8340130) {
+            return Some(Self::RootClip);
+        }
+        // The primary dispatch clears rows 15 and 16 of the two
+        // output columns. Its input count comes from a constant buffer.
+        if primary && !glue && words[start + 4..].iter().take(32)
+            .map(|w| u32::from_le_bytes(*w)).filter(|w| w >> 16 == 0xd838)
+            .take(2).eq([0xd8384835, 0xd8384936]) {
+            return Some(Self::PrimaryDispatch);
+        }
+        let count = words[start + 4..].iter().map(|w| u32::from_le_bytes(*w))
+            .find(|w| w >> 16 == 0xd8d8)?;
+        match count & 0xffff {
+            212 if clip => Some(Self::Clip),
+            216 if glue => Some(Self::Glue),
+            220 if !glue => [6, 7].into_iter().find(|&i| header(i)).map(|i| Self::Secondary { header: i as usize }),
+            224 if !glue && header(6) => Some(Self::Primary),
+            224 if !glue && header(7) => Some(Self::Finest),
+            _ => None,
         }
     }
 
+    fn header(self) -> usize {
+        match self {
+            Self::Clip => 3,
+            Self::RootClip | Self::Glue => 5,
+            Self::PrimaryDispatch | Self::Primary => 6,
+            Self::Secondary { header } => header,
+            Self::Finest => 7,
+        }
+    }
+
+    fn image(b: &mut Buffer, width: usize, height: usize, format: u16, stride: usize) -> Option<()> {
+        let im = b.image.as_mut()?;
+        im.width = width as u32;
+        im.height = height as u32;
+        im.last_level = 0;
+        im.max_mip = 0;
+        im.format = format;
+        im.dst_sel = [4, 5, 6, 7];
+        b.bytes = Arc::new(vec![0; width * height * stride]);
+        b.label = format!("water job image (format {format}, {width}x{height})");
+        Some(())
+    }
+
+    fn vertices(b: &mut Buffer, count: usize, corners: usize) -> Option<()> {
+        Self::image(b, 3 * count * corners, 1, 22, 4)?;
+        let mut out = Arc::make_mut(&mut b.bytes).chunks_exact_mut(4);
+        for i in 0..count {
+            let x = (i as f32 - 1.5) * 0.375;
+            for (dx, y) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].into_iter().take(corners) {
+                let side = if corners == 3 { 1.0 } else { 0.7 + 0.2 * i as f32 };
+                for value in [x + dx * side, y * side, 0.0] {
+                    out.next()?.copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        Some(())
+    }
+
+    // The root pass reads polygons directly, the later pass dequeues
+    // eight texels per job. Each input vertex spans three scalar texels.
+    fn clip(self, w: &mut World, seed: u32) -> Option<()> {
+        let root = self == Self::RootClip;
+        let table = w.tables.iter().find(|t| t.slot == u8::from(root))?;
+        let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+        let put = |b: &mut Buffer, i: usize, x: u32| {
+            Arc::make_mut(&mut b.bytes).get_mut(i*4..i*4+4)?.copy_from_slice(&x.to_le_bytes());
+            Some(())
+        };
+        let base = at(if root { 10 } else { 9 })?;
+        let header = at(self.header())?;
+        let config = at(7)?;
+        let inputs = at(8)?;
+        let triangle = (if seed == 0 { w.seed } else { seed as u64 }) & 1 != 0;
+        let corners = if triangle { 3 } else { 4 };
+        let count = if seed == 0 { 1 + (w.seed as usize / 2) % 4 } else { seed as usize };
+        let groups = if seed == 0 { w.groups[0] as usize } else { 1 };
+        w.groups = [groups as u32, 1, 1];
+        let capacity = w.buffers[header].bytes.len() / 304;
+        let old = u32::from_le_bytes(w.buffers[base].bytes.get(12..16)?.try_into().ok()?) as usize;
+        let first = if seed == 0 && old <= capacity.checked_sub(groups)? { old } else { 0 };
+        put(&mut w.buffers[base], 3, first as u32)?;
+        let end = first + groups;
+        // The root pass binds quads before triangles, the queue pass binds them after.
+        let points = at(if root { 1 + usize::from(triangle) } else if triangle { 1 } else { 2 })?;
+        Self::vertices(&mut w.buffers[points], count, corners)?;
+        if triangle {
+            // Two three-component projections relative to the first vertex.
+            let basis = &mut w.buffers[at(0)?];
+            Self::image(basis, 6 * count, 1, 22, 4)?;
+            for i in 0..count {
+                for (j, x) in [1f32, -1., 0., 0., 1., 0.].into_iter().enumerate() {
+                    put(basis, i * 6 + j, x.to_bits())?;
+                }
+            }
+        }
+        if root {
+            let constants = w.tables.iter().find(|t| t.slot == 0)?;
+            let tree = w.views.get((*constants.entries.get(146)?)?)?.buffer;
+            put(&mut w.buffers[tree], 0x358 / 4, 0)?;
+            for (i, x) in [-1f32, 1., -1., 1.].into_iter().enumerate() {
+                put(&mut w.buffers[tree], 4+i, x.to_bits())?;
+            }
+            if let Some(index) = at(9) {
+                for (i, x) in [0f32, 0., 1.].into_iter().enumerate() {
+                    put(&mut w.buffers[index], i, x.to_bits())?;
+                }
+            }
+        } else {
+            let queue = at(6)?;
+            let width = (8 * end * count).min(256);
+            Self::image(&mut w.buffers[queue], width, (end * count).div_ceil(32), 20, 4)?;
+            Self::image(&mut w.buffers[at(5)?], end * 256, 8, 77, 16)?;
+            put(&mut w.buffers[config], 61, 0)?;
+            put(&mut w.buffers[config], 62, count as u32)?;
+            for i in 0..end * count {
+                put(&mut w.buffers[queue], i * 8, (i % count) as u32)?;
+                put(&mut w.buffers[queue], i * 8 + 3, if triangle { 0 } else { 2 })?;
+            }
+        }
+        for r in first..end {
+            Arc::make_mut(&mut w.buffers[header].bytes).get_mut(r*304..(r+1)*304)?.fill(0);
+            put(&mut w.buffers[inputs], r*4, u32::from(triangle))?;
+            if root {
+                put(&mut w.buffers[inputs], r*4+1, 0)?;
+                put(&mut w.buffers[inputs], r*4+2, count as u32)?;
+            } else {
+                put(&mut w.buffers[header], r*76+61, count as u32)?;
+            }
+        }
+        Some(())
+    }
+
     fn place(self, w: &mut World, seed: u32) -> Option<()> {
+        if matches!(self, Self::Clip | Self::RootClip) { return self.clip(w, seed); }
+        // Four consecutive constant buffers follow the images. The
+        // primary dispatch has one fewer image before them.
+        let config = if self == Self::PrimaryDispatch { 10 } else { 11 };
         let at = |slot, entry: usize| {
             let table = w.tables.iter().find(|t| t.slot == slot)?;
             Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
@@ -4527,26 +4714,39 @@ impl WaterJob {
             Arc::make_mut(&mut b.bytes).get_mut(byte..byte+4)?.copy_from_slice(&value.to_le_bytes());
             Some(())
         };
+        let secondary = matches!(self, Self::Secondary { .. });
+        let mut records = 1;
         if seed == 0 {
-            // Use up to one group for glue and four secondary jobs,
-            // as in the directed secondary tests.
-            // A float bit pattern interpreted as a count can otherwise
-            // keep a group looping for millions of rounds.
-            if matches!(self, Self::Glue | Self::Secondary) {
-                let (slot, params, count, limit) = match self {
-                    Self::Glue => (0, 12, 65, 256),
-                    _ => (1, 14, 69, 4),
-                };
-                let base = &w.buffers[at(slot, params)?].bytes;
-                let first = u32::from_le_bytes(base.get(12..16)?.try_into().ok()?);
-                let buffer = &mut w.buffers[at(slot, self.header())?];
-                let bytes = Arc::make_mut(&mut buffer.bytes);
+            if self == Self::Glue || secondary || self == Self::PrimaryDispatch {
+                let (slot, params, count, limit) = if self == Self::Glue { (0, 12, 65, 256) } else { (1, config + 3, 69, 4) };
+                let base = at(slot, params)?;
+                let header = at(slot, self.header())?;
+                let mut first = u32::from_le_bytes(w.buffers[base].bytes.get(12..16)?.try_into().ok()?);
+                if self != Self::Glue {
+                    // Keep the starting record when the whole dispatch fits.
+                    let capacity = w.buffers[header].bytes.len() / (76 * 4);
+                    let groups = w.groups[0] as usize;
+                    if first as usize > capacity.checked_sub(groups)? {
+                        first = 0;
+                        put(&mut w.buffers[base], 12, first)?;
+                    }
+                    records = first as usize + groups;
+                }
+                let bytes = Arc::make_mut(&mut w.buffers[header].bytes);
                 for group in 0..w.groups[0] {
                     let record = first.wrapping_add(group) as usize;
+                    if self == Self::PrimaryDispatch {
+                        bytes.get_mut(record * 304..record * 304 + 304)?.fill(0);
+                        continue;
+                    }
                     let byte = (record * 76 + count) * 4;
                     if let Some(field) = bytes.get_mut(byte..byte+4) {
                         let n = u32::from_le_bytes(field[..].try_into().ok()?);
                         field.copy_from_slice(&n.min(limit).to_le_bytes());
+                    }
+                    if secondary {
+                        // Start each output list empty. Preserve the input job count.
+                        bytes.get_mut(record * 304..record * 304 + 69 * 4)?.fill(0);
                     }
                 }
                 if self == Self::Glue { return Some(()); }
@@ -4559,47 +4759,108 @@ impl WaterJob {
                 put(b, i * 128 + 4, next)?;
                 put(b, i * 128 + 8, next)?;
             }
-            return put(&mut w.buffers[at(1, 13)?], 0, 0);
-        }
-        // One group reads a 76-word job header in 19 four-word loads.
-        // Its four columns occupy separate arrays in shared memory.
-        w.groups = [1; 3];
-        if self == Self::Glue {
-            for entry in [self.header(), 6, 8, 9, 10, 12] {
-                Arc::make_mut(&mut w.buffers[at(0, entry)?].bytes).fill(0);
+            put(&mut w.buffers[at(1, config + 2)?], 0, 0)?;
+            if !secondary && self != Self::PrimaryDispatch { return Some(()); }
+            // Four jobs per header. An arbitrary base/stride can put all
+            // four texels outside the queue, making the tile divisor zero.
+            put(&mut w.buffers[at(1, config)?], 0x114, 0)?;
+            put(&mut w.buffers[at(1, config)?], 0x118, 4)?;
+            let selectors = Arc::make_mut(&mut w.buffers[at(1, config + 1)?].bytes);
+            for selector in selectors.get_mut(..records * 16)?.chunks_exact_mut(16) {
+                let count = u32::from_le_bytes(selector[8..12].try_into().ok()?);
+                selector.fill(0);
+                if self == Self::PrimaryDispatch {
+                    selector[8..12].copy_from_slice(&count.min(4).to_le_bytes());
+                }
             }
-            // LDS byte 216 reads column one, row 16 of the header.
-            put(&mut w.buffers[at(0, self.header())?], 4 * 65, 1)?;
-            return Some(());
-        }
-        let header = at(1, self.header())?;
-        let tree = at(0, 146)?;
-        for index in [header, tree, at(1, 11)?, at(1, 12)?, at(1, 13)?, at(1, 14)?] {
-            Arc::make_mut(&mut w.buffers[index].bytes).fill(0);
-        }
-        // End the region walk at the first node. Five is the sentinel
-        // for both the first link and the next link in this layout.
-        let b = &mut w.buffers[tree];
-        put(b, 4, 5)?;
-        put(b, 8, 5)?;
-        for (i, bound) in [-1f32, 1., -1., 1.].into_iter().enumerate() {
-            put(b, 16 + i * 4, bound.to_bits())?;
-        }
-        put(b, 512, 1f32.to_bits())?;
-        put(b, 520, 1)?;
-        put(b, 0x35c, 1)?;
-        put(&mut w.buffers[at(1, 12)?], 8, seed)?;
-        for offset in [12, 16, 20, 24, 28] {
-            put(&mut w.buffers[at(1, 13)?], offset, 4)?;
-        }
-        if self == Self::Secondary {
-            // LDS byte 220 reads column one, row 17.
-            put(&mut w.buffers[header], 4 * 69, seed)?;
+            let params = &mut w.buffers[at(1, config + 2)?];
+            put(params, 12, 1 + (w.seed as u32 % 4))?;
         } else {
-            put(&mut w.buffers[at(1, 11)?], 0x120, 8)?;
+            // One group reads a 76-word job header in 19 four-word loads.
+            // Its four columns occupy separate arrays in shared memory.
+            w.groups = [1; 3];
+            if self == Self::Glue {
+                for entry in [self.header(), 6, 8, 9, 10, 12] {
+                    Arc::make_mut(&mut w.buffers[at(0, entry)?].bytes).fill(0);
+                }
+                // LDS byte 216 reads column one, row 16 of the header.
+                put(&mut w.buffers[at(0, self.header())?], 4 * 65, 1)?;
+                return Some(());
+            }
+            let header = at(1, self.header())?;
+            let tree = at(0, 146)?;
+            for index in [header, tree, at(1, config)?, at(1, config + 1)?, at(1, config + 2)?, at(1, config + 3)?] {
+                Arc::make_mut(&mut w.buffers[index].bytes).fill(0);
+            }
+            // End the region walk at the first node. Five is the sentinel
+            // for both the first link and the next link in this layout.
+            let b = &mut w.buffers[tree];
+            put(b, 4, 5)?;
+            put(b, 8, 5)?;
+            for (i, bound) in [-1f32, 1., -1., 1.].into_iter().enumerate() {
+                put(b, 16 + i * 4, bound.to_bits())?;
+            }
+            put(b, 512, 1f32.to_bits())?;
+            put(b, 520, 1)?;
+            put(b, 0x35c, 1)?;
+            put(&mut w.buffers[at(1, config + 1)?], 8, seed)?;
+            for offset in [12, 16, 20, 24, 28] {
+                put(&mut w.buffers[at(1, config + 2)?], offset, 4)?;
+            }
+            if secondary {
+                // LDS byte 220 reads column one, row 17.
+                put(&mut w.buffers[header], 4 * 69, seed)?;
+            } else if self != Self::PrimaryDispatch {
+                put(&mut w.buffers[at(1, config)?], 0x120, 8)?;
+            }
         }
-        let source = if self == Self::Primary { 4 } else { 3 };
-        Arc::make_mut(&mut w.buffers[at(1, source)?].bytes).fill(0);
+        if (secondary || self == Self::PrimaryDispatch)
+            && let Some(index) = at(1, self.header() + 1)
+        {
+            // Capacity, base and per-record stride are in packed vertices.
+            // Random bases previously let an entire group write out of range.
+            let vertices = 256;
+            w.buffers[index].bytes = Arc::new(vec![0; records * vertices * 8]);
+            for (i, value) in [vertices as u32, 0, vertices as u32].into_iter().enumerate() {
+                put(&mut w.buffers[at(1, config)?], i * 4, value)?;
+            }
+        }
+        // The secondary pass scales each tile by the third parameter
+        // before taking its reciprocal. A zero here produces NaN bounds.
+        put(&mut w.buffers[at(1, config + 2)?], 8, 4)?;
+        let source = if self.header() == 6 { 4 } else { 3 };
+        let (planes, jobs) = (at(1, source)?, at(1, 9)?);
+        // Four jobs need four uint4 texels each. Scan writes this queue
+        // before reading it back. Random widths can drop the divisor
+        // (last texel) even when the first texel is in bounds.
+        // The quad packing path reads opposite corners from the image
+        // immediately before the planes. A missing corner gives zero extent.
+        if let Some(index) = at(1, source - 1) {
+            Self::vertices(&mut w.buffers[index], 4, 4)?;
+        }
+        // The queue wraps at 64 jobs (256 texels) per row.
+        let texels = records * 16;
+        Self::image(&mut w.buffers[jobs], texels.min(256), texels.div_ceil(256), 75, 16)?;
+        Self::image(&mut w.buffers[planes], 20, 1, 77, 16)?;
+        for i in 0..4 {
+            // Plane index, tile coordinates and side length, broadcast
+            // across all components as in the scan's image stores.
+            for (field, value) in [i, i % 2, i / 2, 2].into_iter().enumerate() {
+                for c in 0..4 {
+                    put(&mut w.buffers[jobs], i * 64 + field * 16 + c * 4, value as u32)?;
+                }
+            }
+            // Five float4 texels per patch. A horizontal plane with
+            // nonzero normal.z and finite X, Y and height intervals.
+            let patch = [0f32, 0., 1., 0., -1., 1., -1., 1., -1., 1.];
+            for (j, value) in patch.into_iter().enumerate() {
+                put(&mut w.buffers[planes], i * 80 + j * 4, value.to_bits())?;
+            }
+        }
+        let queue = Arc::make_mut(&mut w.buffers[jobs].bytes);
+        for record in 1..records {
+            queue.copy_within(..256, record * 256);
+        }
         Some(())
     }
 }
@@ -5069,6 +5330,23 @@ fn probe_tile(w: &mut World, pass: ProbePass, seed: u32) -> Option<()> {
     };
     match pass {
         ProbePass::Verify => return shade_verify(w, seed),
+        ProbePass::Schedule => {
+            // Schedule one probe from either queue. Cross the U48 reset mode
+            // with record bit 23, which separately gates the U46 clear.
+            let mode = (seed - 1) & 1;
+            let flag = ((seed - 1) >> 1) & 1;
+            put(1, 0, 0, 1 | (flag << 23))?;
+            put(1, 6, 4, 224)?;
+            for (word, value) in [(3, 1), (6, 1), (5, 0), (8, 0)] { put(1, 7, word, value)?; }
+            put(1, 9, 4, 128)?;
+            // Exercise scalar counters at the same byte offset as GatherVBuffer.
+            for (entry, initial) in [(4, 2345), (5, 1234), (8, 3456)] {
+                put(1, entry, 224, initial)?;
+            }
+            let table = w.tables.iter().find(|t| t.slot == 1)?;
+            for entry in [4, 5, 8] { w.views[table.entries[entry]?].kind = Kind::Typed(22); }
+            w.constants.iter_mut().find(|c| c.0 == 2)?.1.get_mut(..2)?.copy_from_slice(&[mode, 1]);
+        }
         ProbePass::Bins { hits } => {
             // A 4x4x2 alpha group or the first wave of a single 8x8 probe.
             if hits == 1 {
@@ -5502,6 +5780,61 @@ fn luminance_histogram(w: &mut World, weighted: bool, seed: u32) -> Option<()> {
         Arc::make_mut(&mut w.buffers[at(1, entry)?].bytes).get_mut(..1024)?.fill(0);
     }
     w.groups = [width.div_ceil(16), 1, 1];
+    Some(())
+}
+
+fn water_downscale(w: &mut World, seed: u32) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 0)?;
+    let at = |entry: usize| Some(w.views.get((*table.entries.get(entry)?)?)?.buffer);
+    let mut rng = Rng::new(w.seed);
+    let variant = if seed == 0 { rng.below(2) } else { seed };
+    let scale = if variant & 1 == 0 { 4u32 } else { 2 };
+    let side = 16 * scale;
+    // The shader compares against the previous grid dimensions after
+    // adding the scroll offset. Exercise the depth fallback at the edges.
+    let (shift, blend, floor) = match seed {
+        1 => ([0.0f32, 0.0], 1.0f32, 0.0f32),
+        2 => ([1.0, 2.0], 0.0, 0.25),
+        3 => ([2.0, 0.0], 0.5, 0.125),
+        4 => ([0.0, 1.0], 0.75, 0.5),
+        _ => ([rng.below(4) as f32, rng.below(4) as f32],
+            f32::from_bits(rng.finite(0.0, 1.0)), f32::from_bits(rng.finite(0.01, 0.5))),
+    };
+    for (entry, offset, word) in [(3, 16, side), (3, 20, side), (3, 32, blend.to_bits()),
+        (3, 52, floor.to_bits()), (4, 8, shift[0].to_bits()), (4, 12, shift[1].to_bits()), (5, 0, scale)]
+    {
+        Arc::make_mut(&mut w.buffers[at(entry)?].bytes).get_mut(offset..offset+4)?.copy_from_slice(&word.to_le_bytes());
+    }
+    for entry in 0..3 {
+        let buf = &mut w.buffers[at(entry)?];
+        let image = buf.image.as_mut()?;
+        let size = if entry == 2 { 16 } else { side as usize };
+        buf.label = format!("table 0 entry {entry} (water grid {size}x{size} RGBA32F)");
+        image.width = size as _;
+        image.height = size as _;
+        image.last_level = 0;
+        image.max_mip = 0;
+        image.format = 77;
+        image.dst_sel = [4, 5, 6, 7];
+        let bytes = Arc::make_mut(&mut buf.bytes);
+        bytes.resize(size * size * 16, 0);
+        if entry == 2 {
+            bytes.fill(0xa5);
+            continue;
+        }
+        for (i, pixel) in bytes.chunks_exact_mut(16).enumerate() {
+            let x = i % size;
+            let y = i / size;
+            let bed = if x < size / 2 { -0.75 } else { 0.25 };
+            let depth = ((x + y + entry) % 17) as f32 / 16.0;
+            let values = [depth, x as f32 / size as f32 - 0.5, 0.5 - y as f32 / size as f32, bed];
+            for (dst, value) in pixel.chunks_exact_mut(4).zip(values) {
+                let word = if seed == 0 { rng.finite(value, value + 0.25) } else { value.to_bits() };
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    w.groups = [1; 3];
     Some(())
 }
 
@@ -6408,6 +6741,7 @@ fn place_buffer_case(w: &mut World, case: BufferCase, seed: u32) -> Option<()> {
         w.groups = [1; 3];
         return Some(());
     }
+    if let BufferCase::WaterDownscale = case { return water_downscale(w, seed); }
     if let BufferCase::ShallowWater { output, params } = case {
         return shallow_water(w, output, params, seed);
     }
@@ -6605,7 +6939,7 @@ fn place_buffer_case(w: &mut World, case: BufferCase, seed: u32) -> Option<()> {
         Some(())
     };
     match case {
-        BufferCase::DepthPyramid { .. } | BufferCase::Surface | BufferCase::GeometryImage | BufferCase::WaterGenerate | BufferCase::ParticleCollision | BufferCase::HairVisibility | BufferCase::MeshletBatch | BufferCase::AeroWake | BufferCase::WaterEmit | BufferCase::Vegetation { .. } | BufferCase::Underwater { .. } | BufferCase::WaterJobs(_) | BufferCase::HairResolve | BufferCase::CascadeTile { .. } | BufferCase::EntityEdge | BufferCase::HdrLuminance | BufferCase::DecodePatches | BufferCase::FarScatter | BufferCase::RiverPatches { .. } | BufferCase::WindBoundary { .. } | BufferCase::Autofocus | BufferCase::VehicleLights { .. } | BufferCase::GuidePose { .. } | BufferCase::Scope { .. } | BufferCase::Blendshapes | BufferCase::FlareBins | BufferCase::RemoveTrail | BufferCase::WeatherTiles | BufferCase::TrailIndices | BufferCase::FacingCounts { .. } | BufferCase::FoamArgs | BufferCase::ShallowWater { .. } | BufferCase::FireVolumes | BufferCase::FireReduce { .. } | BufferCase::Compact { .. } | BufferCase::VertexMoves | BufferCase::ScatterMips { .. } | BufferCase::ShadowGenerate { .. } | BufferCase::ShadowMask { .. } | BufferCase::ShadowLists { .. } | BufferCase::DofBoundary | BufferCase::LightAtlas { .. } | BufferCase::ShadowDenoise { .. } | BufferCase::Luminance { .. } | BufferCase::HistogramMean { .. } | BufferCase::DecalTile { .. } | BufferCase::DecalHit | BufferCase::Probe(_) | BufferCase::WaterTile { .. } | BufferCase::Instances(_) | BufferCase::Terrain { .. } | BufferCase::ParticleTriangle { .. } | BufferCase::SparseEncode => unreachable!(),
+        BufferCase::DepthPyramid { .. } | BufferCase::Surface | BufferCase::GeometryImage | BufferCase::WaterGenerate | BufferCase::ParticleCollision | BufferCase::HairVisibility | BufferCase::MeshletBatch | BufferCase::AeroWake | BufferCase::WaterEmit | BufferCase::Vegetation { .. } | BufferCase::Underwater { .. } | BufferCase::WaterJobs(_) | BufferCase::HairResolve | BufferCase::CascadeTile { .. } | BufferCase::EntityEdge | BufferCase::HdrLuminance | BufferCase::DecodePatches | BufferCase::FarScatter | BufferCase::RiverPatches { .. } | BufferCase::WindBoundary { .. } | BufferCase::Autofocus | BufferCase::VehicleLights { .. } | BufferCase::GuidePose { .. } | BufferCase::Scope { .. } | BufferCase::Blendshapes | BufferCase::FlareBins | BufferCase::RemoveTrail | BufferCase::WeatherTiles | BufferCase::TrailIndices | BufferCase::FacingCounts { .. } | BufferCase::FoamArgs | BufferCase::WaterDownscale | BufferCase::ShallowWater { .. } | BufferCase::FireVolumes | BufferCase::FireReduce { .. } | BufferCase::Compact { .. } | BufferCase::VertexMoves | BufferCase::ScatterMips { .. } | BufferCase::ShadowGenerate { .. } | BufferCase::ShadowMask { .. } | BufferCase::ShadowLists { .. } | BufferCase::DofBoundary | BufferCase::LightAtlas { .. } | BufferCase::ShadowDenoise { .. } | BufferCase::Luminance { .. } | BufferCase::HistogramMean { .. } | BufferCase::DecalTile { .. } | BufferCase::DecalHit | BufferCase::Probe(_) | BufferCase::WaterTile { .. } | BufferCase::Instances(_) | BufferCase::Terrain { .. } | BufferCase::ParticleTriangle { .. } | BufferCase::SparseEncode => unreachable!(),
         BufferCase::Matrix(op) => {
             // Graph ops use half4 matrix rows and either scalar or packed vectors.
             // The vector kernels add the previous result only when block > 0.
@@ -6760,6 +7094,17 @@ fn foliage_fire_draws(tag: Option<u64>) -> &'static [u64] {
     }
 }
 
+// PS_DecorationBlend uses table 1 entry 0 for the records and entry 1
+// for the controls. Other decoration programs have different bindings.
+fn decoration_blend(code: &[u8]) -> bool {
+    let Some(tag) = code.get(16..24) else { return false };
+    matches!(u64::from_le_bytes(tag.try_into().unwrap()),
+        0xcf1dd8cc03ff8145 | 0x6807879c03ff8fa3 | 0x2b8c757203fe4b9b | 0x01865fde03fe572e
+        | 0xe50dcbf503ffff17 | 0x0340fe6603fe0b58 | 0xbee7f97a03fe5b24 | 0xeb96c62b03fe2b2c
+        | 0x2397749d03fea97c | 0xd079ec9803ff1576 | 0xfca82e7c03ffcb34 | 0x53a65f3c03fe87c0
+        | 0xdd9cceef03fe196d | 0x972b307903ff192d | 0xb49f768f03fef7e7 | 0x1c931b7603ffeb87)
+}
+
 // BakeDecorations reads a 304-byte record array via scalar loads. Its
 // unbounded scalar offset would reserve 16 MiB per draw. Identify the
 // control words and per-record fields together for the two layouts.
@@ -6837,6 +7182,35 @@ fn fixed_instance_inputs(code: &[u8], shape: &Shape, seed: u64) -> bool {
 fn compute_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
     let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
     let base = seed & !BUFFER_CASE;
+    // Longer shadow and hair runs use the first 16 draws. Only the
+    // shadow masks and the first hair variant have directed lists.
+    let directed = seed != base && (1..=4).contains(&base);
+    let ordinary = (1..=16).contains(&seed);
+    let records = match tag {
+        0x466a2a6f03fe4920 | 0x9d05305c03fe9958 | 0x1acaf06203ff0181 | 0x8a82f1e103fefbba
+            if ordinary || directed => match (slot, entry, stride) {
+                (0, 0, 136) | (0, 22, 2044) | (0, 24, 2048) | (0, 27, 512) | (1, 3, 8) => ELEMENTS,
+                _ => return None,
+            },
+        0x2826da4a03fe6165 | 0xf8fccd3703fe5fe9 if ordinary => match (slot, entry, stride) {
+            (1, 3, 16) => 512, // The alpha cascade reads through byte 4,160.
+            (0, 9, 2044) | (0, 10, 2048) | (1, 1, 8) => ELEMENTS,
+            _ => return None,
+        },
+        0x5bd6c3aa03febbf0 | 0x8e13ab7103ff2b89
+            if ordinary || (directed && tag == 0x5bd6c3aa03febbf0) => match (slot, entry, stride) {
+                (0, 21, 336) => 8192, // Material read through byte 2,580,796.
+                (0, 9, 420) => 512,
+                (1, 1, 4) => 2048,
+                (0, 0, 416) | (0, 11, 2044) | (0, 13, 2048)
+                | (0, 18, 176) | (0, 23, 1472) | (0, 25, 48) => ELEMENTS,
+                _ => return None,
+            },
+        _ => 0,
+    };
+    if records != 0 {
+        return Some((stride * records).max(4096).next_multiple_of(stride) as usize);
+    }
     if !(1..=12).contains(&base) {
         return None;
     }
@@ -6910,9 +7284,37 @@ fn large_tables<const N: usize>(shape: &Shape, views: &[(u8, u32, u32); N]) -> O
     Some(seen)
 }
 
+// Both cascade passes load table zero entries 58 and 59 through s[8:9].
+// The fire path walks the fire records and exports only coverage. The
+// alpha path loads the material table and exports two compressed targets.
+fn cascade_shadow_tables(code: &[u8]) -> bool {
+    let mut tables = 0u64;
+    let mut previous = 0;
+    let mut exports = 0;
+    for bytes in code.chunks_exact(4) {
+        let op = u32::from_le_bytes(bytes.try_into().unwrap());
+        if previous & 0xffffc03f == 0xf4080004 && op & 0xfffff81f == 0xfa000000 {
+            tables |= 1 << ((op >> 5) & 63);
+        }
+        match op {
+            0xf8001890 => exports |= 1,
+            0xf800040f => exports |= 2,
+            0xf8001c13 => exports |= 4,
+            _ => {}
+        }
+        previous = op;
+    }
+    let has = |i: u32| tables & (1u64 << i) != 0;
+    has(58) && has(59) && match exports {
+        1 => has(13) && has(21) && has(27) && has(36),
+        6 => has(32),
+        _ => false,
+    }
+}
+
 // Cascade shadow inputs 1-4 reach byte 2,704,064 on the 48-byte
 // fire table. Other measured tables use only the first 256 records.
-fn cascade_shadow_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+fn cascade_shadow_prefix(seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
     if slot != 0 || !(1..=4).contains(&seed) { return None; }
     let count = match (entry, stride) {
         (13, 48) => 65536,
@@ -6920,25 +7322,7 @@ fn cascade_shadow_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u
         | (31, 172) | (32, 2044) | (36, 2048) | (44, 20) | (52, 1580) | (59, 48) => ELEMENTS,
         _ => return None,
     };
-    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
-    matches!(tag,
-        0x02ea2ede03ff119c | 0x065799b303fe1116 | 0x0c1bda5a03ffb3c6 | 0x128121bf03ff85dc
-        | 0x14a9188103feb341 | 0x274b202f03fe712e | 0x286d1ec703ff1fe0 | 0x2b81fad403ff8d10
-        | 0x2c3c8f5f03ff77d2 | 0x30e5c3a803fe1fc8 | 0x3361538203ff59a3 | 0x3597649503ff770f
-        | 0x39d604f003fff5f6 | 0x3e2691e403fef1a5 | 0x427a693103fe89b9 | 0x4337521603ff1132
-        | 0x485184fd03ffb789 | 0x49a9bdce03ff0b0f | 0x5065c2e703fe41ad | 0x5ac3f38203ff3369
-        | 0x5f88086003fec1c3 | 0x695fde9d03ffe18d | 0x6e744ce903ffe9c7 | 0x757c0a5203ffabc4
-        | 0x7870b88403ffed63 | 0x791620ea03ff6536 | 0x7a6696a803ffe38c | 0x8371c17303ff97aa
-        | 0x83878bdf03fe8305 | 0x861e2ffd03fff3e1 | 0x888b2c3103fee5b4 | 0x8a4f8f0903ff61a7
-        | 0x8e7f80b503ffa583 | 0x90cfe42603fe933b | 0x928723d303ff693c | 0x96665b7803ffd996
-        | 0x970005e303fe5b9f | 0x970ab59e03feaf13 | 0x99d29b0803fe4587 | 0x9ad20df903fe9752
-        | 0x9c57d1e703fecf64 | 0xa78d63f503ff9bcd | 0xaa8456e603fff918 | 0xbbed48bc03fe932b
-        | 0xbd34ddbf03fe897d | 0xbd8d177603fe7796 | 0xc0a6560803febf41 | 0xc8b232a303ff4514
-        | 0xd447cd5503fe7546 | 0xd7c7ae4003fea9aa | 0xd88a825803ffa7ab | 0xe51666e903ffa993
-        | 0xe643a4b203ff91cb | 0xe695049503ffa341 | 0xe8bb89f903ffe3b5 | 0xede82e8303ffe592
-        | 0xeed4883f03ffc344 | 0xf1b6bb7303ff1fda | 0xf60bf8ed03ffe971 | 0xf967773e03ffd505
-        | 0xfa8c853203ffb1fa | 0xfae47f4b03fef944 | 0xfe3d90e503fed502
-    ).then(|| (stride * count.max(4096u32.div_ceil(stride))) as usize)
+    Some((stride * count.max(4096u32.div_ceil(stride))) as usize)
 }
 
 // The four controls and visible quad reach record 240 in the
@@ -6973,7 +7357,8 @@ fn vehicle_deferred_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride:
     };
     let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
     matches!(tag,
-        0x0355c25a03ff49b7 | 0x053bf23a03fe7394 | 0x05a1828e03ffa78a | 0x09b2f9af03fe4fad
+        0xc2e459e603ffd92c | 0xcb0836c103ff8790 | 0xf164986703fed190
+        | 0x0355c25a03ff49b7 | 0x053bf23a03fe7394 | 0x05a1828e03ffa78a | 0x09b2f9af03fe4fad
         | 0x0f002dd703ffe744 | 0x162c66f103fea545 | 0x217764eb03ff173e | 0x2709cd5d03feaba2
         | 0x30fc5f9903fe596f | 0x3223f1fe03feedba | 0x5574a09303ffa78f | 0x64462e6003fe61bb
         | 0x6c98415c03fe9d34 | 0x7e6f1dce03ff35bd | 0x8709cc8403ffd5b8 | 0x9954b4d303fef50f
@@ -7039,11 +7424,14 @@ fn particle_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u3
 // Only shrink read-only arrays on pedestrian draws with traced accesses.
 // Visible retries and other shadow views have their own seed bits.
 fn pedestrian_draw(code: &[u8], seed: u64) -> bool {
+    let Some(bytes) = code.get(16..24) else { return false };
+    let tag = u64::from_le_bytes(bytes.try_into().unwrap());
+    if matches!(tag, 0x07d88a9e03fe63c5 | 0xa89d03ed03feaddc) {
+        return matches!(seed, 1..=13) || seed == (VISIBLE_QUAD | OTHER_SHADOW_VIEW);
+    }
     let traced = matches!(seed, 1..=4) || matches!(seed ^ VISIBLE_MASK, 1..=4)
         || matches!(seed ^ OTHER_SHADOW_VIEW, 2 | VISIBLE_QUAD);
     if !traced { return false; }
-    let Some(bytes) = code.get(16..24) else { return false };
-    let tag = u64::from_le_bytes(bytes.try_into().unwrap());
     matches!(tag,
         0x000af2dc03fe6705 | 0x0365521c03ffa5bd | 0x04d975d403ffa106 | 0x04e647c203ff4f96
         | 0x0548a3d703ff1398 | 0x0704743903fe97c1 | 0x071c57b703ffbb59 | 0x1160040303fe230b
@@ -7104,6 +7492,12 @@ fn alpha_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) 
     // Fire prepasses retry visible materials after the original four.
     // The spatter variants stop at material 7 in the retry order 8, 7, 9.
     let traced = match tag {
+        // Longer fire draws reach byte 3,124,636 of table 21.
+        0xc176a87903ff8323 => matches!(seed, 1..=12 | VISIBLE_QUAD),
+        0x3d15aa3b03fe8ff5 => matches!(seed, 1..=13 | VISIBLE_QUAD),
+        0x145ba3f703ffc512 | 0x81544a6603fe4548 | 0x8f454a9c03ff5753 | 0x126231a603fec371
+        | 0x55db454f03ff254c | 0x98cc675103fff576 | 0x7808135903fe9905 | 0xfecfdab603fe312e
+        | 0xbd95051903fe3bd4 | 0x8590cda903fe5f62 => matches!(seed, 1..=12 | VISIBLE_QUAD),
         0x8b53c66b03fedd11 | 0x8e03082f03ff75b6 | 0x745a955803ff3137 => matches!(seed, 1..=4 | VISIBLE_QUAD),
         0x53e17f0203fe13c8 | 0x40a906f103fef1cd | 0x619dd9b003fe1f39 => matches!(seed ^ VISIBLE_MASK, 7..=9),
         0xa3d902bd03ff7d7b | 0xb3620d0903fedb2f | 0xe0d6457503ffb712 | 0x4aa4d4a403fe1792 =>
@@ -7179,10 +7573,14 @@ fn alpha_draw_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) 
 // Only the fixed pedestrian decal draws and the visible copy of input 3.
 // Table 34 reads past record 400 on the visible quad.
 fn pedestrian_visible_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
-    if slot != 0 || !matches!(seed, 1..=4 | VISIBLE_QUAD) { return None; }
+    if slot != 0 { return None; }
     let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
-    if !matches!(tag,
-        0x03e5b45303ff5731 | 0x0989a93503ff5f39 | 0x0ed40b8e03ff2717 | 0x1008b4d103fefbf5
+    if matches!(tag, 0xd385cdb503ff63c4 | 0x222adb4803ff4fed | 0x85cc19fc03ffb557) {
+        // The longer decal draws read through byte 16,227,296 of table 54.
+        if entry == 54 || !matches!(seed, 1..=12 | VISIBLE_QUAD) { return None; }
+    } else if !matches!(seed, 1..=4 | VISIBLE_QUAD) || !matches!(tag,
+        0xe15862ed03fed3bb | 0x9c9d868b03ff1920
+        | 0x03e5b45303ff5731 | 0x0989a93503ff5f39 | 0x0ed40b8e03ff2717 | 0x1008b4d103fefbf5
         | 0x11380d6e03ff15a7 | 0x32d9022803fe0b7f | 0x3de3ac5503ffdd3f | 0x3f58ef8a03feddcf
         | 0x4db3432d03ffbdd3 | 0x4ea28ffc03ffa90a | 0x58631bde03fe43e0 | 0x58bfaf3503ff15b9
         | 0x5d08d41c03fe8b35 | 0x5fc2c76a03fe55d7 | 0x6a0fafde03ffdded | 0x722280f903ff4717
@@ -7200,20 +7598,52 @@ fn pedestrian_visible_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, strid
     Some((stride * count.max(4096u32.div_ceil(stride))) as usize)
 }
 
-// For these four inputs the four pedestrian decals read through byte
-// 146,908 of the 420-byte table and 334,032 of the 1,472-byte table.
+// The non-decal traces span 16 draws or 48 for alpha clip.
+// The deepest read in entry 1 reaches byte 100,256 (record 240).
+fn deferred_pedestrian_draw(code: &[u8], seed: u64) -> bool {
+    let Some(bytes) = code.get(16..24) else { return false };
+    let limit = match u64::from_le_bytes(bytes.try_into().unwrap()) {
+        0x919b34ef03ffa54d | 0xdcc5860f03fed5db => 48,
+        0xb52d96c303fe772d | 0x0b5353aa03ff45bc | 0xdf59144403fe9d8a | 0x3b335aef03ff1905 => 16,
+        0x0379752f03fe3f97 | 0x43a2241703feb32e | 0x5d64311503fff937 | 0x68b2606603fe4962
+        | 0xf952831403ff09d4
+        | 0xbc2e1cd103fff7dc | 0x23ccab0203feb1ce | 0x87b83dab03ff1945
+        | 0xa7b26caf03ff31cc | 0x742f21d403fe4fc7 | 0xf6e6110f03fefb2c => 4,
+        _ => return false,
+    };
+    (1..=limit).contains(&seed)
+}
+
+// Pedestrian decals reach byte 146,908 of the 420-byte table.
+// The two tinted variants also read through byte 7,936 of entry 56.
 fn pedestrian_decal_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
-    if !(1..=4).contains(&seed) { return None; }
-    let tag = u64::from_le_bytes(code.get(16..24)?.try_into().ok()?);
-    if !matches!(tag, 0xe01db6a003ff9b53 | 0x2f142bb203ff1947 | 0x72e8399603fead2f | 0x1b8ba97903ffab46) { return None; }
+    let tinted = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        0xe01db6a003ff9b53 | 0x2f142bb203ff1947 | 0x72e8399603fead2f | 0x1b8ba97903ffab46
+            if (1..=4).contains(&seed) => false,
+        0xc329143603ff4bb0 | 0xeb9214d803ff9383 if (1..=12).contains(&seed) => true,
+        _ => return None,
+    };
     let count = match (slot, entry, stride) {
         (0, 37, 420) => 512,
+        (0, 56, 32) if tinted => ELEMENTS,
         (0, 1, 416) | (0, 2 | 89, 48) | (0, 22, 60) | (0, 24, 100)
         | (0, 50, 2044) | (0, 55, 2048) | (0, 82, 256) | (0, 87, 1472)
         | (1, 2 | 3, 128) => ELEMENTS,
         _ => return None,
     };
     Some((stride * count) as usize)
+}
+
+// The deferred resolve reads through byte 12,316 of entry 1 across
+// these draws. The other seven tables stay within their first record.
+fn resolve_deferred_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if slot != 0 || !(1..=12).contains(&seed)
+        || u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) != 0xbc9203c403fff3ea {
+        return None;
+    }
+    matches!((entry, stride), (0, 136) | (1, 64) | (4, 32) | (5, 8)
+        | (13, 2044) | (15, 2048) | (16, 512) | (18, 16))
+        .then(|| (stride * ELEMENTS).max(4096) as usize)
 }
 
 // Fixed mirror decal draws can reach record 404 of the 420-byte table.
@@ -7342,6 +7772,92 @@ fn textured_draw(code: &[u8], seed: u64) -> bool {
     }
 }
 
+// Fixed PS_Textured_Eight inputs, including only the visible retries
+// exercised by each variant. The fire variants can index table 21
+// beyond byte 3,100,000, well past the usual 512 material records.
+fn textured_eight_draw(code: &[u8], seed: u64) -> bool {
+    let Some(bytes) = code.get(16..24) else { return false };
+    let base = matches!(seed, 1..=4 | VISIBLE_QUAD);
+    let shadow = seed == (VISIBLE_QUAD | OTHER_SHADOW_VIEW);
+    match u64::from_le_bytes(bytes.try_into().unwrap()) {
+        0x190088a603ffb5a4 => base || seed == 5,
+        0x03ddf59103fe3b32 | 0x055feaf203fe7589 | 0x06837d9203fe3d0b | 0x0c80bd7e03fe0f76
+        | 0x0f0d212103ff85fe | 0x3211a34d03ff2596 | 0x354eb57703ffd940 | 0x358dff9103fe294e
+        | 0x390fe9f903ffed51 | 0x41f4492103ff51a2 | 0x48daa1f603fef9f8 | 0x4a69c53003ff5d92
+        | 0x4a72d5ec03fec9b7 | 0x50b3acb203ffb54b | 0x5692b8da03fefd9a | 0x6c2f638703fe4380
+        | 0x71ec2dd903fe2b0d | 0x78c394f203ff2d98 | 0x7a660e2803ff695f | 0x9426227a03fe5d62
+        | 0x95f3630c03fe87a7 | 0x977080dc03fec345 | 0x99e3587403ff674b | 0xada4ebf803febb8a
+        | 0xb2ba5c2a03fe2d3d | 0xb73b2d5b03ff5d32 | 0xbb97842603ff3159 | 0xbc690b1203ffc3b1
+        | 0xca06ad5303ffd3dd | 0xcc5206a003fee9fb | 0xd2d1045203fe6f09 | 0xd3ca00a103ff87f4
+        | 0xd814041f03ffb3f2 | 0xde446d9603fff726 | 0xe392032f03fff595 | 0xe54c384503fe3519
+        | 0xe7fac63303ff43a9 | 0xe8aeaa4203ff1515 | 0xe9d965ff03ff03b6 | 0xee588e4603fe215c
+        | 0xee67eeb503fea33b | 0xef882fcb03feab9b | 0xf17a336703ff0946 | 0xf4cfe3d803fe2dcc
+        | 0xfb04caa003fed5a1 | 0xfcd32a1d03ff1167 => base,
+        0x4e399b1b03fe9570 | 0x912e4d5703ff17fe | 0xa076648303ff4dbf => base || matches!(seed ^ VISIBLE_MASK, 1 | 2),
+        0x53bba6e003fef78c | 0x585d6f0203ff53f6 | 0x7133b19b03fe4fa6 | 0xae02839103ff31b3 => base || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 8),
+        0x19391ce903ffa780 => base || matches!(seed ^ LIT_QUAD, 3 | 6 | 13),
+        // Mirror and pedestrian materials can require other shadow or
+        // lighting views before the first visible output.
+        0x1359989603ff1783 | 0x16ccf05f03fe9f0c | 0x374f041a03fe754c | 0x7b7cd70d03ff2b67
+        | 0xc11c03eb03fe95d4 | 0xc707d43903fe4b26 | 0xc7542de703ff1767 | 0xeba1ea9c03febb0a =>
+            matches!(seed, 1..=12 | VISIBLE_QUAD),
+        0xe4f8cc4d03ff6fd3 | 0xf8444c8903fe110c =>
+            matches!(seed, 1..=11 | VISIBLE_QUAD) || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7..=9),
+        0x2b2cb92e03fef9bc | 0x7ca3adde03ff8104 =>
+            base || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4),
+        0x235dfe5e03ffc571 | 0x4300226603ff0732 | 0x530bc13303febdc1 | 0x60223f7103fe851c
+        | 0x636fce9f03ff83ca | 0x8c765e4403fe2f24 =>
+            base || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7..=9)
+                || matches!(seed ^ LIT_QUAD, 3 | 4 | 6),
+        0x719a1d5b03fe674b | 0x8525a1dd03ff35d7 =>
+            base || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7..=9)
+                || matches!(seed ^ LIT_QUAD, 4 | 6),
+        0x212a0e1603ff39db | 0x275c06c603fee123 | 0x85d0851803ffff6c | 0x9d0ce05303fe7732
+        | 0xaab21d1303ff5561 | 0xb8a3d22103ff294b | 0xb9ec4cd303ff9908 | 0xcfbabc9003fe3fd2
+        | 0xd9bddc1c03ff8199 | 0xe968808b03fee769 =>
+            matches!(seed, 1..=4) || shadow || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7..=9)
+                || matches!(seed ^ LIT_QUAD, 3 | 4 | 6),
+        0x81a3e2b703ff73dd | 0xac26e7c403ffc562 | 0xbf4b80f703ff4b53 | 0xc6bc0ec303fe8585 =>
+            matches!(seed, 1..=4) || shadow || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7..=8),
+        0x40f4cc3303ff3b09 | 0x4dcb999303fe6141 | 0x5a3d9cf003fe11b6 | 0x5fa6d86003fe97e3
+        | 0x68f0e53f03fe01ab | 0x7164dc1503fe29bd | 0xd82f73e203febf5a | 0xeca425df03fed16e =>
+            base,
+        // Mirror materials, lit surfaces and breakable glass. Preserve
+        // each material's measured retry set, including shadow views.
+        0x24f8e3ff03fef561 =>
+            base
+                || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 8),
+        0x07cbd4bc03fe4747 | 0xeda12e2003fe0740 =>
+            base
+                || matches!(seed ^ VISIBLE_MASK, 1 | 2),
+        0x0e133ed503ff83f9 | 0x2698fc9c03fe6790 | 0x36166e4303ffbd8d | 0x3fa168ef03fff373
+        | 0x72af84e803ff2d5d | 0xa5c7419103ff4507 | 0xa9d101f403ff3970 | 0xb032e49903fe1598
+        | 0xb812005803febb57 | 0xcd864f7303fe113d | 0xdffedccc03ff5367 | 0xe4e8429a03fec50b
+        | 0xe5b6615103fe3502 | 0xfdebf66c03fe7909 =>
+            base,
+        0x3f163aa103ff93ab | 0x925749d103ff61c3 | 0xedb93c5703ff8fb0 | 0xf2fe0ede03ff512e
+        | 0xf58b57e703fe33b1 =>
+            matches!(seed, 1..=4),
+        0x12304bc003fe9174 | 0x49d83dc203ffb996 | 0xb26f90cd03fe59c1 =>
+            matches!(seed, 1..=4) || shadow,
+        0xa428e37003fe2fc4 =>
+            matches!(seed, 1..=4) || shadow
+                || matches!(seed ^ VISIBLE_MASK, 1),
+        0x1843fd2e03ff3dab | 0x39dae36d03fecff1 | 0x9d5a18bb03ff450d =>
+            base
+                || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7 | 8 | 9)
+                || matches!(seed ^ LIT_QUAD, 6),
+        0x146584c703ffd1dd | 0xb77aa21803ff8b4a | 0xe976071803ff75a9 =>
+            matches!(seed, 1..=4) || shadow
+                || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4 | 7 | 8 | 9)
+                || matches!(seed ^ LIT_QUAD, 3 | 4 | 6),
+        0xc4e883b703fe01bb =>
+            matches!(seed, 1..=4) || shadow
+                || matches!(seed ^ VISIBLE_MASK, 1 | 2 | 4),
+        _ => false,
+    }
+}
+
 // Entry 21 reaches byte 17,936 in the glass fire draw, beyond
 // record 255 but within the 512 records kept for mirror draws.
 fn textured_table(entry: u32, stride: u32) -> bool {
@@ -7441,6 +7957,20 @@ fn pixel_pair(shape: &Shape, entry: u32, stride: u32) -> bool {
         }
     }
     found.0 && found.1
+}
+
+// Floating vegetation reaches the last 60-byte record across the
+// ordinary draws and the eight directed terrain inputs.
+fn floating_vegetation_prefix(seed: u64, layout: (usize, usize), entry: u32, stride: u32) -> Option<usize> {
+    let traced = (1..=24).contains(&seed) || (BUFFER_CASE + 1..=BUFFER_CASE + 8).contains(&seed);
+    let table = match layout {
+        (53, 236) => matches!((entry, stride),
+            (7, 48) | (27, 64) | (40, 60) | (53, 2048) | (57, 912) | (89, 48)),
+        (55, 187) => matches!((entry, stride),
+            (8, 48) | (29, 64) | (43, 60) | (55, 2048) | (60, 912) | (89, 48)),
+        _ => false,
+    };
+    (traced && table).then(|| (ELEMENTS * stride) as usize)
 }
 
 // Some mesh draws have indirect table indices with large inferred ranges.
@@ -7619,6 +8149,10 @@ pub(crate) fn test_seeds<'a>(code: &[u8], shape: &Shape, seeds: &'a [u64]) -> st
         let tag = code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
         let draws: &[u64] = match tag {
             Some(0xd9e8b64903ff4519 | 0x74044f2403fe03c3) => &[23, 27],
+            // The dynamic decal first reaches the color targets on draw 5.
+            Some(0x1976b6e203ffb314) => &[5],
+            // The dynamic forward prepass discards draws 1–4. Draw 12 reaches seven lanes.
+            Some(0x07c351fc03feade6) => &[12],
             // Voxel visibility. Only draw 9 writes among the first twelve.
             Some(0x8f87afd503ffeb92 | 0x75f5536c03ff9f8e) => &[9],
             Some(0xab97a8f103feed02) => &[6, 8, 9, 64],
@@ -7638,9 +8172,9 @@ pub(crate) fn test_seeds<'a>(code: &[u8], shape: &Shape, seeds: &'a [u64]) -> st
             if !seeds.contains(&seed) { all.to_mut().push(seed); }
         }
     }
-    if seeds.len() > 1 && octa_basis(code, shape).is_some() {
+    if seeds.len() > 1 && let Some((_, projections)) = octa_draw(code, shape) {
         // Exercise all three columns on the same, cancellation-sensitive geometry.
-        for seed in OCTA_BASIS..OCTA_BASIS + 3 {
+        for seed in (OCTA_BASIS..OCTA_BASIS + 3).chain(projections) {
             if !seeds.contains(&seed) { all.to_mut().push(seed); }
         }
     }
@@ -7661,7 +8195,7 @@ pub(crate) fn test_seeds<'a>(code: &[u8], shape: &Shape, seeds: &'a [u64]) -> st
             }
         }
     }
-    if seeds.len() > 1 && depth_input(code, shape).is_some() {
+    if seeds.len() > 1 && (depth_input(code, shape).is_some() || masked_depth(code, shape)) {
         for &seed in seeds {
             if (1..=4).contains(&seed) && !seeds.contains(&(DEPTH_INPUT | seed)) {
                 all.to_mut().push(DEPTH_INPUT | seed);
@@ -7859,16 +8393,137 @@ fn decal_attachment(w: &mut World, bases: &[(Pick, u32)]) {
     }
 }
 
+fn stack_pop(code: &[u8]) -> Option<usize> {
+    // The old value returned by buffer_atomic_add (-1) is decremented
+    // before the indexed ID load. Check the register chain too.
+    code.as_chunks::<4>().0.windows(6).position(|a| {
+        let [op, arg, _, sub, load, index] = std::array::from_fn(|i| u32::from_le_bytes(a[i]));
+        let reg = (arg >> 8) & 255;
+        op == 0xe0c84000 && sub == (0x4a0000c1 | reg << 17 | reg << 9)
+            && load == 0xe0302000 && index & 255 == reg
+    }).map(|i| i * 4)
+}
+
+// Particle emitters pop a record ID from the free stack and append it
+// to the live list. Generating those words independently can issue one
+// record to several lanes or ask the emitter to pop past the stack.
+fn particle_free_list(code: &[u8], w: &mut World) -> Option<()> {
+    let table = w.tables.iter().find(|t| t.slot == 1)?;
+    let buffer = |entry: usize, stride| {
+        let view = w.views.get((*table.entries.get(entry)?)?)?;
+        (view.uav && view.kind == Kind::Structured(stride)).then_some(view.buffer)
+    };
+    let (records, counts, live, tail, free) =
+        (buffer(7, 68)?, buffer(8, 4)?, buffer(9, 4)?, buffer(10, 4)?, buffer(11, 4)?);
+    stack_pop(code)?;
+    let mut ids = [records, counts, live, tail, free];
+    ids.sort_unstable();
+    if ids.windows(2).any(|a| a[0] == a[1]) || w.groups[2] != 1 { return None; }
+    let len = |k: usize| w.buffers[k].bytes.len();
+    let capacity = u32::try_from((len(records) / 68).min(len(free) / 4)).ok()?;
+    let limit = capacity.min((len(live) / 4) as u32);
+    if limit == 0 || len(counts) < 8 || len(tail) < 4 { return None; }
+    let counts = Arc::make_mut(&mut w.buffers[counts].bytes);
+    let requested = u32::from_le_bytes(counts[4..8].try_into().unwrap());
+    counts[..4].copy_from_slice(&capacity.to_le_bytes());
+    counts[4..8].copy_from_slice(&requested.min(limit).to_le_bytes());
+    Arc::make_mut(&mut w.buffers[tail].bytes)[..4].fill(0);
+    let mut rng = Rng::resource(w.seed, w.buffers[free].address);
+    let stack = Arc::make_mut(&mut w.buffers[free].bytes).as_chunks_mut::<4>().0;
+    for i in 0..capacity {
+        stack[i as usize] = i.to_le_bytes();
+        stack.swap(i as usize, rng.below(i + 1) as usize);
+    }
+    Some(())
+}
+
+// Follow the tagged stack through a claim, an indexed ID increment,
+// a second allocator and a return. The two allocators use different
+// descriptors. A pause precedes the load feeding each compare-exchange.
+fn decal_pauses(code: &[u8]) -> Option<[usize; 3]> {
+    let words = code.as_chunks::<4>().0;
+    if !words.contains(&0x3fff_ffffu32.to_le_bytes()) { return None; }
+    let mut ops = words.windows(2).enumerate().filter_map(|(i, a)| {
+        let op = u32::from_le_bytes(a[0]);
+        let resource = u32::from_le_bytes(a[1]) & 0xff1f_0000;
+        matches!(op, 0xe0c84000 | 0xe0c46000 | 0xe0c86000 | 0xe0c44000 | 0xe0300000)
+            .then_some((i * 4, op, resource))
+    });
+    let (_, _, stack) = ops.find(|&(_, op, _)| op == 0xe0c84000)?;
+    let (_, 0xe0c46000, claim) = ops.next()? else { return None };
+    let (id, 0xe0c86000, increment) = ops.next()? else { return None };
+    let (reserve, 0xe0300000, head) = ops.next()? else { return None };
+    let (_, 0xe0c44000, swap) = ops.next()? else { return None };
+    let (release, 0xe0300000, top) = ops.next()? else { return None };
+    let (_, 0xe0c44000, push) = ops.next()? else { return None };
+    let (_, 0xe0c46000, publish) = ops.next()? else { return None };
+    (head == swap && head != stack && [claim, increment, top, push, publish].iter().all(|&r| r == stack))
+        .then_some([id, reserve, release])
+}
+
+// Exercise both allocators with finite interior hits. Random rays usually
+// miss once the index stream describes non-degenerate triangles.
+fn decal_rays(w: &mut World, seed: u64) -> Option<()> {
+    let view = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        w.views.get((*table.entries.get(entry)?)?)
+    };
+    let rays = view(1, 8)?;
+    let objects = view(0, 40)?;
+    if rays.kind != Kind::Structured(36) || objects.kind != Kind::Structured(1472) {
+        return None;
+    }
+    let (rays, objects, meshes) = (rays.buffer, objects.buffer, view(1, 0)?.buffer);
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at+4].try_into().unwrap()) as usize;
+    let vertex = w.views.get((*w.heap.get(word(&w.buffers[meshes].bytes, 60))?)?)?;
+    if vertex.uav || vertex.kind != Kind::Raw { return None; }
+    let vertex = vertex.buffer;
+    let compressed = seed & 2 != 0;
+    // Preserve object IDs, mesh indices and the per-ray payload.
+    for i in 0..w.groups[0] as usize {
+        let ray = Arc::make_mut(&mut w.buffers[rays].bytes).get_mut(i * 36..)?.get_mut(..36)?;
+        let object = word(ray, 24) & 0xffff;
+        let index = word(ray, 28);
+        // Exercise the miss path in one group on half of the draws.
+        let x = if seed & 4 == 0 && i == 1 { 1.25f32 } else { 0.125 + 0.25 * (i & 1) as f32 };
+        let values = if compressed { [x, -0.5, 0.25, 0., 1., 0.] } else { [x, 0.25, 0.5, 0., 0., -1.] };
+        for (dst, f) in ray.chunks_exact_mut(4).zip(values) {
+            dst.copy_from_slice(&f.to_le_bytes());
+        }
+        let obj = w.buffers[objects].bytes.get(object * 1472..)?.get(..1472)?;
+        let off = (word(obj, 172) + index) * 120;
+        let mesh = Arc::make_mut(&mut w.buffers[meshes].bytes).get_mut(off..)?.get_mut(..120)?;
+        mesh[0] = (mesh[0] & !1) | u8::from(compressed);
+        mesh[24..28].copy_from_slice(&1u32.to_le_bytes());
+        mesh[64..68].copy_from_slice(&256u32.to_le_bytes());
+        mesh[68..72].copy_from_slice(&32u32.to_le_bytes());
+    }
+    let bytes = Arc::make_mut(&mut w.buffers[vertex].bytes);
+    if compressed {
+        // Identity scale, zero bias, default component order. Position X
+        // occupies the high 16 bits of word one, Z the high 24 of word zero.
+        bytes.get_mut(96..128)?.fill(0);
+        for dst in bytes[112..124].chunks_exact_mut(4) {
+            dst.copy_from_slice(&1f32.to_le_bytes());
+        }
+        for (v, bits) in bytes.get_mut(256..352)?.chunks_exact_mut(32).zip([0u64, 1 << 48, 1 << 8]) {
+            v[..8].copy_from_slice(&bits.to_le_bytes());
+        }
+        return Some(());
+    }
+    let data = bytes.get_mut(256..352)?;
+    for (v, xyz) in data.chunks_exact_mut(32).zip([[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]]) {
+        for (dst, f) in v.chunks_exact_mut(4).zip(xyz) {
+            dst.copy_from_slice(&f.to_le_bytes());
+        }
+    }
+    Some(())
+}
+
 // Both decal raycast programs pop records from a stack. The low
 // 30 bits name a record. The compare-exchange waits for tag 10
 // (available), replacing it with tag 11 (claimed).
-fn decal_stack(code: &[u8], w: &mut World) -> Option<()> {
-    let load = |at: usize, bits: u64| code.get(at..at + 8) == Some(&bits.to_le_bytes()[..]);
-    let nodes = load(0xa28, 0xfa0000a0_f4080614) && load(0xb50, 0x3fffffff_36061eff);
-    if !nodes && !(load(0x1520, 0xfa0000a0_f4080714) && load(0x1678, 0x3fffffff_360c1eff))
-    {
-        return None;
-    }
+fn decal_stack(code: &[u8], w: &mut World, packed: bool) -> Option<()> {
     let table = w.tables.iter().find(|t| t.slot == 1)?;
     let buffer = |entry: usize, stride| {
         let view = w.views.get((*table.entries.get(entry)?)?)?;
@@ -7881,19 +8536,33 @@ fn decal_stack(code: &[u8], w: &mut World) -> Option<()> {
     if mesh.kind != Kind::Structured(120) || mesh.uav {
         return None;
     }
+    decal_pauses(code)?;
     let index = u32::from_le_bytes(w.buffers[mesh.buffer].bytes.get(56..60)?.try_into().ok()?);
     let triangle = w.views.get((*w.heap.get(index as usize)?)?)?;
     if triangle.kind != Kind::Typed(22) || triangle.uav {
         return None;
     }
     let data = Arc::make_mut(&mut w.buffers[triangle.buffer].bytes);
-    for (i, word) in data.chunks_exact_mut(4).enumerate() {
-        word.copy_from_slice(&((i % 3) as u32).to_le_bytes());
+    if packed {
+        // One meshlet, 128 triangle slots, then a u16 vertex map.
+        // Each triangle stores three 7-bit local indices and meshlet ID zero.
+        let words = data.get_mut(..137 * 4)?.as_chunks_mut::<4>().0;
+        words.fill([0; 4]);
+        words[0] = 1u32.to_le_bytes();
+        words[1] = 128u32.to_le_bytes();
+        words[7..135].fill(((1u32 << 7) | (2 << 14)).to_le_bytes());
+        words[135] = (1u32 << 16).to_le_bytes();
+        words[136] = 2u32.to_le_bytes();
+    } else {
+        for (i, word) in data.chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&((i % 3) as u32).to_le_bytes());
+        }
     }
-    // Isolate a single allocator on odd seeds in the nodes variant.
-    // Keep concurrent claims on even seeds and in the two-group test.
-    if nodes && w.seed & 1 != 0 {
-        w.groups[0] = 1;
+    // All meshes referencing this descriptor must agree on its encoding.
+    for record in Arc::make_mut(&mut w.buffers[mesh.buffer].bytes).chunks_exact_mut(120) {
+        if record[56..60] == index.to_le_bytes() {
+            record[0] = (record[0] & !4) | (u8::from(packed) << 2);
+        }
     }
     let count = (w.buffers[stack].bytes.len() / 4).min(w.buffers[records].bytes.len() / 200);
     let words = Arc::make_mut(&mut w.buffers[stack].bytes);
@@ -8128,10 +8797,19 @@ const OCTA_BASIS: u64 = VISIBLE_MASK | 0xa00;
 // dot products use the three float3s at base, base + 4 and base + 8.
 // An arbitrary index at byte 52 can even read beyond v255.
 fn octa_basis(code: &[u8], shape: &Shape) -> Option<usize> {
+    octa_draw(code, shape).map(|(entry, _)| entry)
+}
+
+// Pair each basis with two draws from the projection sweep. The first
+// exposes a large UV jump on native Windows AMD. The second catches
+// partial precision fixes on Fire or exercises three positive weights.
+fn octa_draw(code: &[u8], shape: &Shape) -> Option<(usize, [u64; 2])> {
     shape.draw.as_ref()?.vertex.as_ref()?;
     match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
-        0x6607410103ff9b8e | 0x67846dbb03ff430e | 0x607c9b0903feefaa => Some(11),
-        0xa8f7677a03ffefc7 => Some(13),
+        0x6607410103ff9b8e => Some((11, [65, 86])),
+        0x67846dbb03ff430e => Some((11, [22, 84])),
+        0x607c9b0903feefaa => Some((11, [12, 9])),
+        0xa8f7677a03ffefc7 => Some((13, [65, 86])),
         _ => None,
     }
 }
@@ -8191,6 +8869,23 @@ fn decal_record(code: &[u8], shape: &Shape) -> Option<usize> {
         0xf3cf37b203fee59a => Some(3), // forward
         _ => None,
     }
+}
+
+// Forward decals reach record 241 of entry 3 across the 16 ordinary
+// and four projected draws. The prepass reaches 224 in its 16 ordinary
+// draws and has no projected inputs. The entity mask has a different layout.
+fn dynamic_decal_prefix(code: &[u8], seed: u64, slot: u8, entry: u32, stride: u32) -> Option<usize> {
+    if !(1..=16).contains(&seed) { return None; }
+    let binding = (slot, entry, stride);
+    let bounded = match u64::from_le_bytes(code.get(16..24)?.try_into().ok()?) {
+        // The non-forward variant uses entry 2 and reaches record 240.
+        0x1976b6e203ffb314 => matches!(binding, (0, 23, 2048) | (1, 2, 384) | (1, 3, 88)),
+        0xf3cf37b203fee59a | 0x07c351fc03feade6 => matches!(binding,
+            (0, 0, 136) | (0, 21, 2044) | (0, 23, 2048) | (0, 27, 512)
+            | (0, 29, 16) | (1, 3, 384) | (1, 4, 88)),
+        _ => false,
+    };
+    bounded.then(|| (stride * ELEMENTS) as usize)
 }
 
 // The ordinary draws miss the projected box. Center a wide decal on the
@@ -8266,6 +8961,67 @@ fn hair_pixels(w: &mut World, seed: u32) -> Option<()> {
 }
 
 const DEPTH_INPUT: u64 = VISIBLE_MASK | 0x500;
+
+// A coverage bit at floor(y) * width + floor(x) gates a comparison
+// with screen depth at (x / width, y / height). Both red-dot passes
+// use the same frame constants and views.
+fn masked_depth(code: &[u8], shape: &Shape) -> bool {
+    let has = |slot, entry, kind| shape.entries.contains(&Entry { place: Place::Table { slot, entry }, kind, uav: false });
+    has(0, 86, Kind::Structured(4)) && has(1, 4, Kind::Structured(288))
+        && shape.entries.iter().any(|e| !e.uav && e.place == (Place::Table { slot: 0, entry: 167 })
+            && matches!(e.kind, Kind::Image(u) if u.dim == 1 && u.floats && u.filtered && u.channels == 1))
+        && [0xfa000ac0u32, 0xfa0014e0, 0xfa000044, 0xfa00004c].iter()
+            .all(|word| code.chunks_exact(4).any(|b| b == word.to_le_bytes()))
+}
+
+fn masked_depth_pixels(w: &mut World, case: u32) -> Option<()> {
+    let at = |slot, entry: usize| {
+        let table = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*table.entries.get(entry)?)?)?.buffer)
+    };
+    let frame = Arc::make_mut(&mut w.buffers[at(1, 4)?].bytes);
+    let side = SIDE as f32;
+    for (offset, value) in [(68, side), (72, side), (76, side.recip()), (80, side.recip())] {
+        frame.get_mut(offset..offset + 4)?.copy_from_slice(&value.to_le_bytes());
+    }
+    // Keep random coverage on ordinary draws. Directed draws also
+    // exercise empty, full and partially active quads.
+    if case != 0 {
+        let mask = Arc::make_mut(&mut w.buffers[at(0, 86)?].bytes);
+        for (i, word) in mask.chunks_exact_mut(4).take((SIDE * SIDE).div_ceil(32) as usize).enumerate() {
+            let bits = match case {
+                1 => 0u32,
+                2 => u32::MAX,
+                3 => 0xaa55aa55,
+                _ => 0xf0f00f0fu32.rotate_left(i as u32 * 4),
+            };
+            word.copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    // A mip chain here lets helper lanes outside the coverage branch
+    // select an unrelated depth surface at a neighboring pixel.
+    let src = &mut w.buffers[at(0, 167)?];
+    let image = src.image.as_mut()?;
+    image.width = SIDE;
+    image.height = SIDE;
+    image.format = 22;
+    image.dst_sel = [4, 0, 0, 1];
+    image.last_level = 0;
+    image.max_mip = 0;
+    src.label = format!("table 0 entry 167 (screen depth {SIDE}x{SIDE} R32F)");
+    let bytes = Arc::make_mut(&mut src.bytes);
+    bytes.clear();
+    let mut rng = Rng::new(w.seed);
+    for i in 0..SIDE * SIDE {
+        let depth = match case {
+            0 => rng.finite(0.0, 1.0),
+            1 | 3 => 1f32.to_bits(),
+            _ => ((i % SIDE) as f32 / (side - 1.0)).to_bits(),
+        };
+        bytes.extend_from_slice(&depth.to_le_bytes());
+    }
+    Some(())
+}
 
 fn depth_input(code: &[u8], shape: &Shape) -> Option<bool> {
     shape.draw.as_ref()?.pixel.as_ref()?;
@@ -8556,10 +9312,18 @@ fn displacement_draw(w: &mut World, (percent, ct, cp): (u8, f32, f32)) -> Option
 const HDR_DRAWS: [u64; 2] = [VISIBLE_MASK | 0xb01, VISIBLE_MASK | 0xb02];
 
 fn hdr_material(code: &[u8], shape: &Shape) -> bool {
-    shape.draw.as_ref().is_some_and(|d| d.pixel.is_some()) && matches!(
-        (code.len(), code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()))),
-        (19136, Some(0x8e00c20603ff3b72)) | (19840, Some(0xf20ee03d03ff4d4a))
-    )
+    // The color pass tests three channels against 1.0 before discarding.
+    // Its flat material selector occupies attr1.x in vertex row three.
+    shape.draw.as_ref().and_then(|d| d.pixel.as_ref()).is_some_and(|p| p.attributes.contains(&(1, 3)))
+        && masked_depth(code, shape)
+        && shape.entries.contains(&Entry { place: Place::Table { slot: 0, entry: 10 }, kind: Kind::Raw, uav: false })
+        && shape.entries.contains(&Entry { place: Place::Table { slot: 1, entry: 8 }, kind: Kind::Constants, uav: false })
+        && code.windows(20).step_by(4).any(|ops| {
+            let word = |i: usize| u32::from_le_bytes(ops[i..i+4].try_into().unwrap());
+            word(0) & !0x1fe00 == 0x7c02_00f2 && [4, 12].into_iter().all(|i| {
+                word(i) & !255 == 0xd401_0000 && word(i + 4) & !0x1fe00 == 0x0002_00f2
+            })
+        })
 }
 
 // Both variants discard unless a linear RGB channel exceeds one.
@@ -8640,14 +9404,75 @@ pub fn world(native: &NativeProgram, shape: &Shape, seed: u64) -> World {
     make_world(native, shape, seed, false)
 }
 
+const PROBE_BLOCKS: u64 = BUFFER_CASE | 0xe10;
+// Include the LQ and HQ index boundaries at 15 and 77, plus black and HDR blocks.
+const PROBE_INPUTS: [u64; 7] = [1, 2, 8, 15, 16, 17, 77];
+
+/// A workgroup compresses 32x32 half-float RGB texels into 8x8 blocks.
+/// Generic image generation can give the UAV just one channel, hiding
+/// three of the four output words. Keep those worlds too.
+fn probe_blocks(w: &mut World, input: u64) -> Option<()> {
+    let index = |slot, entry: usize| {
+        let t = w.tables.iter().find(|t| t.slot == slot)?;
+        Some(w.views.get((*t.entries.get(entry)?)?)?.buffer)
+    };
+    let (params, src, dst) = (index(0, 20)?, index(0, 61)?, index(1, 0)?);
+    w.groups = [1; 3];
+    for (i, side, format, stride) in [(src, 32, 71, 8), (dst, 8, 77, 16)] {
+        let b = &mut w.buffers[i];
+        let im = b.image.as_mut()?;
+        im.width = side;
+        im.height = side;
+        im.last_level = 0;
+        im.max_mip = 0;
+        im.format = format;
+        im.dst_sel = [4, 5, 6, 7];
+        b.label = format!("probe block image (format {format}, {side}x{side})");
+        b.bytes = Arc::new(vec![0xad; side as usize * side as usize * stride]);
+    }
+    let mut state = input;
+    for half in Arc::make_mut(&mut w.buffers[src].bytes).chunks_exact_mut(2) {
+        let bits: u16 = match input {
+            16 => 0,
+            17 => 0x4400,
+            _ => {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                0x2000 + (state >> 32) as u16 % 0x2800
+            }
+        };
+        half.copy_from_slice(&bits.to_le_bytes());
+    }
+    let bytes = Arc::make_mut(&mut w.buffers[params].bytes);
+    for at in [0x550, 0x554] {
+        bytes.get_mut(at..at + 4)?.copy_from_slice(&(1f32 / 32.).to_le_bytes());
+    }
+    Some(())
+}
+
 // A caller that can mutate the generated counts (in particular fuzzing)
 // cannot use the original counts to bound scalar loads.
 fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bool) -> World {
+    if (PROBE_BLOCKS..PROBE_BLOCKS + 128).contains(&seed)
+        && PROBE_INPUTS.contains(&(seed - PROBE_BLOCKS)) && interp::packed_probe(native)
+    {
+        let input = seed - PROBE_BLOCKS;
+        let mut w = make_world(native, shape, input, fixed_counts);
+        probe_blocks(&mut w, input).expect("packed probe bindings");
+        w.seed = seed;
+        return w;
+    }
+    let eight = fixed_counts && native.stage == HwStage::Ps && textured_eight_draw(&native.code, seed);
+    make_draw_world(native, shape, seed, fixed_counts, eight)
+}
+
+// Lighting retries rebuild the draw with a different view layout and the
+// underlying material seed. Retain the original draw's table limits.
+fn make_draw_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bool, eight: bool) -> World {
     let draw_seed = seed;
     if (DYNAMIC_DECAL + 1..=DYNAMIC_DECAL + 4).contains(&seed)
         && let Some(entry) = decal_record(&native.code, shape)
     {
-        let mut w = world(native, shape, seed - DYNAMIC_DECAL);
+        let mut w = make_world(native, shape, seed - DYNAMIC_DECAL, fixed_counts && entry == 3);
         dynamic_decal(&mut w, shape, entry, (seed - DYNAMIC_DECAL) as u32).expect("dynamic decal bindings");
         w.seed = seed;
         return w;
@@ -8732,10 +9557,14 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
         w.seed = seed;
         return w;
     }
-    if HDR_DRAWS.contains(&seed) && hdr_material(&native.code, shape) {
+    let depth_case = (DEPTH_INPUT + 1..=DEPTH_INPUT + 4).contains(&seed);
+    if (HDR_DRAWS.contains(&seed) || depth_case) && hdr_material(&native.code, shape) {
         let mut w = world(native, shape, 2);
         let color = if seed == HDR_DRAWS[0] { [255, 170, 40, 1] } else { [48, 220, 255, 1] };
         hdr_draw(&mut w, color).expect("HDR material bindings");
+        if depth_case {
+            masked_depth_pixels(&mut w, (seed - DEPTH_INPUT) as u32).expect("HDR depth bindings");
+        }
         w.seed = seed;
         return w;
     }
@@ -8775,7 +9604,7 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
             }
         }
         let bounded = fixed_counts && mirror_tables(&lit, seed - LIT_QUAD);
-        let mut w = make_world(native, &lit, seed - LIT_QUAD, bounded);
+        let mut w = make_draw_world(native, &lit, seed - LIT_QUAD, bounded, eight);
         if let Some(entry) = quad_mask(&native.code, shape) {
             show_quad(&mut w, entry);
             // The alpha-tested variants multiply sampled alpha by this factor.
@@ -8804,7 +9633,10 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
     // Keep all random resources identical across both index encodings.
     let case_seed = seed;
     let seed = if matches!(case, Some(BufferCase::ParticleTriangle { .. })) && seed > 4 { seed - 4 } else { seed };
-    let list = (RESOLVE_BASE + 1..=RESOLVE_BASE + 20).contains(&seed).then(|| resolve_list(shape)).flatten();
+    // Reserve the low 16 bits for explicit hit numbers. Longer replays
+    // must keep populating the queue after the first twenty inputs.
+    let list = (RESOLVE_BASE + 1..=RESOLVE_BASE + u64::from(u16::MAX))
+        .contains(&seed).then(|| resolve_list(shape)).flatten();
     let tagged = (list.is_some() || seed & TAGGED != 0) && has_packed_texels(shape);
     // Pair the float and packed outputs on identical lighting inputs.
     let mut rng = Rng::new(if let Some(BufferCase::LightAtlas { trail }) = case {
@@ -8861,8 +9693,10 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
     };
     let (shadow_bytes, light_bytes) = gather_limits(&native.code, shape);
     let mirror = fixed_counts && native.stage == HwStage::Ps && mirror_tables(shape, draw_seed);
+    let cascade = std::cell::LazyCell::new(|| cascade_shadow_tables(&native.code));
     let textured = fixed_counts && native.stage == HwStage::Ps && textured_draw(&native.code, draw_seed);
     let mut skipped = Vec::new();
+    let blend = native.stage == HwStage::Ps && decoration_blend(&native.code);
     let mut new_view = |w: &mut World, rng: &mut Rng, e: &Entry, label: String| {
         let other = shape.untyped.iter().find(|u| u.0 == e.place && seed % 2 == 0);
         let e = &Entry { kind: other.map_or(e.kind, |u| u.1), ..*e };
@@ -8940,9 +9774,61 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
         );
         let keep = match (e.place, e.kind) {
             (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Cs && bytes >= 500_000
+                    && let Some(BufferCase::Terrain { mesh: 2, params, counter }) = bounded
+                    && let Some(limit) = floating_vegetation_prefix(draw_seed, (params, counter), entry, stride) =>
+                bytes.min(limit),
+            // PreSkinSimGuides indexes one 336-byte instance with root word 3.
+            // Offset draws are at most 240. Directed poses select record zero.
+            (Place::Table { slot: 0, entry: 21 }, Kind::Structured(336))
+                if fixed_counts && !e.uav && native.stage == HwStage::Cs
+                    && let Some(BufferCase::GuidePose { slot }) = buffer_case(&native.code, shape)
+                    && shape.words.contains(&(Word::Constant { slot, dword: 3 }, Class::Offset))
+                    && !shape.fields.iter().any(|f| f.0 == (Word::Constant { slot, dword: 3 })) =>
+                bytes.min((ELEMENTS * 336) as usize),
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Cs && list.is_some()
-                    && bytes >= 500_000 && vehicle_resolve_table(&native.code, entry, stride) =>
+                    && seed <= RESOLVE_BASE + 20 && bytes >= 500_000 && vehicle_resolve_table(&native.code, entry, stride) =>
                 bytes.min((stride * ELEMENTS) as usize),
+            // These two variants also read a private table, through byte
+            // 900 of entry 35 and byte 3,156 of entry 52 respectively.
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if eight && !e.uav && bytes >= 500_000
+                    && matches!((entry, stride, native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()))),
+                        (35, 320, Some(0xf2fe0ede03ff512e)) | (52, 28, Some(0xa9d101f403ff3970))) =>
+                bytes.min((stride * ELEMENTS) as usize),
+            (Place::Table { slot: 0, entry: 81 }, Kind::Structured(144))
+                if eight && !e.uav && bytes >= 500_000
+                    && matches!(native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+                        Some(0x3f163aa103ff93ab | 0xedb93c5703ff8fb0 | 0xf2fe0ede03ff512e | 0xf58b57e703fe33b1)) =>
+                bytes.min((144 * ELEMENTS) as usize),
+            (Place::Table { slot: 1, entry: 2 }, Kind::Structured(24))
+                if eight && !e.uav && bytes >= 500_000
+                    && matches!(native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+                        Some(0x0e133ed503ff83f9 | 0x24f8e3ff03fef561 | 0x3fa168ef03fff373 | 0xa5c7419103ff4507
+                            | 0xb812005803febb57 | 0xdffedccc03ff5367 | 0xe5b6615103fe3502 | 0xfdebf66c03fe7909)) =>
+                bytes.min((24 * ELEMENTS) as usize),
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
+                    && matches!(draw_seed, 1..=4)
+                    && matches!((entry, stride), (50, 2044) | (55, 2048) | (83, 144))
+                    && matches!(native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+                        Some(0xb9232d4703febf3a)) =>
+                bytes.min((stride * ELEMENTS) as usize),
+            (Place::Table { slot: 0, entry }, Kind::Structured(stride))
+                if eight && !e.uav && bytes >= 500_000
+                    && (textured_table(entry, stride) || matches!((entry, stride), (1, 416) | (43, 64) | (47, 172))
+                        // Pedestrian decals reach byte 123504 of the 420-byte
+                        // table, beyond the ordinary 256-record prefix.
+                        || (native.code.get(16..24) == Some(&0x190088a603ffb5a4u64.to_le_bytes()[..])
+                            && matches!((entry, stride), (22, 60) | (34, 420) | (54, 32) | (85, 1472)))) => {
+                    let count = match entry {
+                        21 => 69632,
+                        48 | 53 => ELEMENTS,
+                        _ => 512,
+                    };
+                    bytes.min((stride * count) as usize)
+                },
             (Place::Table { slot: 0, entry }, Kind::Structured(stride))
                 if !e.uav && bytes >= 500_000 && (mirror || (textured && textured_table(entry, stride))) => {
                     let count = if matches!(entry, 48 | 53) { ELEMENTS } else { 512 };
@@ -8950,7 +9836,8 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
                 },
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
-                    && let Some(limit) = cascade_shadow_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                    && let Some(limit) = cascade_shadow_prefix(draw_seed, slot, entry, stride)
+                    && *cascade =>
                 bytes.min(limit),
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
@@ -8979,7 +9866,9 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
                 bytes.min(limit),
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
-                    && let Some(limit) = pedestrian_decal_prefix(&native.code, draw_seed, slot, entry, stride) =>
+                    && let Some(limit) = pedestrian_decal_prefix(&native.code, draw_seed, slot, entry, stride)
+                        .or_else(|| resolve_deferred_prefix(&native.code, draw_seed, slot, entry, stride))
+                        .or_else(|| dynamic_decal_prefix(&native.code, draw_seed, slot, entry, stride)) =>
                 bytes.min(limit),
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
@@ -8992,11 +9881,7 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
             // Pedestrian materials can read beyond record 320 of the 420-byte array.
             (Place::Table { slot, entry }, Kind::Structured(stride))
                 if fixed_counts && !e.uav && native.stage == HwStage::Ps && bytes >= 500_000
-                    && (1..=4).contains(&draw_seed)
-                    && matches!(native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
-                        Some(0xbc2e1cd103fff7dc | 0x23ccab0203feb1ce | 0x87b83dab03ff1945 | 0xb52d96c303fe772d
-                            | 0xa7b26caf03ff31cc | 0x742f21d403fe4fc7 | 0x0b5353aa03ff45bc | 0xdf59144403fe9d8a
-                            | 0x3b335aef03ff1905 | 0xf6e6110f03fefb2c))
+                    && deferred_pedestrian_draw(&native.code, draw_seed)
                     && matches!((slot, entry, stride),
                         (0, 1, 416) | (0, 2, 48) | (0, 22, 60) | (0, 24, 100) | (0, 37, 420) | (0, 50, 2044)
                         | (0, 55, 2048) | (0, 82, 256) | (0, 87, 1472) | (0, 89, 48) | (1, 2..=4, 128)) =>
@@ -9029,11 +9914,11 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
                 if atlas && !e.uav => bytes.min(512 * 512),
             (Place::Table { slot: 0, entry: 24 }, Kind::Structured(2048))
                 if atlas && !e.uav => bytes.min(2048),
-            // The four fixed draws reached at most byte 16,992 across
-            // both decoration layouts. Keep all 256 ordinary records.
+            // Keep all 256 ordinary records for the four fixed draws.
+            // Mutable counts and other seeds still need the full array.
             (Place::Table { slot: 1, entry }, Kind::Structured(304))
                 if fixed_counts && !e.uav && (1..=4).contains(&draw_seed)
-                    && native.stage == HwStage::Ps && decoration_records(shape, entry) =>
+                    && native.stage == HwStage::Ps && (decoration_records(shape, entry) || (blend && entry == 0)) =>
                 bytes.min(304 * ELEMENTS as usize),
             // Shadow index from bits 9..18 of the light flags.
             (Place::Table { slot: 0, entry: 0 }, Kind::Structured(136))
@@ -9259,6 +10144,12 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
         }
     }
     for (word, count) in counts {
+        // The first texture lookup divides the pixel position by this
+        // dimension. Keep the RNG draw and every nonzero value intact.
+        let count = match word {
+            Word::View { place: Place::Table { slot: 1, entry: 1 }, byte: 16 } if blend && count == 0 => SIDE,
+            _ => count,
+        };
         set(&mut w, &bases, word, count);
     }
     let same = shape.same.iter().filter_map(|&(q, pick)| Some((q, bases.iter().find(|b| b.0 == pick)?.1)));
@@ -9408,7 +10299,13 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
         if attachment_nodes(&native.code).is_some() {
             decal_attachment(&mut w, &bases);
         }
-        let _ = decal_stack(&native.code, &mut w);
+        let _ = particle_free_list(&native.code, &mut w);
+        // Random-triangle emitters share the stack but have no LDS ray reduction.
+        if matches!(&native.io, StageIo::Cs(io) if io.threads == [64, 1, 1] && io.lds_bytes() > 0) {
+            if decal_stack(&native.code, &mut w, draw_seed & 1 == 0).is_some() {
+                let _ = decal_rays(&mut w, draw_seed);
+            }
+        }
         let _ = probe_hits(&native.code, &mut w);
         let _ = voxel_tiles(&native.code, &mut w);
         let _ = temporal_viewport(&native.code, &mut w);
@@ -9501,6 +10398,10 @@ fn make_world(native: &NativeProgram, shape: &Shape, seed: u64, fixed_counts: bo
                 }
                 if (HAIR_GBUFFER + 1..=HAIR_GBUFFER + 4).contains(&seed) && hair_gbuffer(&native.code, shape) {
                     let _ = hair_pixels(&mut w, (seed - HAIR_GBUFFER) as u32);
+                }
+                if masked_depth(&native.code, shape) {
+                    let case = if (DEPTH_INPUT + 1..=DEPTH_INPUT + 4).contains(&seed) { (seed - DEPTH_INPUT) as u32 } else { 0 };
+                    let _ = masked_depth_pixels(&mut w, case);
                 }
                 if (DEPTH_INPUT + 1..=DEPTH_INPUT + 4).contains(&seed)
                     && let Some(resolve) = depth_input(&native.code, shape)
@@ -10180,15 +11081,21 @@ pub struct Console {
     /// with those a unit up and down: within a few units of the reference's
     /// there ([`Verdict::Regrouped`]).
     pub regrouped: Vec<(usize, usize)>,
+    /// All changed color components from a shared RGB scale replay.
+    pub regrouped_rgb: Vec<(usize, usize, u32)>,
     /// (buffer, dword, bits) produced by a loop reciprocal, mesh or pixel normalization replay.
     pub reciprocal_words: Vec<(usize, usize, u32)>,
     /// All words changed by taking fine derivatives for divergent
     /// 2D LOD queries. Compare the entire set bit for bit.
     pub fine_lod_words: Vec<(usize, usize, u32)>,
+    /// Full output delta for zero gradients in incomplete 2D LOD quads.
+    pub flat_lod_words: Vec<(usize, usize, u32)>,
     /// Complete set of changed words from a triangle edge replay.
     pub edge_words: Vec<(usize, usize, u32)>,
     /// Exact color words from the replay including implicit 2D sample conversion.
     pub sample_rtz_words: Vec<(usize, usize, u32)>,
+    /// Buffer, first RGB word and both replicated colors from the RTZ log2 replay.
+    pub log_rgb: Vec<(usize, usize, u32, u32)>,
     /// Complete live vertex channel from one fixed instruction replay.
     pub mixed_fma: Vec<(usize, usize, u32)>,
     /// The dwords (not `raced`) the order the groups and their waves run in
@@ -10196,16 +11103,33 @@ pub struct Console {
     /// running them in another order ([`run_console`]): compared as each
     /// buffer's multiset ([`Verdict::AppendOrder`]).
     pub appended: Vec<(usize, usize)>,
-    /// Complete alternate dispatches for two-group decal and particle allocators.
-    /// When present, each device must match one whole result exactly.
+    /// One scalar append buffer produced by issuing the upper warp first.
+    pub upper_append: Option<(usize, Arc<Vec<u8>>)>,
+    /// Alternate allocation schedules. Each dispatch must match one
+    /// complete schedule across every buffer in the comparison.
+    pub allocation_slots: Vec<(usize, usize)>,
+    /// With an empty slot list compare all output bits. Otherwise check
+    /// the union of schedule-dependent words exactly and judge the rest
+    /// normally, including all floating point and race checks.
     pub allocations: Option<Vec<Vec<Mismatch>>>,
     /// Integer reductions and single-writer swaps. Compare every bit even if nearby floats
     /// would compare equal.
     pub sums: Vec<(usize, usize)>,
+    /// Entire outputs that require integer comparisons. Keep only buffer
+    /// indices here instead of storing a pair of indices for every dword.
+    pub bitwise_buffers: Vec<usize>,
     /// Packed colors or tile records carried by float views. Compare every bit.
     pub packed_output: Option<usize>,
+    /// Compute graph tensors stored as pairs of binary16 values in uint views.
+    pub graph_halves: Vec<usize>,
+    /// CS_InitSimBuffer writes three half components at byte 24 of each 36-byte record.
+    pub sim_rows: Option<usize>,
+    /// Raw CS_UpdatePosePosition buffer and byte offset of its first 16-byte record.
+    pub pose_rows: Option<(usize, usize)>,
     /// Complete packed output from the isolated RTZ replay, when available.
     pub packed_rtz: Option<Arc<Vec<u8>>>,
+    /// Complete probe output with alternate NaN bits on invalid log inputs.
+    pub probe_nan: Option<Arc<Vec<u8>>>,
     /// What of the program the first run took ([`took`]).
     pub took: Took,
     /// Each lane's ray-tracing node tests ([`run_console`]): the node's
@@ -10218,7 +11142,7 @@ pub struct Console {
 
 impl From<Vec<Vec<u8>>> for Console {
     fn from(buffers: Vec<Vec<u8>>) -> Self {
-        Console { buffers: buffers.into_iter().map(Arc::new).collect(), raced: Vec::new(), approximate: None, nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), reciprocal_words: Vec::new(), fine_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), mixed_fma: Vec::new(), sums: Vec::new(), packed_output: None, packed_rtz: None, appended: Vec::new(), allocations: None, took: Took::default(), rays: Vec::new(), unstreamed: Vec::new() }
+        Console { buffers: buffers.into_iter().map(Arc::new).collect(), raced: Vec::new(), approximate: None, nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), reciprocal_words: Vec::new(), fine_lod_words: Vec::new(), flat_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), log_rgb: Vec::new(), regrouped_rgb: Vec::new(), mixed_fma: Vec::new(), sums: Vec::new(), bitwise_buffers: Vec::new(), packed_output: None, graph_halves: Vec::new(), sim_rows: None, pose_rows: None, packed_rtz: None, probe_nan: None, appended: Vec::new(), upper_append: None, allocation_slots: Vec::new(), allocations: None, took: Took::default(), rays: Vec::new(), unstreamed: Vec::new() }
     }
 }
 
@@ -10245,7 +11169,7 @@ impl From<Vec<Vec<u8>>> for Console {
 /// group left), found by running again with other bytes there
 /// ([`LDS_FILLS`]). A program
 /// with atomics that hand out what they found ([`hands_out`]) runs them
-/// rotated instead ([`interp::Order::Rotated`]), every place moved (the
+/// in reverse for sparse range reservations and otherwise rotated ([`interp::Order::Rotated`]), every place moved (the
 /// middle of an odd number reversed keeps its slots): the dwords that differ
 /// then are [`Console::appended`], but in a buffer where they then hold
 /// other values, not the same in another order: which of the list show hangs
@@ -10353,7 +11277,10 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
     let multiple_waves = matches!(&native.io, StageIo::Cs(io)
         if io.threads.iter().map(|&n| n as usize).product::<usize>() > lanes);
     let hands = has(&|name| hands_out(name) && (multiple_waves || !name.starts_with("ds_")));
-    let order = if hands { interp::Order::Rotated } else { interp::Order::Reversed };
+    // Rotating wave zero past the other waves leaves a sparse append
+    // unchanged when wave zero emits nothing. Reverse all reservations.
+    let ranges = hands && range_append(&native.code);
+    let order = if hands && !ranges { interp::Order::Rotated } else { interp::Order::Reversed };
     let (reordered, recontended, _, _, by, _) = run_groups(native, w, w.groups, How { order, ..How::default() })?;
     raced.extend(contended_dwords(w, &recontended));
     raced.sort_unstable();
@@ -10506,8 +11433,14 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
     }
     raced.sort_unstable();
     raced.dedup();
-    if native.code.get(16..24) == Some(&0xe66aa6e203fe3160u64.to_le_bytes()[..]) {
-        sums.extend(water_seed_words(w).ok_or("missing WaterSim particle pool")?);
+    // Both the generator and the emitter store an integer seed.
+    // Filter tolerances must never decide equality of those bits.
+    if ranges {
+        for entry in [1, 4] {
+            if let Some(words) = water_seed_words(w, entry) {
+                sums.extend(words);
+            }
+        }
     }
     if let Some(tag) = native.code.get(16..24)
         && integer_attributes(u64::from_le_bytes(tag.try_into().unwrap()))
@@ -10535,9 +11468,8 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
         let (slot, entry) = match u64::from_le_bytes(id.try_into().ok()?) {
             _ if skin_nodes => (0, 36),
             tag if LIGHT_ATLASES.contains(&tag) => (1, 13),
-            // CS_Primary_CompressLQ writes packed block endpoints and
-            // indices. Compare the bits or one complete RTZ replay.
-            0x09e5e59703ffe9fa => (1, 0),
+            // Both encoder qualities require one complete packed result.
+            _ if interp::packed_probe(native) => (1, 0),
             // CS_ScreenProbe_RayMiss replicates an RGB9E5 word at 0x8290.
             SCREEN_PROBE_MISS => (1, 14),
             // RayPrePass writes two 12-bit octahedral coordinates and
@@ -10572,6 +11504,45 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
     // groups can claim two, even when the final stack height is identical.
     let at = |i, bits: u64| native.code.get(i..i + 8) == Some(&bits.to_le_bytes()[..]);
     let mut allocations = None;
+    let mut allocation_slots = Vec::new();
+    // Two warps may pop records in one order and append the IDs in
+    // another. Keep complete executions, never a per-record choice.
+    if native.wave64 && atomic == Some("add") && counters.values().any(|&n| n > 1) && !wide {
+        let mut orders = Vec::new();
+        if counters.values().any(|&n| n > 32) && let Some(pop) = stack_pop(&native.code) {
+            let adds = native.code.as_chunks::<4>().0.iter().enumerate()
+                .filter(|(_, w)| **w == 0xe0c84000u32.to_le_bytes())
+                .map(|(i, _)| i * 4).collect::<Vec<_>>();
+            if adds.len() == 2 && adds[0] == pop {
+                orders.extend([interp::Order::UpperHalfFirst, interp::Order::UpperHalfAt(pop), interp::Order::UpperHalfAt(adds[1])]);
+            }
+        }
+        // An atomic slot plus a base index selects a uint4 append.
+        if native.code.as_chunks::<4>().0.windows(11).any(|words| {
+            let at = |i: usize| u32::from_le_bytes(words[i]);
+            let slot = (at(1) >> 8) & 255;
+            let index = (at(6) >> 17) & 255;
+            at(0) == 0xe0c84000 && at(6) & 0xfe01ff80 == (0x4a000000 | slot << 9)
+                && at(9) == 0xe01c2000 && at(10) & 255 == index
+        }) {
+            orders.push(interp::Order::UpperHalfFirst);
+        }
+        let independent = orders.len() == 3;
+        let mut alternatives = Vec::new();
+        for order in orders {
+            let other = run(w.groups, How { order, ..How::default() })?.0;
+            let delta = compare_by(&console.buffers, &other, &[], |_, _, _| false);
+            if !delta.is_empty() && !alternatives.contains(&delta) { alternatives.push(delta); }
+        }
+        if !alternatives.is_empty() {
+            if independent {
+                allocation_slots = alternatives.iter().flatten().map(|m| (m.buffer, m.dword)).collect();
+                allocation_slots.sort_unstable();
+                allocation_slots.dedup();
+            }
+            allocations = Some(alternatives);
+        }
+    }
     // The static model and box emitters reserve up to 64 records per
     // group with one atomic add. A full buffer can truncate whichever
     // reservation comes second. Require one entire dispatch in either
@@ -10582,16 +11553,16 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
             allocations = Some(vec![delta]);
         }
     }
-    if w.groups == [2, 1, 1] && at(0x1520, 0xfa0000a0_f4080714) && at(0x1678, 0x3fffffff_360c1eff)
-        && at(0x16e8, 0x80070a0f_e0c86000) && at(0x18b8, 0x0b060f00_e0300000)
-        && at(0x1bb8, 0x80070000_e0300000)
+    if w.groups == [2, 1, 1] && native.wave64 && !wide
+        && matches!(&native.io, StageIo::Cs(io) if io.threads == [64, 1, 1] && io.lds_bytes() > 0)
+        && let Some(pauses) = decal_pauses(&native.code)
     {
         let mut alternatives = Vec::new();
         // Reverse the serial run, then try both orders independently
         // at the stack pop, ID increment, secondary allocation and
         // stack return. Each result is a single actual execution.
         for order in 0..=16 {
-            let result = run(w.groups, How { decal_order: Some(order), ..How::default() })?.0;
+            let result = run(w.groups, How { decal_order: Some((order, pauses)), ..How::default() })?.0;
             // Keep only the changed words. The two records can be
             // a few hundred bytes in a multi-megabyte buffer.
             let delta = compare_by(&console.buffers, &result, &[], |_, _, _| false);
@@ -10601,7 +11572,81 @@ fn console_nudged(native: &NativeProgram, w: &World, wide: bool) -> Result<Conso
         }
         allocations = Some(alternatives);
     }
-    Ok(Console { packed_output, packed_rtz, sums, appended, allocations, rays, ..console })
+    // The UINT view carries pairs of binary16 values. Check each half
+    // independently, permitting only the existing canonical NaN encoding.
+    let mut graph_halves = Vec::new();
+    if native.stage == HwStage::Cs && w.views.iter().any(|v| v.uav && v.kind == Kind::Typed(69))
+        && shaders::gfx10::decode(&native.patched_code()).is_ok_and(|insts| {
+            shaders::native::half_row_math(insts.iter().filter_map(|i| i.name()))
+        })
+    {
+        for view in &w.views {
+            if view.uav && view.kind == Kind::Typed(69) && !graph_halves.contains(&view.buffer) {
+                graph_halves.push(view.buffer);
+            }
+        }
+    }
+    // Four CS_InitSimBuffer variants pack three v_fma_mixlo_f16 results
+    // and quantized fields in buffer_store_dwordx2 at offset 24.
+    let sim_rows = native.code.get(16..24).and_then(|tag| {
+        match u64::from_le_bytes(tag.try_into().ok()?) {
+            0x3c04c00503ff832b | 0x13469edc03ffa9fc | 0x031e07af03fe93ef | 0x3b90bd7f03fedbc4 => {}
+            _ => return None,
+        }
+        let table = w.tables.iter().find(|t| t.slot == 0)?;
+        let view = w.views.get((*table.entries.get(33)?)?)?;
+        (view.uav && view.kind == Kind::Structured(36)).then_some(view.buffer)
+    });
+    let pose_rows = native.code.get(16..24).and_then(|tag| {
+        match u64::from_le_bytes(tag.try_into().ok()?) {
+            0xc247719103ff19ee | 0x19827bfa03fe851c | 0x72ec7ba703ff2d84 => {}
+            _ => return None,
+        }
+        let table = w.tables.iter().find(|t| t.slot == 0)?;
+        let input = w.views.get((*table.entries.get(21)?)?)?;
+        let output = w.views.get((*table.entries.get(36)?)?)?;
+        if !output.uav || output.kind != Kind::Raw { return None; }
+        // The selected descriptor carries the raw destination at byte 252.
+        let index = *w.constants.first()?.1.get(3)? as usize;
+        let field = index.checked_mul(336)?.checked_add(252)?;
+        let bytes = w.buffers[input.buffer].bytes.get(field..)?.get(..4)?;
+        Some((output.buffer, u32::from_le_bytes(bytes.try_into().ok()?) as usize))
+    });
+    let probe_nan = if let Some(k) = packed_output && interp::packed_probe(native) {
+        let (out, ..) = run(w.groups, How { probe_nan: true, ..How::default() })?;
+        (out[k] != console.buffers[k]).then(|| Arc::clone(&out[k]))
+    } else { None };
+    // A single wave can be the only producer even in a multi-group
+    // dispatch. Rotating whole waves then leaves every append in place.
+    // Check a split wave only when no existing schedule explains a list.
+    let mut console = console;
+    if w.views.iter().any(|v| v.uav && v.kind == Kind::Structured(8))
+        && packed_water_records(&native.code)
+    {
+        console.bitwise_buffers.extend(w.views.iter()
+            .filter(|v| v.uav && matches!(v.kind, Kind::Raw | Kind::Structured(8)))
+            .map(|v| v.buffer));
+    }
+    if hands && native.wave64 && allocations.is_none() && appended.is_empty() && !wide
+        && w.views.iter().any(|v| v.uav && v.kind == Kind::Structured(4))
+    {
+        let (upper, conflicts, ..) = run_groups(native, w, w.groups, How {
+            order: interp::Order::UpperHalfFirst, ..How::default()
+        })?;
+        let mut changed = upper.iter().zip(&console.buffers).enumerate().filter(|(_, (a, b))| a != b);
+        if let Some((k, (after, before))) = changed.next()
+            && changed.next().is_none()
+            && w.views.iter().any(|v| v.buffer == k && v.uav && v.kind == Kind::Structured(4))
+            && !console.raced.iter().any(|d| d.0 == k)
+            && !contended_dwords(w, &conflicts).iter().any(|d| d.0 == k)
+            && let Some(slots) = scalar_append_slots(before, after)
+        {
+            appended.extend(slots.into_iter().map(|i| (k, i)));
+            console.bitwise_buffers.push(k);
+            console.upper_append = Some((k, Arc::clone(after)));
+        }
+    }
+    Ok(Console { packed_output, packed_rtz, probe_nan, graph_halves, sim_rows, pose_rows, sums, appended, allocation_slots, allocations, rays, ..console })
 }
 
 /// The console's run `buffers` with its side runs, `run` one as its `How` says: those
@@ -10624,7 +11669,10 @@ fn sided(
         let legacy = names().any(|n| interp::plain(n) != n);
         let narrows = insts.iter().any(|i| interp::narrows_at(i, native.wave64));
         let sites = names().filter(|n| interp::nudged_site(n)).count() as u32;
-        let sines = names().any(|n| matches!(n, "v_sin_f32" | "v_cos_f32"));
+        let sines = [
+            wide && names().any(|n| matches!(n, "v_sin_f16" | "v_cos_f16")),
+            names().any(|n| matches!(n, "v_sin_f32" | "v_cos_f32")),
+        ];
         let loop_rcp = wide && took.steps.iter().any(|(from, to)| from > to)
             && names().any(|n| n == "v_rcp_f32");
         (fuses, legacy, narrows, sites, sines, loop_rcp)
@@ -10661,7 +11709,7 @@ fn sided(
     let picked = if took.picks { Some(run(How { picked: true, ..How::default() })?).filter(|p| *p != buffers) } else { None };
     let side = |run| shared(&buffers, run);
     let (nudged, unfused, plain, narrowed, picked) = (nudged.into_iter().map(side).collect(), unfused.map(side), plain.map(side), narrowed.into_iter().map(side).collect(), picked.map(side));
-    Ok(Console { buffers, raced, approximate: Some(approximate), nudged, unfused, plain, met, narrowed, picked, regrouped, reciprocal_words, fine_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), mixed_fma: Vec::new(), sums: Vec::new(), packed_output: None, packed_rtz: None, appended: Vec::new(), allocations: None, took, rays: Vec::new(), unstreamed: Vec::new() })
+    Ok(Console { buffers, raced, approximate: Some(approximate), nudged, unfused, plain, met, narrowed, picked, regrouped, reciprocal_words, fine_lod_words: Vec::new(), flat_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), log_rgb: Vec::new(), regrouped_rgb: Vec::new(), mixed_fma: Vec::new(), sums: Vec::new(), bitwise_buffers: Vec::new(), packed_output: None, graph_halves: Vec::new(), sim_rows: None, pose_rows: None, packed_rtz: None, probe_nan: None, appended: Vec::new(), upper_append: None, allocation_slots: Vec::new(), allocations: None, took, rays: Vec::new(), unstreamed: Vec::new() })
 }
 
 /// A side run's buffers, those it leaves as the first run's `buffers` sharing their bytes.
@@ -10721,6 +11769,22 @@ fn halves<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(native: &NativeProgram, b
     Ok(disagreements(buffers, &runs))
 }
 
+// Require a permutation, including duplicate IDs. Retain the precise
+// schedule too, so an arbitrary third permutation cannot pass.
+fn scalar_append_slots(before: &[u8], after: &[u8]) -> Option<Vec<usize>> {
+    if before.len() != after.len() || before.len() % 4 != 0 { return None; }
+    let mut slots = Vec::new();
+    let mut counts = std::collections::BTreeMap::new();
+    for (i, (a, b)) in before.chunks_exact(4).zip(after.chunks_exact(4)).enumerate() {
+        if a != b {
+            slots.push(i);
+            *counts.entry(a).or_insert(0i64) += 1;
+            *counts.entry(b).or_insert(0i64) -= 1;
+        }
+    }
+    (!slots.is_empty() && counts.values().all(|&n| n == 0)).then_some(slots)
+}
+
 /// Whether instruction `name` is an atomic that may hand out what it found
 /// (a counter's slot): a buffer, global or image one, or an LDS one that
 /// returns.
@@ -10742,18 +11806,23 @@ fn hands_out(name: &str) -> bool {
 /// host that does not fuse rounds the products the nudges move first). Every site alike
 /// also with sines and cosines a unit off ([`interp::Memory::nudge_fine`]).
 /// And the nudged runs' buffers ([`Console::nudged`]).
-fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(sites: u32, sines: bool, baseline: Option<&[B]>, buffers: &[B], wide: bool, mut run: impl FnMut(How) -> Result<Vec<B>, String>) -> Result<(Vec<(usize, usize)>, Vec<Vec<B>>), String> {
+fn nudged_dwords<B: std::borrow::Borrow<Vec<u8>> + PartialEq>(sites: u32, [half_trig, sines]: [bool; 2], baseline: Option<&[B]>, buffers: &[B], wide: bool, mut run: impl FnMut(How) -> Result<Vec<B>, String>) -> Result<(Vec<(usize, usize)>, Vec<Vec<B>>), String> {
     if sites == 0 {
         return Ok(Default::default());
     }
     let bits = u32::BITS - (sites - 1).leading_zeros();
-    let flips: Vec<_> = std::iter::once(None).chain(wide.then(|| std::iter::once(0).chain((0..bits).map(|b| 1 << b)).map(Some)).into_iter().flatten()).collect();
+    // A zero mask never reverses a nudge. It only changes sine and
+    // cosine to perturb the argument instead of the result.
+    let masks = (0..if wide { bits } else { 0 }).map(|b| 1 << b);
+    let flips = std::iter::once(None).chain((wide && (half_trig || sines)).then_some(Some(0))).chain(masks.clone().map(Some));
+    let subsets = masks.flat_map(|mask| [true, false].map(|set| (Some(mask), Some(set))));
+    let probes = flips.map(|flip| (flip, None)).chain(subsets);
     let fuses = wide && baseline.is_some();
     let (mut found, mut nudged) = (Vec::new(), Vec::new());
     for unfused in [false, true].into_iter().take(1 + usize::from(fuses)) {
         let first = if unfused { baseline.unwrap() } else { buffers };
         let mut runs = Vec::new();
-        for (flip, moved) in flips.iter().map(|&f| (f, None)).chain(flips.iter().skip(2).flat_map(|&f| [(f, Some(true)), (f, Some(false))])) {
+        for (flip, moved) in probes.clone() {
             for (nudge, fine) in [1, -1].into_iter().flat_map(|n| [(n, false), (n, true)]).filter(|&(_, fine)| !fine || sines && flip.is_none()) {
                 runs.push(run(How { nudge, flip, moved, fine, unfused, ..How::default() })?);
             }
@@ -10797,8 +11866,10 @@ fn lds_decided(w: &World, buffers: &[Arc<Vec<u8>>], filled: &[Vec<Arc<Vec<u8>>>]
 /// regroupable products nudged, groups and waves in another order.
 #[derive(Debug, Clone, Copy, Default)]
 struct How {
+    probe_nan: bool,
+    separate_lane_writes: bool,
     precise_edges: bool,
-    decal_order: Option<u8>,
+    decal_order: Option<(u8, [usize; 3])>,
     lds: u8,
     varied_lds: bool,
     mip_scratch: u32,
@@ -10808,7 +11879,8 @@ struct How {
     fine: bool,
     reciprocal_ties: i32,
     rsq_midpoint: bool,
-    rsq_sites: &'static [usize],
+    log_site: Option<usize>,
+    pixel_rsq: bool,
     unfused: bool,
     split_sites: &'static [usize],
     plain: bool,
@@ -10820,7 +11892,9 @@ struct How {
     only: Option<u64>,
     zeroed: bool,
     alone: bool,
+    zero_missing_quad: bool,
     fine_lod: bool,
+    flat_lod: bool,
     sample_rtz: bool,
 }
 
@@ -10955,15 +12029,30 @@ pub struct Took {
     /// Whether an implicit derivative or a DPP took the older values of a lane turned off
     /// ([`interp::Memory::alone`]).
     pub alone: bool,
+    /// A compute gradient used coordinates from a lane that was off.
+    pub stale_quad: bool,
     /// A 2D level query encountered stale coordinates.
     pub stale_lod: bool,
+    /// A partial mipmapped 2D sample or a level query with stale coordinates.
+    pub incomplete_lod: bool,
     /// An implicit or bias-adjusted 2D sample returned half values.
     pub sampled_half: bool,
+    /// Volume texture lookups in the primary reference run, counted per lane.
+    pub volume_lanes: usize,
+    /// Nonfinite 3D coordinates on each axis, before device filtering.
+    pub volume_nonfinite: [usize; 3],
     /// Whether a NaN result had two NaN sources ([`interp::picks`]).
     pub picks: bool,
 }
 
 impl Took {
+    fn volume_sample(&mut self, at: [f32; 3]) {
+        self.volume_lanes += 1;
+        for (count, value) in self.volume_nonfinite.iter_mut().zip(at) {
+            *count += usize::from(!value.is_finite());
+        }
+    }
+
     /// Adds the instructions, steps, ways compares came out and buffers `t` took.
     pub fn add(&mut self, t: &Took) {
         self.ran.extend(&t.ran);
@@ -11061,6 +12150,8 @@ impl Noted {
 }
 
 impl interp::Memory for Noted {
+    fn separate_lane_writes(&self) -> bool { self.how.separate_lane_writes }
+
     fn precise_edges(&self) -> bool {
         self.how.precise_edges
     }
@@ -11202,8 +12293,12 @@ impl interp::Memory for Noted {
         self.how.fine
     }
 
-    fn rsq_sites(&self) -> &'static [usize] {
-        self.how.rsq_sites
+    fn log_site(&self) -> Option<usize> {
+        self.how.log_site
+    }
+
+    fn pixel_rsq(&self) -> bool {
+        self.how.pixel_rsq
     }
 
     fn rsq_midpoint(&self) -> bool {
@@ -11221,6 +12316,8 @@ impl interp::Memory for Noted {
     fn unfused(&self) -> bool {
         self.how.unfused
     }
+
+    fn probe_nan(&self) -> bool { self.how.probe_nan }
 
     fn narrowed(&self) -> bool {
         self.how.narrowed
@@ -11259,6 +12356,11 @@ impl interp::Memory for Noted {
         self.how.sample_rtz
     }
 
+    fn flat_lod(&mut self) -> bool {
+        self.took.incomplete_lod = true;
+        self.how.flat_lod
+    }
+
     fn fine_lod(&mut self) -> bool {
         self.took.stale_lod = true;
         self.how.fine_lod
@@ -11270,12 +12372,22 @@ impl interp::Memory for Noted {
         }
     }
 
+    fn zero_missing_quad(&mut self) -> bool {
+        self.took.stale_quad = true;
+        self.how.zero_missing_quad
+    }
+
     fn alone(&mut self) -> bool {
         self.took.alone = true;
         self.how.alone
     }
 
     fn sample(&mut self, s: &interp::Sample) -> Option<Result<Vec<[f32; 4]>, String>> {
+        if s.image.ty == 10 {
+            for lane in &s.lanes {
+                self.took.volume_sample(lane.at);
+            }
+        }
         crate::oracle::sample(s, self.mem.bytes(s.image.base).unwrap_or_default())
     }
 
@@ -11341,9 +12453,9 @@ fn run_noted(native: &NativeProgram, w: &World, groups: [u32; 3], how: How) -> R
     let d = interp::Dispatch { program: native, user_sgprs, groups };
     match mem.how.decal_order {
         None => interp::run_compute(&d, &mut mem),
-        Some(16) => interp::run_pair(&d, &mut mem, true, &[]),
-        Some(mask) => {
-            let pauses = [(0x16e8, mask & 2 != 0), (0x18b8, mask & 4 != 0), (0x1bb8, mask & 8 != 0)];
+        Some((16, _)) => interp::run_pair(&d, &mut mem, true, &[]),
+        Some((mask, [id, reserve, release])) => {
+            let pauses = [(id, mask & 2 != 0), (reserve, mask & 4 != 0), (release, mask & 8 != 0)];
             interp::run_pair(&d, &mut mem, mask & 1 != 0, &pauses)
         }
     }.map_err(interp_error)?;
@@ -11649,7 +12761,63 @@ fn mesh_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resul
     // every live vertex together, including words the primary rules
     // already explain. Never choose a rounding mode per word.
     let tag = native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    // Three bone contributions accumulate into a 3x3 basis before the
+    // direction transform. The fourth column translates positions only.
+    // Keep the whole exported direction together, including unchanged words.
+    const fn skin_basis(start: usize) -> [usize; 27] {
+        let mut sites = [0; 27];
+        let mut i = 0;
+        while i < sites.len() {
+            sites[i] = start + (i / 9) * 108 + (i / 3 % 3) * 20 + (i % 3) * 4;
+            i += 1;
+        }
+        sites
+    }
+    const MIRROR_BASIS: &[usize] = &skin_basis(3284);
+    const FIRE_BASIS: &[usize] = &skin_basis(3300);
+    const SKIN_D_LATE_BASIS: &[usize] = &skin_basis(2748);
+    const SKIN_D_BASIS: &[usize] = &skin_basis(2108);
     let (sites, channels): (&[usize], &[(usize, u8, u8)]) = match tag {
+        Some(0xc28384e303ff278c) => (MIRROR_BASIS, &[(32, 38, 0), (33, 38, 1), (34, 38, 2)]),
+        Some(0xccf142aa03ff0d59) => (MIRROR_BASIS, &[(36, 38, 0), (37, 38, 1), (38, 38, 2)]),
+        Some(0x6df6b02003ff8d71) => (FIRE_BASIS, &[(36, 37, 0), (37, 37, 1), (38, 37, 2)]),
+        Some(0xea1359cd03fead6e) => (SKIN_D_BASIS, &[(28, 36, 0), (29, 36, 1), (30, 36, 2), (31, 36, 3)]),
+        // Instanced deferred position and parameter 37 share the decoded
+        // vertex and instance matrix. Only the clip transform also splits.
+        Some(0xa3b0850203fefdd9) => (&[
+            548, 560, 568, 896, 900, 904, 908, 912, 916, 920, 924,
+            976, 980, 984, 988, 1008, 1012, 1016, 1020, 1040, 1044, 1048, 1052,
+        ], &[
+            (0, 12, 0), (1, 12, 1), (2, 12, 2), (3, 12, 3),
+            (24, 37, 0), (25, 37, 1), (26, 37, 2), (27, 37, 3),
+        ]),
+        // Spatter and Fire split the three vertex decode operations
+        // before projecting parameter 39. Fire exports only XYZ.
+        Some(0x5e1b1d4203ff7d39) => (&[780, 792, 800],
+            &[(44, 39, 0), (45, 39, 1), (46, 39, 2), (47, 39, 3)]),
+        Some(0xb04056f103fe6772) => (&[1336, 1344, 1352],
+            &[(44, 39, 0), (45, 39, 1), (46, 39, 2)]),
+        // SkinD uses the same XYZ basis layout at a different offset.
+        Some(0xf02e902403ffa3e0) => (SKIN_D_LATE_BASIS,
+            &[(28, 36, 0), (29, 36, 1), (30, 36, 2), (31, 36, 3)]),
+        // Skin transmission splits the basis accumulation and the two
+        // subsequent multiply-adds per row of the position transform.
+        Some(0x984fd74503fe31f3) => (&[
+            2376, 2380, 2384, 2396, 2400, 2404, 2416, 2420, 2424,
+            2484, 2488, 2492, 2504, 2508, 2512, 2524, 2528, 2532,
+            2592, 2596, 2600, 2612, 2616, 2620, 2632, 2636, 2640,
+            2680, 2684, 2688, 2700, 2704, 2716,
+        ], &[(44, 39, 0), (45, 39, 1), (46, 39, 2)]),
+        // Spatter prepass splits only the position transform.
+        Some(0xd7ab86a403fe6fdc) => (&[2516, 2524, 2532, 2536, 2544, 2568],
+            &[(36, 37, 0), (37, 37, 1), (38, 37, 2)]),
+        // Split the vertex decode feeding the full skinned export.
+        Some(0x4f4aa7f603ffc922) => (&[1096, 1112, 1120],
+            &[(24, 35, 0), (25, 35, 1), (26, 35, 2), (27, 35, 3)]),
+        // TransformSkin decodes Z, X, Y with scale s6/s4/s5 and bias
+        // s2/s0/s1. Check all four components of parameter 43 together.
+        Some(0x1a818fb203fe632c | 0xb5d8fc1103ff5314 | 0xf1c6225503fe5728 | 0xff3a525d03feed9f) =>
+            (&[0x214, 0x220, 0x228], &[(52, 43, 0), (53, 43, 1), (54, 43, 2), (55, 43, 3)]),
         Some(0xbd8708e303fe4758) => (&[0x2a4, 0x2ac], &[(28, 36, 0)]),
         Some(0x0e2fff9c03ff8be1) => (&[0x260, 0x268],
             &[(40, 39, 0), (41, 39, 1), (42, 39, 2), (43, 39, 3)]),
@@ -11707,10 +12875,221 @@ fn mesh_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resul
             &[(56, 44, 0), (57, 44, 1), (58, 44, 2), (59, 44, 3)]),
         // Alpha prepass. Replay the three input coordinates together
         // and require the entire projected vector on every live vertex.
-        Some(0x564bc4d703ff236a) => (&[0x2a0, 0x2a8, 0x2b0],
+        Some(0x564bc4d703ff236a | 0xe202b33303ff0b6d) => (&[0x2a0, 0x2a8, 0x2b0],
             &[(52, 40, 0), (53, 40, 1), (54, 40, 2), (55, 40, 3)]),
         Some(0xcc784e9d03fff1e3) => (&[0x280, 0x288],
             &[(32, 36, 0), (33, 36, 1), (34, 36, 2), (35, 36, 3)]),
+        // TransformD, mirror and terrain variants split the XYZ scale and bias
+        // (s4..6 and s0..2). Require every component of the affected parameter
+        // on all live vertices. Position exports are outside this replay.
+        Some(0x87a4b67d03ff333b) => (&[0x244, 0x250, 0x258],
+            &[(52, 44, 0), (53, 44, 1), (54, 44, 2), (55, 44, 3)]),
+        Some(0x0d55fe0903ff8b61 | 0x13b2e3aa03ffe10c | 0x85f0b18f03ffb1b1
+            | 0x8fa8306c03ffd3c5 | 0x9175bd8603fe71df
+            | 0x58b3e1e503ff0f55 | 0xd2545c1d03ff27cc | 0xdbc24cf403fff5c8
+            | 0x4334fc2b03febd60) => (&[0x278, 0x284, 0x28c],
+            &[(36, 38, 0), (37, 38, 1), (38, 38, 2), (39, 38, 3)]),
+        Some(0x6508aae503fea7b7) => (&[0x278, 0x284, 0x28c],
+            &[(40, 38, 0), (41, 38, 1), (42, 38, 2), (43, 38, 3)]),
+        Some(0x9691dd5003ff8384) => (&[0x278, 0x284, 0x28c],
+            &[(44, 40, 0), (45, 40, 1), (46, 40, 2), (47, 40, 3)]),
+        Some(0xfa5a698c03ffcd22) => (&[0x288, 0x294, 0x29c],
+            &[(36, 37, 0), (37, 37, 1), (38, 37, 2), (39, 37, 3)]),
+        Some(0xfa91048f03ff67f4) => (&[0x3ac, 0x3b4, 0x3bc],
+            &[(28, 38, 0), (29, 38, 1), (30, 38, 2), (31, 38, 3)]),
+        // Additional layouts of the same decode. The terrain path at 0x34c
+        // uses s8..10 and s4..6 for scale and bias.
+        Some(0xb9672d1803fe8d40) => (&[0x1c4, 0x1d0, 0x1d8],
+            &[(16, 35, 0), (17, 35, 1), (18, 35, 2), (19, 35, 3)]),
+        Some(0x458f27bf03ffb191) => (&[0x34c, 0x368, 0x378],
+            &[(28, 38, 0), (29, 38, 1), (30, 38, 2), (31, 38, 3)]),
+        Some(0x1322d58403ffc902) => (&[0x3bc, 0x3c4, 0x3cc],
+            &[(36, 40, 0), (37, 40, 1), (38, 40, 2), (39, 40, 3)]),
+        // TransformPV at 0x268 uses s12..14 and s8..10 for the same XYZ decode.
+        Some(0x9df8051903ff851f) => (&[0x220, 0x228, 0x230],
+            &[(8, 33, 0), (9, 33, 1), (10, 33, 2), (11, 33, 3)]),
+        Some(0xa4829ad603ffa3b9) => (&[0x268, 0x284, 0x294],
+            &[(16, 35, 0), (17, 35, 1), (18, 35, 2), (19, 35, 3)]),
+        Some(0x3bd349ca03fec3a8) => (&[0x278, 0x284, 0x28c],
+            &[(32, 37, 0), (33, 37, 1), (34, 37, 2), (35, 37, 3)]),
+        Some(0x7f18ddcf03fea916 | 0xdcf9398a03fe8fe3) => (&[0x278, 0x284, 0x28c],
+            &[(36, 37, 0), (37, 37, 1), (38, 37, 2), (39, 37, 3)]),
+        Some(0xac93429b03ffeb1f) => (&[0x278, 0x284, 0x28c],
+            &[(60, 43, 0), (61, 43, 1), (62, 43, 2), (63, 43, 3)]),
+        Some(0xcd24187103ffd9c2) => (&[0x27c, 0x284, 0x28c],
+            &[(40, 39, 0), (41, 39, 1), (42, 39, 2), (43, 39, 3)]),
+        Some(0xbdfc265403feef59) => (&[0x27c, 0x284, 0x28c],
+            &[(44, 40, 0), (45, 40, 1), (46, 40, 2), (47, 40, 3)]),
+        Some(0xfd356c2003fe99f4) => (&[0x2d8, 0x2e4, 0x2ec],
+            &[(44, 39, 0), (45, 39, 1), (46, 39, 2), (47, 39, 3)]),
+        Some(0x556cf56903ffb520) => (&[0x2f0, 0x2fc, 0x304],
+            &[(52, 42, 0), (53, 42, 1), (54, 42, 2), (55, 42, 3)]),
+        // Replay the split XYZ vertex decode against all four components of the parameter.
+        Some(0xd202f86603fea7b2) => (&[0x278, 0x284, 0x28c],
+            &[(40, 39, 0), (41, 39, 1), (42, 39, 2), (43, 39, 3)]),
+        Some(0xa82a223203ff196c | 0xbb85340e03fffda7) => (&[0x390, 0x3b4, 0x3bc],
+            &[(32, 39, 0), (33, 39, 1), (34, 39, 2), (35, 39, 3)]),
+        Some(0x1523879303feb5ee) => (&[0x3a0, 0x3bc, 0x3cc],
+            &[(36, 40, 0), (37, 40, 1), (38, 40, 2), (39, 40, 3)]),
+        Some(0x5ad438e203ff29d9) => (&[0x4b8, 0x4c8, 0x4d0],
+            &[(52, 44, 0), (53, 44, 1), (54, 44, 2), (55, 44, 3)]),
+        Some(0x9052eb0603fe1f3a) => (&[0x4e0, 0x4f0, 0x4f8],
+            &[(44, 40, 0), (45, 40, 1), (46, 40, 2), (47, 40, 3)]),
+        Some(0xc7bf02e603ff273d) => (&[0x508, 0x518, 0x520],
+            &[(40, 38, 0), (41, 38, 1), (42, 38, 2), (43, 38, 3)]),
+        Some(0x3231bac603fe83f6) => (&[0x298, 0x2a0, 0x2a8],
+            &[(72, 41, 0), (73, 41, 1), (74, 41, 2), (75, 41, 3)]),
+        Some(0x36af07fe03ffaff3 | 0x96d21fa303fec7fc) => (&[0x2d8, 0x2e4, 0x2ec],
+            &[(32, 37, 0), (33, 37, 1), (34, 37, 2), (35, 37, 3)]),
+        Some(0xa478c56203fe9b1b) => (&[0x2d8, 0x2e4, 0x2ec],
+            &[(40, 39, 0), (41, 39, 1), (42, 39, 2), (43, 39, 3)]),
+        Some(0x0dd59e0f03feb9b4) => (&[0x440, 0x450, 0x458],
+            &[(40, 38, 0), (41, 38, 1), (42, 38, 2), (43, 38, 3)]),
+        Some(0xa3fd147a03fe7939 | 0xd9093c2e03ff8166 | 0xd9fea2df03fecf82 | 0xebff8d4603ffe9a0) => (&[0x4b0, 0x4c0, 0x4c8],
+            &[(52, 43, 0), (53, 43, 1), (54, 43, 2), (55, 43, 3)]),
+        Some(0x8779accd03ff39d6) => (&[0x284, 0x290, 0x298],
+            &[(36, 37, 0), (37, 37, 1), (38, 37, 2), (39, 37, 3)]),
+        Some(0x8cf584b503fe572b) => (&[0x334, 0x33c, 0x344],
+            &[(76, 45, 0), (77, 45, 1), (78, 45, 2), (79, 45, 3)]),
+        Some(0x68970d0203fe3720) => (&[0x4e8, 0x4f8, 0x500],
+            &[(40, 40, 0), (41, 40, 1), (42, 40, 2), (43, 40, 3)]),
+        Some(0xeb123af103ffdd6a) => (&[0x4f0, 0x500, 0x508],
+            &[(40, 38, 0), (41, 38, 1), (42, 38, 2), (43, 38, 3)]),
+        Some(0x0562afbc03ffd700 | 0x0bf9d16a03ff7332) => (&[0x200, 0x20c, 0x214],
+            &[(60, 43, 0), (61, 43, 1), (62, 43, 2), (63, 43, 3)]),
+        // TransformSkin splits the spatial weights, the position transforms
+        // and only the X row of the final projection. Check all four outputs.
+        Some(0x25b6031c03ff6515 | 0x4582174903ffd163) => (&[
+            532, 544, 552, 2012, 2016, 2020, 2032, 2036, 2040,
+            2052, 2056, 2060, 2120, 2124, 2128, 2140, 2144, 2148,
+            2160, 2164, 2168, 2228, 2232, 2236, 2248, 2252, 2256,
+            2268, 2272, 2276, 2352, 2368, 2372, 2376, 2388, 2396,
+            2428, 2436, 2444, 2464, 2468, 2472, 2484, 2488, 2504,
+            2560, 2580,
+        ], &[(52, 12, 0), (53, 12, 1), (54, 12, 2), (55, 12, 3)]),
+        // Mirror skinning also exports the previous projection. Check it
+        // together with the position and fused clip plane dot product.
+        Some(0xf7db045903fec91f | 0x02320a1603feb9c8) => (&[
+            532, 544, 552, 2032, 2036, 2040, 2052, 2056, 2060,
+            2072, 2076, 2080, 2140, 2144, 2148, 2160, 2164, 2168,
+            2180, 2184, 2188, 2248, 2252, 2256, 2268, 2272, 2276,
+            2288, 2292, 2296, 2756, 2776, 2780, 2784, 2804, 2808,
+            5928, 5932, 5936, 5956, 5960, 5964, 6064, 6068, 6080,
+            6084, 6096, 6100, 6112, 6116,
+        ], &[(0, 12, 0), (1, 12, 1), (2, 12, 2), (3, 12, 3), (52, 43, 0), (53, 43, 1), (54, 43, 2), (55, 43, 3), (56, 13, 0)]),
+        Some(0x8cf5ff3803feaf3b) => (&[
+            532, 544, 552, 2084, 2088, 2092, 2104, 2108, 2112,
+            2124, 2128, 2132, 2192, 2196, 2200, 2212, 2216, 2220,
+            2232, 2236, 2240, 2300, 2304, 2308, 2320, 2324, 2328,
+            2340, 2344, 2348, 3152, 3184, 3256, 3376, 3396, 3432,
+            3440, 3492, 3520, 3556, 3572, 3584, 3628, 3688, 3708,
+            3756, 3804,
+        ], &[(48, 43, 0), (49, 43, 1), (50, 43, 2), (51, 43, 3), (56, 12, 0), (57, 12, 1), (58, 12, 2), (59, 12, 3), (60, 13, 0)]),
+        Some(0x090264d503fe5f25) => (&[
+            532, 544, 552, 2012, 2016, 2020, 2032, 2036, 2040,
+            2052, 2056, 2060, 2120, 2124, 2128, 2140, 2144, 2148,
+            2160, 2164, 2168, 2228, 2232, 2236, 2248, 2252, 2256,
+            2268, 2272, 2276, 3080, 3112, 3184, 3304, 3324, 3360,
+            3368, 3420, 3448, 3484, 3500, 3512, 3556, 3616, 3636,
+            3684, 3732,
+        ], &[(44, 42, 0), (45, 42, 1), (46, 42, 2), (47, 42, 3), (52, 12, 0), (53, 12, 1), (54, 12, 2), (55, 12, 3), (56, 13, 0)]),
+        // Deferred skinned instances split the current projection but fuse
+        // the previous one. Require a single replay for both positions.
+        Some(0x326e3d8e03ffc9e8) => (&[
+            452, 464, 472, 1108, 1112, 1116, 1128, 1132, 1136,
+            1148, 1152, 1156, 1216, 1220, 1224, 1236, 1240, 1244,
+            1256, 1260, 1264, 1324, 1328, 1332, 1344, 1348, 1352,
+            1364, 1368, 1372, 1420, 1444, 1456, 1464, 1472, 1500,
+            1532, 1540, 1544, 1548, 1644, 1648, 1660, 1708, 1764,
+            1768, 1772, 1776, 1796, 1800, 1804, 1808, 1872, 1876,
+            1880, 1884,
+        ], &[
+            (0, 12, 0), (1, 12, 1), (2, 12, 2), (3, 12, 3),
+            (24, 37, 0), (25, 37, 1), (26, 37, 2), (27, 37, 3),
+        ]),
+        // Trail map skinning blends the transformed coordinates into the
+        // previous position. Check both projections and the shared depth.
+        Some(0x765243db03ff2124 | 0x7866c01d03ff49e7) => (&[
+            556, 568, 576, 1800, 1804, 1808, 1828, 1832, 1836,
+            1848, 1852, 1856, 1908, 1912, 1916, 1936, 1940, 1944,
+            1956, 1960, 1964, 2016, 2020, 2024, 2044, 2048, 2052,
+            2064, 2068, 2072, 2112, 2116, 2148, 2160, 2164, 2168,
+            2716, 2720, 2724, 2728, 2752, 2760, 2768, 2772, 2980,
+            2984, 2988, 2992, 3008, 3012, 3016, 3020, 3040, 3044,
+            3052, 3056,
+        ], &[
+            (0, 12, 0), (1, 12, 1), (2, 12, 2), (3, 12, 3), (7, 32, 3),
+            (8, 33, 0), (9, 33, 1), (10, 33, 2), (11, 33, 3),
+        ]),
+        // The unskinned variant keeps the previous matrix products fused.
+        Some(0xffd5303003fff7d7) => (&[
+            648, 660, 668, 1300, 1332, 1360, 1364, 1368, 1372,
+            1452, 1456, 1472, 1488, 1564, 1572, 1588, 1596,
+        ], &[
+            (0, 12, 0), (1, 12, 1), (2, 12, 2), (3, 12, 3), (7, 32, 3),
+            (8, 33, 0), (9, 33, 1), (10, 33, 2), (11, 33, 3),
+        ]),
+        // This skinning layout exports the transformed XYZ directly and
+        // splits the first three projection rows. The W row stays fused.
+        Some(0x2a443e2f03fe4764) => (&[
+            1064, 1080, 1088, 2596, 2600, 2604, 2624, 2628, 2632,
+            2644, 2648, 2652, 2712, 2716, 2720, 2732, 2736, 2740,
+            2752, 2756, 2760, 2820, 2824, 2828, 2840, 2844, 2848,
+            2860, 2864, 2868, 2936, 2940, 2944, 2956, 2960, 2964,
+            3108, 3116, 3124, 3144, 3148, 3152, 3164, 3168, 3172,
+            3228, 3232, 3256, 3260, 3280, 3296,
+        ], &[
+            (20, 36, 0), (21, 36, 1), (22, 36, 2),
+            (56, 12, 0), (57, 12, 1), (58, 12, 2), (59, 12, 3),
+        ]),
+        // Mirror clip distance is a fused dot product of the exported
+        // position with the clip plane. Check the position, distance and
+        // previous projection in the same replay of the vertex decode
+        // and the matrix products feeding the current position.
+        Some(0xbd9c736903ff2d0e) => (&[
+            628, 640, 648, 2352, 2384, 2396, 2424, 2692, 2708,
+            2860, 2904, 2964, 2980, 3016, 3028, 3052, 3100,
+        ], &[
+            (0, 12, 0), (1, 12, 1), (2, 12, 2), (3, 12, 3),
+            (68, 47, 0), (69, 47, 1), (70, 47, 2), (71, 47, 3), (76, 13, 0),
+        ]),
+        // Lit transforms use the same split decode and two matrix
+        // columns as their mirror variants, with distinct output packing.
+        Some(0x024e9ae803ff1f14) => (&[
+            548, 560, 568, 1888, 1892, 1896, 1916, 1920, 1928,
+        ], &[
+            (44, 39, 0), (45, 39, 1), (46, 39, 2), (64, 44, 0), (65, 44, 1), (66, 44, 2),
+            (68, 45, 0), (69, 45, 1), (72, 45, 2), (73, 45, 3),
+            (76, 46, 0), (77, 46, 1), (78, 46, 2), (79, 46, 3),
+        ]),
+        Some(0x27c6dbaa03ff8532 | 0x6b56904603ff4bdf) => (&[
+            548, 560, 568, 1748, 1752, 1756, 1772, 1776, 1780,
+        ], &[
+            (20, 36, 0), (21, 36, 1), (24, 36, 2), (25, 36, 3),
+            (36, 38, 0), (37, 38, 1), (38, 38, 2), (40, 38, 3),
+            (60, 43, 0), (61, 43, 1), (62, 43, 2),
+            (72, 46, 0), (73, 46, 1), (74, 46, 2), (75, 46, 3),
+        ]),
+        // Lit mirrors split the vertex decode and two columns of the
+        // transform. Require one replay for the complete position, tangent
+        // projection and both reflection parameters (7, 12, 13 and 14).
+        Some(0x0dd00ff703ff97e6 | 0x684f259703fe115d) => (&[
+            552, 564, 572, 1860, 1864, 1868, 1888, 1892, 1896,
+        ], &[
+            (44, 39, 0), (45, 39, 1), (46, 39, 2), (64, 44, 0), (65, 44, 1), (66, 44, 2),
+            (68, 45, 0), (69, 45, 1), (72, 46, 0), (73, 46, 1), (74, 46, 2), (75, 46, 3),
+        ]),
+        Some(0x09a5c87403fe0975) => (&[
+            552, 564, 572, 1860, 1864, 1868, 1888, 1892, 1904,
+        ], &[
+            (44, 39, 0), (45, 39, 1), (46, 39, 2), (64, 44, 0), (65, 44, 1), (66, 44, 2),
+            (68, 45, 0), (69, 45, 1), (72, 45, 2), (73, 45, 3),
+            (76, 46, 0), (77, 46, 1), (78, 46, 2), (79, 46, 3),
+        ]),
+        Some(0xabd2c37503fe57cd) => (&[0x22c, 0x238, 0x240],
+            &[(44, 38, 0), (45, 38, 1), (46, 38, 2), (47, 38, 3)]),
+        Some(0xb98cce5003ffe5e2) => (&[0x258, 0x264, 0x26c],
+            &[(32, 37, 0), (33, 37, 1), (34, 37, 2), (35, 37, 3)]),
         _ => (&[], &[]),
     };
     if !wide && !sites.is_empty()
@@ -11791,6 +13170,103 @@ pub fn run_pixel(native: &NativeProgram, d: &Draw, w: &World) -> Result<Console,
     pixel_nudged(native, d, w, false)
 }
 
+// Reassociate (rgb * (1/pi)) * scale as rgb * (scale * (1/pi)).
+// Look for three consecutive legacy multiplies that overwrite the first
+// two channels and finally the shared scale. A literal alone is not enough.
+fn lit_products(words: [u32; 3]) -> Option<([u8; 3], u8)> {
+    let scale = (words[0] >> 9) as u8;
+    let rgb = words.map(|w| w as u8);
+    let [r, g, b] = rgb;
+    if r == g || g == b || b == r || rgb.contains(&scale) { return None; }
+    let product = |dst: u8, src: u8| 0x0e00_0100 | (u32::from(dst) << 17) | (u32::from(scale) << 9) | u32::from(src);
+    (words == [product(r, r), product(g, g), product(scale, b)]).then_some((rgb, scale))
+}
+
+fn lit_scales(insts: &[shaders::ir::Inst], end: usize, rgb: [u8; 3], scale: u8) -> Option<[usize; 3]> {
+    use shaders::ir::{Reg, EXEC};
+    let mut sites = [0; 3];
+    for (site, v) in sites.iter_mut().zip(rgb) {
+        // The scaled value must reach its product without any other reader.
+        let i = insts[..end].iter().rposition(|i| i.read(Reg::V(v)).is_some() || i.write(Reg::V(v)).is_some())?;
+        let mul = 0x0e00_00ff | (u32::from(v) << 17) | (u32::from(v) << 9);
+        if insts[i].machine.words.as_ref() != [mul, 0x3ea2_f983] { return None; }
+        *site = i;
+    }
+    // Preserve the active lanes. At the last literal multiply we can
+    // reuse the scale register if nothing else observes it before RGB.
+    let last = *sites.iter().max()?;
+    if insts[*sites.iter().min()?..end].iter().any(|i| i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some())
+        || insts[last..end].iter().any(|i| i.read(Reg::V(scale)).is_some() || i.write(Reg::V(scale)).is_some())
+    { return None; }
+    // The third product overwrites the scale, leaving the blue register
+    // unscaled. Require a new definition before it can be observed.
+    let blue = Reg::V(rgb[2]);
+    let overwrite = insts[end + 3..].iter().find(|i| i.read(blue).is_some() || i.write(blue).is_some()
+        || i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some())?;
+    // The IR also reads the old destination to preserve inactive lanes.
+    let word = overwrite.machine.words[0];
+    if word >> 25 != 7 || overwrite.write(blue).is_none() || word & 511 == 256 + u32::from(rgb[2])
+        || (word >> 9) as u8 == rgb[2]
+    { return None; }
+    Some(sites.map(|i| insts[i].machine.offset))
+}
+
+fn regroup_lit_rgb(native: &NativeProgram) -> Option<NativeProgram> {
+    let bytes = native.code.as_chunks::<4>().0;
+    if bytes.iter().filter(|w| **w == 0x3ea2_f983u32.to_le_bytes()).nth(2).is_none() { return None; }
+    if !bytes.windows(3).any(|w| u32::from_le_bytes(w[0]) & 0xfe00_0100 == 0x0e00_0100
+        && lit_products(std::array::from_fn(|i| u32::from_le_bytes(w[i]))).is_some())
+    { return None; }
+    let patched = native.patched_code();
+    let p = shaders::ir::build(&patched, native.wave64, native.vgprs).ok()?;
+    for block in &p.blocks {
+        for (end, triple) in block.insts.windows(3).enumerate() {
+            let Some((rgb, scale)) = lit_products(std::array::from_fn(|i| triple[i].machine.words[0])) else { continue };
+            let Some(sites) = lit_scales(&block.insts, end, rgb, scale) else { continue };
+            let range = *sites.iter().min()?..triple[2].machine.offset + 4;
+            if native.code[range.clone()] != patched[range] { continue; }
+            let mut alt = native.clone();
+            let last = *sites.iter().max()?;
+            for at in sites {
+                let words = if at == last {
+                    [0x0e00_00ff | (u32::from(scale) << 17) | (u32::from(scale) << 9), 0x3ea2_f983]
+                } else { [0xbf80_0000; 2] };
+                for (bytes, word) in alt.code[at..at + 8].chunks_exact_mut(4).zip(words) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            return Some(alt);
+        }
+    }
+    None
+}
+
+#[test]
+fn regroup_only_the_three_lit_channels_sharing_an_untouched_scale() {
+    // Scale v8, v7 and v6 by 1/pi, then multiply by v5. The last
+    // product replaces v5. The following instruction overwrites v6.
+    let mul = |d: u32, a: u32, b: u32| 0x0e00_0100 | (d << 17) | (b << 9) | a;
+    let literal = |v: u32| 0x0e00_00ff | (v << 17) | (v << 9);
+    let program = |gap| NativeProgram {
+        stage: HwStage::Ps, wave64: false, vgprs: 10, layout: vec![], used: vec![], io: StageIo::None,
+        code: [
+            literal(8), 0x3ea2_f983, literal(7), 0x3ea2_f983, literal(6), 0x3ea2_f983, gap,
+            mul(8, 8, 5), mul(7, 7, 5), mul(5, 6, 5), mul(6, 9, 1), 0xbf81_0000,
+        ].into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let native = program(0xbf80_0000);
+    let alt = regroup_lit_rgb(&native).unwrap();
+    assert_eq!(&alt.code[..16], &0xbf80_0000u32.to_le_bytes().repeat(4));
+    assert_eq!(u32::from_le_bytes(alt.code[16..20].try_into().unwrap()), literal(5));
+    assert_eq!(alt.code[20..], native.code[20..]);
+    for gap in [mul(9, 8, 1), mul(7, 9, 1), mul(5, 1, 2), mul(9, 5, 2)] {
+        assert!(regroup_lit_rgb(&program(gap)).is_none());
+    }
+    let mut read_blue = native;
+    read_blue.code[40..44].copy_from_slice(&mul(6, 6, 1).to_le_bytes());
+    assert!(regroup_lit_rgb(&read_blue).is_none());
+}
+
 /// [`run_pixel`], with `wide` as [`console_nudged`]'s.
 fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Result<Console, String> {
     use shaders::io::Input;
@@ -11854,7 +13330,7 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
     let quads = if native.wave64 { 16 } else { 8 };
     let place = |id: u32| (id % SIDE, id / SIDE);
     let cleared = |target: u8| p.cleared(target);
-    let run = |rest: u32, how: How, weights: [f32; 2]| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took, Vec<(usize, usize)>), String> {
+    let execute = |native: &NativeProgram, rest: u32, how: How, weights: [f32; 2]| -> Result<(Vec<Arc<Vec<u8>>>, Vec<u32>, Took, Vec<(usize, usize)>), String> {
         let mut mem = Noted { how, ..Noted::new(memory.clone(), w) };
         let per = d.stream.iter().flatten().count();
         let (mut out, mut offsets, mut unkept) = (vec![0u8; 4 * per * all as usize], vec![0u32; per * all as usize], Vec::new());
@@ -11950,6 +13426,7 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
         unkept.extend(contended_dwords(w, &mem.contended));
         Ok((buffers, offsets, mem.taken(), unkept))
     };
+    let run = |rest, how, weights| execute(native, rest, how, weights);
     const WEIGHTS: [[f32; 2]; 2] = [[0.25, 0.5], [-0.75, -0.125]];
     let (buffers, offsets, took, mut raced) = run(0, How::default(), WEIGHTS[0])?;
     let hangs = |other: Vec<Arc<Vec<u8>>>, on: &str| match disagreements(&buffers, &[other]).first() {
@@ -11974,32 +13451,71 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
         raced.sort_unstable();
     }
     let mut c = sided(native, buffers, raced, took, wide, |how| run(0, how, WEIGHTS[0]).map(|r| r.0))?;
-    // In the deferred mirror and vehicle normals, moving all the reciprocal
-    // roots together hides changes at the tangent frame. Replay just
-    // the observed sites and require an exact neighboring float in
-    // the affected color channel. Leave coverage and depth alone.
-    if wide && PROBING.get().is_none() {
-        let replay: Option<(&'static [usize], u8, u8)> = match native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())) {
-            Some(0xbf61441a03ff5fe7 | 0x777d632203fe6197) => Some((&[0x538, 0x568], 4, 1)),
-            Some(0xd6da55b103ffe9ee | 0x05573dc603ff492a | 0x29ff3c4703fedd49 | 0x4aed63ab03ff33b2) => {
-                Some((&[0x4070], 4, 1))
+    // A compiler can group the common 1/pi factor with the multiplier.
+    // Replay the full RGB change and reject any effect outside those colors.
+    if !wide && PROBING.get().is_none()
+        && d.stream == [Some((0, 0, Part::Whole)), Some((0, 1, Part::Whole)),
+            Some((0, 2, Part::Whole)), Some((0, 3, Part::Whole))]
+        && let Some(program) = regroup_lit_rgb(native)
+        && let Ok((alt, sites, _, _)) = execute(&program, 0, How::default(), WEIGHTS[0])
+        && sites == offsets
+    {
+        let k = drawn.stream;
+        let changes = disagreements(&c.buffers, std::slice::from_ref(&alt));
+        if changes.iter().all(|&(buffer, i)| buffer == k && i % 4 != 3 && c.raced.binary_search(&(k, i)).is_err()) {
+            c.regrouped_rgb = changes.into_iter().map(|(_, i)| (k, i, word(&alt[k][4 * i..4 * i + 4]))).collect();
+        }
+    }
+    // Moving all reciprocal roots in the same direction can hide rounding
+    // at a tangent frame. Replay only roots close to a rounding midpoint.
+    // Require the original export sites and a single step in a float color.
+    if wide && PROBING.get().is_none()
+        && shaders::gfx10::decode(&native.patched_code()).is_ok_and(|insts| insts.iter().any(|i| {
+            i.name() == Some("v_rsq_f32") && c.took.ran.contains(&(i.offset as u32))
+        }))
+        && let Ok((alt, sites, ..)) = run(0, How { pixel_rsq: true, ..How::default() }, WEIGHTS[0])
+        && sites == offsets
+    {
+        let k = drawn.stream;
+        let channels = d.stream.iter().flatten().cycle();
+        let words = c.buffers[k].chunks_exact(4).zip(alt[k].chunks_exact(4));
+        for (i, ((a, b), &(target, _, part))) in words.zip(channels).enumerate() {
+            let (a, b) = (word(a), word(b));
+            if a.abs_diff(b) == 1 && part == Part::Whole && p.targets.contains(&(target, true))
+                && [a, b].iter().all(|&x| x != cleared(target) && f32::from_bits(x).is_normal())
+                && c.raced.binary_search(&(k, i)).is_err()
+            {
+                c.reciprocal_words.push((k, i, b));
             }
-            Some(0x1a2b173d03ff935c) => Some((&[0x77c], 1, 0)),
-            _ => None,
-        };
-        if let Some((rsq_sites, target, channel)) = replay
-            && let Some(index) = d.stream.iter().position(|e| *e == Some((target, channel, Part::Whole)))
-            && let Ok((alt, ..)) = run(0, How { rsq_sites, ..How::default() }, WEIGHTS[0])
-        {
-            let stream = drawn.stream;
-            for (i, (a, b)) in c.buffers[stream].chunks_exact(4).zip(alt[stream].chunks_exact(4)).enumerate().skip(index).step_by(d.stream.len()) {
-                let (a, b) = (word(a), word(b));
-                if a.abs_diff(b) == 1 && [a, b].iter().all(|&x| f32::from_bits(x).is_normal()) {
-                    c.reciprocal_words.push((stream, i, b));
-                }
+        }
+        c.reciprocal_words.sort_unstable();
+        c.reciprocal_words.dedup();
+    }
+    // Studio pedestrian materials pack the UVs at 0x1cc. With RTZ, a
+    // one-step change at the subsequent log2 can move the replicated
+    // second target by two steps. Replay only that instruction. Each
+    // pixel must agree on one complete RGB triple across all runs.
+    if !wide && PROBING.get().is_none()
+        && matches!(native.code.get(16..24).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+            Some(0xc34635c903ffbf28 | 0xab2aa1fe03feabfe))
+        && d.stream.len() == 8
+        && (0..3).all(|ch| d.stream[4 + ch] == Some((1, ch as u8, Part::Whole)))
+        && let Ok((rtz, ..)) = run(0, How { narrowed: true, ..How::default() }, WEIGHTS[0])
+        && let Ok((alt, ..)) = run(0, How { narrowed: true, log_site: Some(0x3a0), ..How::default() }, WEIGHTS[0])
+    {
+        let k = drawn.stream;
+        for (pixel, original) in c.buffers[k].chunks_exact(32).enumerate() {
+            let start = pixel * 8 + 4;
+            let rgb = |bytes: &[u8]| [16, 20, 24].map(|i| word(&bytes[i..i+4]));
+            let at = pixel * 32;
+            let [base, moved] = [&rtz, &alt].map(|out| rgb(&out[k][at..at+32]));
+            if base[0] != moved[0] && base[0].abs_diff(moved[0]) <= 2
+                && [rgb(original), base, moved].iter().all(|v| *v == [v[0]; 3]
+                    && v[0] != cleared(1) && f32::from_bits(v[0]).is_normal())
+                && (start..start+3).all(|i| c.raced.binary_search(&(k, i)).is_err())
+            {
+                c.log_rgb.push((k, start, base[0], moved[0]));
             }
-            c.reciprocal_words.sort_unstable();
-            c.reciprocal_words.dedup();
         }
     }
     // OctaSLOD narrows both the blend weights and the sampled values.
@@ -12026,9 +13542,15 @@ fn pixel_nudged(native: &NativeProgram, d: &Draw, w: &World, wide: bool) -> Resu
         c.fine_lod_words = disagreements(&c.buffers, std::slice::from_ref(&alt)).into_iter()
             .map(|(k, i)| (k, i, word(&alt[k][4 * i..4 * i + 4]))).collect();
     }
+    if c.took.incomplete_lod && PROBING.get().is_none()
+        && let Ok((alt, ..)) = run(0, How { flat_lod: true, ..How::default() }, WEIGHTS[0])
+    {
+        c.flat_lod_words = disagreements(&c.buffers, std::slice::from_ref(&alt)).into_iter()
+            .map(|(k, i)| (k, i, word(&alt[k][4 * i..4 * i + 4]))).collect();
+    }
     // A probe's pixel bit for bit: its value at the probe, not what the program makes of it.
     Ok(match PROBING.get() {
-        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), reciprocal_words: Vec::new(), fine_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), ..c },
+        Some(Some(_)) => Console { approximate: Some(Vec::new()), nudged: Vec::new(), unfused: None, plain: None, met: None, narrowed: Vec::new(), picked: None, regrouped: Vec::new(), reciprocal_words: Vec::new(), fine_lod_words: Vec::new(), flat_lod_words: Vec::new(), edge_words: Vec::new(), sample_rtz_words: Vec::new(), ..c },
         _ => c,
     })
 }
@@ -12057,10 +13579,14 @@ impl Default for Tolerance {
 /// integers are denormals as floats and compare exactly; integers from 2^23
 /// up within `tol.ulps` of each other pass as floats.
 pub fn same(a: u32, b: u32, tol: Tolerance) -> bool {
+    same_word(a, b, tol, false)
+}
+
+fn same_word(a: u32, b: u32, tol: Tolerance, float_channel: bool) -> bool {
     if a == b {
         return true;
     }
-    if zero_signs(a, b) {
+    if signed_zero_word(a, b, float_channel) {
         return false;
     }
     let (x, y) = (f32::from_bits(a), f32::from_bits(b));
@@ -12068,7 +13594,7 @@ pub fn same(a: u32, b: u32, tol: Tolerance) -> bool {
         return true;
     }
     let half_nan = |h: u32| h & 0x7c00 == 0x7c00 && h & 0x3ff != 0;
-    if (0..2).all(|k| {
+    if !float_channel && (0..2).all(|k| {
         let (p, q) = (a >> (16 * k) & 0xffff, b >> (16 * k) & 0xffff);
         p == q || half_nan(p) && half_nan(q)
     }) {
@@ -12121,6 +13647,13 @@ fn matched(host: &[u32], console: &[(u32, usize)], near: impl Fn(u32, (u32, usiz
 /// Whether `a` and `b` differ, and only in the signs of zeros: of a 32-bit
 /// float, or of either 16-bit half (zero in both).
 pub fn zero_signs(a: u32, b: u32) -> bool {
+    signed_zero_word(a, b, false)
+}
+
+fn signed_zero_word(a: u32, b: u32, float_channel: bool) -> bool {
+    if float_channel {
+        return matches!((a, b), (0, 0x8000_0000) | (0x8000_0000, 0));
+    }
     a != b
         && (0..2).all(|k| {
             let (p, q) = (a >> (16 * k) & 0xffff, b >> (16 * k) & 0xffff);
@@ -12142,6 +13675,34 @@ pub struct Mismatch {
 /// themselves).
 pub fn compare(console: &[Arc<Vec<u8>>], host: &[Arc<Vec<u8>>], noisy: &[(usize, usize)], tol: Tolerance) -> Vec<Mismatch> {
     compare_by(console, host, noisy, |_, a, b| same(a, b, tol))
+}
+
+// RTX PRO 6000 canonicalizes half NaNs to 0x7fff. Compare both halves
+// independently, even if interpreting the whole word as f32 gives two NaNs.
+fn canonical_half_pair(console: u32, host: u32) -> bool {
+    [0, 16].into_iter().all(|shift| {
+        let a = (console >> shift) as u16;
+        let b = (host >> shift) as u16;
+        a == b || (a & 0x7fff) > 0x7c00 && b == 0x7fff
+    })
+}
+
+// A pose store can start at any byte. Compare every changed byte against
+// its containing half, including the byte on the other side of a word boundary.
+// Bytes 0..8 are packed positions. The top bit of the last half is a flag.
+fn pose_nan_word(reference: &[u8], host: &[u8], start: usize, word: usize) -> bool {
+    let half = |bytes: &[u8], i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+    let at = 4 * word;
+    (at..at + 4).all(|i| {
+        if reference[i] == host[i] { return true; }
+        let Some(offset) = i.checked_sub(start) else { return false };
+        let field = offset % 16 & !1;
+        let pos = i - (offset & 1);
+        if field < 8 || pos + 1 >= reference.len() || pos + 1 >= host.len() { return false; }
+        let (a, b) = (half(reference, pos), half(host, pos));
+        (a & 0x7fff) > 0x7c00 && (b & 0x7fff) == 0x7fff
+            && if field == 14 { (a ^ b) & 0x8000 == 0 } else { b == 0x7fff }
+    })
 }
 
 /// Whether `a` and `b` are the same bit for bit, or both NaNs.
@@ -12276,7 +13837,15 @@ pub enum Verdict {
     /// The first seed that differs: its mismatches (the first few), how many
     /// in all, and the world's buffer labels.
     /// And every world that differs, the most dwords first: its seed and how many.
-    Differs { seed: u64, mismatches: Vec<Mismatch>, total: usize, labels: Vec<String>, worlds: Vec<(u64, usize)> },
+    Differs {
+        seed: u64,
+        mismatches: Vec<Mismatch>,
+        /// Which displayed words are integer reductions, swaps or packed records.
+        bitwise_words: Vec<(usize, usize)>,
+        total: usize,
+        labels: Vec<String>,
+        worlds: Vec<(u64, usize)>,
+    },
     /// Not the console's results in `dwords` dwords, which are the
     /// reference's with its fused multiply-adds taken unfused
     /// ([`Console::unfused`]) by the same comparison, as every other dword
@@ -12320,7 +13889,7 @@ pub enum Verdict {
     /// order: those the order the groups and waves run in decides through
     /// what atomics hand out ([`Console::appended`]: an append's slots),
     /// each buffer's the same multiset as the reference's.
-    AppendOrder { seeds: usize, dropped: usize, dwords: usize, written: usize },
+    AppendOrder { seeds: usize, dropped: usize, dwords: usize, written: usize, approximate: usize },
     /// All buffers match a complete execution with overlapping allocations.
     AllocationOrder { seeds: usize, dropped: usize, alternate: usize, written: usize },
     /// What a world cannot express.
@@ -12359,21 +13928,21 @@ impl Verdict {
             ),
             Self::ZeroSigns { seed, mismatches, total, labels } => (
                 "equal-but-zero-signs",
-                format!("{total} dwords differ only in the signs of zeros, first in seed {seed}: {}", mismatch_text(mismatches, labels)),
+                format!("{total} dwords differ only in the signs of zeros, first in seed {seed}: {}", mismatch_text(mismatches, labels, &[])),
             ),
             Self::HostNondeterministic { seed, mismatches, total, labels } => (
                 "host-nondeterministic",
                 format!(
                     "{total} dwords differ between host runs where the console's are said, first in seed {seed} (the first run's): {}",
-                    mismatch_text(mismatches, labels)
+                    mismatch_text(mismatches, labels, &[])
                 ),
             ),
             Self::NoCoverage { seeds, dropped } => {
                 ("no-coverage", format!("{seeds} seeds, {dropped} dropped: no changed dword could be checked"))
             }
-            Self::Differs { seed, mismatches, total, labels, worlds } => {
+            Self::Differs { seed, mismatches, bitwise_words, total, labels, worlds } => {
                 let most: Vec<String> = worlds.iter().take(5).map(|(seed, n)| format!("{seed} ({n})")).collect();
-                let text = mismatch_text(mismatches, labels);
+                let text = mismatch_text(mismatches, labels, bitwise_words);
                 ("differs", format!("seed {seed}, {total} dwords: {text}; {} worlds differ, the most dwords in {}", worlds.len(), most.join(", ")))
             }
             Self::Unfused { seeds, dropped, dwords, written } => (
@@ -12422,11 +13991,11 @@ impl Verdict {
                 "equal-but-allocation-order",
                 format!("{seeds} seeds, {dropped} dropped, {written} changed dwords, {alternate} seeds required another allocation schedule across all buffers"),
             ),
-            Self::AppendOrder { seeds, dropped, dwords, written } => (
+            Self::AppendOrder { seeds, dropped, dwords, written, approximate } => (
                 "equal-but-append-order",
                 format!(
                     "{seeds} seeds, {dropped} dropped; {written} changed dwords on the first run, {dwords} append slots differed in \
-                     at least one run (each buffer's the same multiset)"
+                     at least one run, {approximate} dwords required approximation checks after matching"
                 ),
             ),
             Self::LoopCut { seeds, dropped, cut, seed, what } => {
@@ -12450,11 +14019,17 @@ impl Verdict {
 pub const REGROUPED: Tolerance = Tolerance { ulps: 4, relative: 0.0, absolute: 0.0 };
 
 /// A differing seed's first mismatches.
-fn mismatch_text(mismatches: &[Mismatch], labels: &[String]) -> String {
+fn mismatch_text(mismatches: &[Mismatch], labels: &[String], bitwise_words: &[(usize, usize)]) -> String {
     mismatches
         .iter()
         .map(|m| {
             let label = labels.get(m.buffer).map_or("?", String::as_str);
+            if bitwise_words.contains(&(m.buffer, m.dword)) {
+                return format!(
+                    "{label} dword {}: console {:#010x} (u32 {}) host {:#010x} (u32 {}) xor {:#010x}",
+                    m.dword, m.console, m.console, m.host, m.host, m.console ^ m.host
+                );
+            }
             format!(
                 "{label} dword {}: console {:#010x} ({}) host {:#010x} ({})",
                 m.dword,
@@ -12470,6 +14045,15 @@ fn mismatch_text(mismatches: &[Mismatch], labels: &[String]) -> String {
 
 /// Kept of a differing seed's mismatches.
 const FIRST_MISMATCHES: usize = 8;
+
+fn bitwise_mismatches(c: &Console, shown: &[Mismatch]) -> Vec<(usize, usize)> {
+    shown.iter()
+        .map(|m| (m.buffer, m.dword))
+        .filter(|at| c.packed_output == Some(at.0) || c.bitwise_buffers.contains(&at.0) || c.sums.contains(at)
+            || c.sim_rows == Some(at.0) && matches!(at.1 % 9, 6 | 7)
+            || c.pose_rows.is_some_and(|(buffer, _)| buffer == at.0))
+        .collect()
+}
 
 /// Each seed's world and what the reference made of it.
 pub type Referenced = Vec<(World, Result<Console, String>)>;
@@ -12589,6 +14173,12 @@ pub struct AgreementStats {
     pub empty_compute: bool,
     pub read_only_compute: bool,
     pub discard_control: usize,
+    /// Describe a failing dispatch before the verdict truncates its word list.
+    pub describe_mismatches: Option<fn(&World, &Console, &[Mismatch]) -> String>,
+    /// Optional diagnostic for packed ray hits. Never changes the verdict.
+    pub lane_replay: Option<NativeProgram>,
+    quad_replay: Option<NativeProgram>,
+    octa_vertex: bool,
     rules: String,
     channels: std::collections::BTreeMap<(u8, u8), ChannelError>,
 }
@@ -12600,10 +14190,23 @@ struct ChannelError {
     signed: f64,
     absolute: f64,
     magnitude: f64,
+    peak: ChannelPeak,
+    // A quad can repeat a rounding difference many times. Count the
+    // direction once per distinct input as well as once per component.
+    by_seed: std::collections::BTreeMap<u64, (f64, f64)>,
+}
+
+#[derive(Default)]
+struct ChannelPeak {
+    error: f64,
+    seed: u64,
+    dword: usize,
+    reference: f32,
+    host: f32,
 }
 
 impl ChannelError {
-    fn record(&mut self, reference: f32, host: f32) {
+    fn record(&mut self, seed: u64, dword: usize, reference: f32, host: f32) {
         if !reference.is_finite() || !host.is_finite() || reference == host {
             return;
         }
@@ -12611,38 +14214,56 @@ impl ChannelError {
         self.up += usize::from(b > a);
         self.down += usize::from(b < a);
         self.signed += b - a;
-        self.absolute += (b - a).abs();
-        self.magnitude += b.abs() - a.abs();
+        let error = (b - a).abs();
+        self.absolute += error;
+        if error > self.peak.error {
+            self.peak = ChannelPeak { error, seed, dword, reference, host };
+        }
+        let magnitude = b.abs() - a.abs();
+        self.magnitude += magnitude;
+        let totals = self.by_seed.entry(seed).or_default();
+        totals.0 += b - a;
+        totals.1 += magnitude;
     }
 }
 
 impl AgreementStats {
+    #[cfg(any(windows, test))]
+    fn reset_for_verdict(&mut self) {
+        // The caller configures the dispatch diagnostic before running the shader.
+        *self = Self { describe_mismatches: self.describe_mismatches, lane_replay: self.lane_replay.take(), ..Self::default() };
+    }
+
     // Only these checked mesh exports are known to hold whole floats.
     // Include all live components of the replay, even when another
     // rule already explained part of the vector.
-    fn mixed_export(&mut self, mesh: &MeshDraw, console: &Console) {
+    fn mixed_export(&mut self, seed: u64, mesh: &MeshDraw, console: &Console) {
         for &(buffer, i, host) in &console.mixed_fma {
             let Some(&Some((target, channel, Part::Whole))) = mesh.vertex.get(i % mesh.slot()) else { continue };
             let bytes = &console.buffers[buffer][4 * i..4 * i + 4];
             self.channels.entry((target, channel)).or_default()
-                .record(f32::from_le_bytes(bytes.try_into().unwrap()), f32::from_bits(host));
+                .record(seed, i, f32::from_le_bytes(bytes.try_into().unwrap()), f32::from_bits(host));
         }
     }
 
-    fn pixel(&mut self, w: &World, draw: Option<&Draw>, changes: &[Mismatch]) {
+    fn streamed(&mut self, w: &World, draw: Option<&Draw>, changes: &[Mismatch]) {
         let (Some(d), Some(drawn)) = (draw, w.drawn) else { return };
-        let Some(pixel) = &d.pixel else { return };
+        if d.pixel.is_none() && !self.octa_vertex { return; }
         for m in changes.iter().filter(|m| m.buffer == drawn.stream) {
             let Some((target, channel, Part::Whole)) = d.stream[m.dword % d.stream.len()] else { continue };
-            if target == 8 || pixel.targets.contains(&(target, true)) {
+            // Octa can lose a projected coordinate to cancellation while
+            // clip position stays unchanged. Separate both from the XYZ
+            // residual in parameter 6. Its fourth word can be packed data.
+            let projection = self.octa_vertex && matches!((target, channel), (12 | 37, _) | (38, 0..=2));
+            if projection || d.pixel.as_ref().is_some_and(|pixel| target == 8 || pixel.targets.contains(&(target, true))) {
                 self.channels.entry((target, channel)).or_default()
-                    .record(f32::from_bits(m.console), f32::from_bits(m.host));
+                    .record(w.seed, m.dword, f32::from_bits(m.console), f32::from_bits(m.host));
             }
         }
     }
 
-    /// Sums over finite, unequal float target samples, grouped by
-    /// target and component so that errors in unrelated channels cannot cancel.
+    /// Dispatch diagnostics for mismatches, or agreement rules and float errors
+    /// grouped by target and component so unrelated channels cannot cancel.
     pub fn detail(&self) -> String {
         use std::fmt::Write;
         if self.read_only_compute {
@@ -12660,6 +14281,17 @@ impl AgreementStats {
             if e.up + e.down != 0 {
                 let _ = write!(text, "; f32[{t}.{c}] up={} down={} signed={:.8e} absolute={:.8e} magnitude={:.8e}",
                     e.up, e.down, e.signed, e.absolute, e.magnitude);
+                let p = &e.peak;
+                let _ = write!(text, " peak={:.8e} seed={} dword={} reference={:e} host={:e}",
+                    p.error, p.seed, p.dword, p.reference, p.host);
+                let (mut up, mut down, mut grow, mut shrink) = (0, 0, 0, 0);
+                for &(signed, magnitude) in e.by_seed.values() {
+                    up += usize::from(signed > 0.0);
+                    down += usize::from(signed < 0.0);
+                    grow += usize::from(magnitude > 0.0);
+                    shrink += usize::from(magnitude < 0.0);
+                }
+                let _ = write!(text, " changed_seeds={} net_up={up} net_down={down} net_grow={grow} net_shrink={shrink}", e.by_seed.len());
             }
         }
         text
@@ -12705,20 +14337,103 @@ pub fn judge_shared(
     }
 }
 
+// Compare a particle with its counterpart even when a field differs.
+// Only reorder complete, observed reservations with unique matching
+// XY coordinates and seed. Keep the entire record for the ordinary
+// checks, including the height, so a real error stays visible.
+fn align_particles(reference: &[u8], host: &mut Arc<Vec<u8>>, slots: &[(usize, usize)]) -> Vec<usize> {
+    if host.len() != reference.len() || slots.len() % 12 != 0 { return Vec::new(); }
+    let mut records = Vec::new();
+    for group in slots.chunks_exact(12) {
+        let start = group[0].1;
+        if start % 12 != 0 || start + 12 > reference.len() / 4
+            || !group.iter().enumerate().all(|(i, d)| d.1 == start + i)
+        {
+            return Vec::new();
+        }
+        records.push(start * 4);
+    }
+    let keys = |bytes: &[u8]| {
+        let mut keys: Vec<_> = records.iter().map(|&i| {
+            let mut key = [0u8; 12];
+            key[..8].copy_from_slice(&bytes[i..i + 8]);
+            key[8..].copy_from_slice(&bytes[i + 32..i + 36]);
+            (key, i)
+        }).collect();
+        keys.sort_unstable();
+        keys
+    };
+    let original = keys(reference);
+    let actual = keys(host);
+    if original == actual || original.windows(2).any(|p| p[0].0 == p[1].0)
+        || original.iter().zip(&actual).any(|(a, b)| a.0 != b.0)
+    {
+        return Vec::new();
+    }
+    let mut moved = Vec::new();
+    let mut aligned = (**host).clone();
+    for ((_, to), (_, from)) in original.into_iter().zip(actual) {
+        if from == to { continue; }
+        aligned[to..to + 48].copy_from_slice(&host[from..from + 48]);
+        for i in (to..to + 48).step_by(4) {
+            if aligned[i..i + 4] != host[i..i + 4] { moved.push(i / 4); }
+        }
+    }
+    *host = Arc::new(aligned);
+    moved
+}
+
 // Compare complete records wherever the interpreter witnessed slots
 // moving. A word multiset alone can miss a field exchanged between
-// different triangles. Leave every stationary dword to the usual checks.
-fn triangle_appends(reference: &[u8], host: &[u8], moved: &[(usize, usize)], buffer: usize) -> bool {
-    if reference.len() != host.len() || reference.len() % 44 != 0 { return false; }
-    let mut indices: Vec<_> = moved.iter().filter(|d| d.0 == buffer).map(|d| d.1 / 11).collect();
+// different records. Leave every stationary dword to the usual checks.
+fn record_appends<const N: usize>(reference: &[u8], host: &[u8], moved: &[(usize, usize)], buffer: usize) -> bool {
+    if reference.len() != host.len() || reference.len() % N != 0 { return false; }
+    let mut indices: Vec<_> = moved.iter().filter(|d| d.0 == buffer).map(|d| d.1 / (N / 4)).collect();
     indices.dedup();
-    if indices.iter().any(|&i| i >= reference.len() / 44) { return false; }
+    if indices.iter().any(|&i| i >= reference.len() / N) { return false; }
     let records = |bytes: &[u8]| {
-        let mut records: Vec<[u8; 44]> = indices.iter().map(|&i| bytes[44*i..44*i+44].try_into().unwrap()).collect();
+        let mut records: Vec<[u8; N]> = indices.iter().map(|&i| bytes[N*i..N*i+N].try_into().unwrap()).collect();
         records.sort_unstable();
         records
     };
     records(reference) == records(host)
+}
+
+/// Diagnose stack aliasing or stale quad reads after the ordinary comparison has failed.
+/// Compare the whole replay delta with every host run. Report additional
+/// changes even in race-excluded words. Never relax a packed comparison
+/// or use this counterfactual replay to change the verdict.
+fn replay_detail(
+    label: &str,
+    c: &Console, alt: Vec<Arc<Vec<u8>>>, hosts: &[Vec<Arc<Vec<u8>>>], mismatches: &[Mismatch], tol: Tolerance,
+) -> String {
+    let delta = disagreements(&c.buffers, std::slice::from_ref(&alt));
+    let failed: std::collections::BTreeSet<_> = mismatches.iter().map(|m| (m.buffer, m.dword)).collect();
+    let packed = bitwise_mismatches(c, mismatches);
+    let (mut exact, mut close, mut extra, mut raced) = (0, 0, 0, 0);
+    let mut extra_exact = 0;
+    for (k, i) in delta {
+        let word = |buffers: &[Arc<Vec<u8>>]| {
+            u32::from_le_bytes(buffers[k][4 * i..4 * i + 4].try_into().expect("word"))
+        };
+        let replay = word(&alt);
+        let agrees = hosts.iter().all(|h| word(h) == replay);
+        if !failed.contains(&(k, i)) {
+            extra += 1;
+            extra_exact += usize::from(agrees);
+            raced += usize::from(c.raced.binary_search(&(k, i)).is_ok());
+            continue;
+        }
+        if agrees {
+            exact += 1;
+        } else if !packed.contains(&(k, i)) && hosts.iter().all(|h| {
+            let x = word(h);
+            f32::from_bits(x).is_finite() && f32::from_bits(replay).is_finite() && same(x, replay, tol)
+        }) {
+            close += 1;
+        }
+    }
+    format!(" {label}={exact}/{} close={close} extra={extra} raced_extra={raced} extra_exact={extra_exact}", failed.len())
 }
 
 /// [`judge_runs`] but for the dwords not streamed ([`Console::unstreamed`]), not compared.
@@ -12752,13 +14467,20 @@ fn judge_streamed(
             (None, None) => Verdict::Failed("no seed".to_owned()),
         };
     }
+    let mut pose_nan_words = 0;
+    let mut sim_nan_words = 0;
+    let mut graph_nan_words = 0;
     let mut mixed_fma = 0;
+    let mut fusion_replay = 0;
     let mut rsq_half = 0;
     let mut pixel_reciprocal = 0;
+    let mut probe_nan_words = 0;
     let mut edge_words = 0;
     let mut fine_lod = 0;
+    let mut flat_lod = 0;
+    let mut log_rtz = 0;
     let mut sample_rtz = 0;
-    let (mut nudge_matches, mut nudge_intervals) = (0, 0);
+    let (mut nudge_matches, mut nudge_exact, mut nudge_intervals) = (0, 0, 0);
     let (mut approximate, mut noisy, mut raced, mut written, mut console_written, mut clean) = (0, 0, 0, 0, 0, 0);
     let (mut unfused, mut plain, mut narrowed, mut regrouped, mut fusing, mut picked) = (0, 0, 0, 0, 0, 0);
     let (mut signs, mut first_signs, mut unsteady, mut first_unsteady, mut appends) = (0, None, 0, None, 0);
@@ -12786,22 +14508,40 @@ fn judge_streamed(
                 if output.iter().zip(&c.buffers).any(|(a, b)| a.chunks_exact(4).remainder() != b.chunks_exact(4).remainder()) {
                     return Verdict::HostFailed(format!("seed {}: allocation replay trailing bytes differ", w.seed));
                 }
-                let mut mismatches = compare_by(&c.buffers, output, &[], |_, _, _| false);
+                let mut mismatches = compare_by(&c.buffers, output, &[], |at, _, _| {
+                    !c.allocation_slots.is_empty() && c.allocation_slots.binary_search(&at).is_err()
+                });
+                if mismatches.is_empty() { continue; }
                 if !alternatives.contains(&mismatches) {
                     let total = mismatches.len();
                     mismatches.truncate(FIRST_MISMATCHES);
                     let labels = w.buffers.iter().map(|b| b.label.clone()).collect();
-                    return Verdict::Differs { seed: w.seed, mismatches, total, labels, worlds: vec![(w.seed, total)] };
+                    let bitwise_words = bitwise_mismatches(c, &mismatches);
+                    return Verdict::Differs { seed: w.seed, mismatches, bitwise_words, total, labels, worlds: vec![(w.seed, total)] };
                 }
                 alternate = true;
             }
-            let initial: Vec<_> = w.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
-            written += disagreements(&initial, &runs[..1]).len();
-            console_written += disagreements(&initial, std::slice::from_ref(&c.buffers)).len();
-            covered |= runs.iter().any(|r| r != &initial);
             allocations += usize::from(alternate);
-            clean += 1;
-            continue;
+            if c.allocation_slots.is_empty() {
+                let initial: Vec<_> = w.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
+                written += disagreements(&initial, &runs[..1]).len();
+                console_written += disagreements(&initial, std::slice::from_ref(&c.buffers)).len();
+                covered |= runs.iter().any(|r| r != &initial);
+                clean += 1;
+                continue;
+            }
+        }
+        let particles = w.tables.iter().find(|t| t.slot == 1)
+            .and_then(|t| t.entries.get(4).copied().flatten()).and_then(|i| w.views.get(i))
+            .filter(|v| v.uav && v.kind == Kind::Structured(48)).map(|v| v.buffer);
+        let mut runs = runs;
+        if let Some(k) = particles && !c.appended.is_empty() {
+            let slots: Vec<_> = c.appended.iter().copied().filter(|d| d.0 == k).collect();
+            let mut moved: Vec<_> = runs.iter_mut()
+                .flat_map(|r| align_particles(&c.buffers[k], &mut r[k], &slots)).collect();
+            moved.sort_unstable();
+            moved.dedup();
+            appends += moved.len();
         }
         let mut quiet = disagreements(&runs[0], &runs[1..]);
         noisy += quiet.len();
@@ -12833,8 +14573,14 @@ fn judge_streamed(
         // change of class just because a perturbed replay matches.
         let finite_pair = |x, y| f32::from_bits(x).is_finite() && f32::from_bits(y).is_finite();
         let alike = |r: &[Arc<Vec<u8>>], k: usize| {
+            if let Some((buffer, upper)) = &c.upper_append && *buffer == k {
+                return r[k] == c.buffers[k] || r[k] == *upper;
+            }
+            if particles == Some(k) && c.appended.iter().any(|d| d.0 == k) {
+                return record_appends::<48>(&c.buffers[k], &r[k], &c.appended, k);
+            }
             if triangles == Some(k) && c.appended.iter().any(|d| d.0 == k) {
-                return triangle_appends(&c.buffers[k], &r[k], &c.appended, k);
+                return record_appends::<44>(&c.buffers[k], &r[k], &c.appended, k);
             }
             let mut console: Vec<(u32, usize)> = c.appended.iter().filter(|d| d.0 == k).map(|&(_, i)| (word(&c.buffers, k, i), i)).collect();
             console.sort_unstable();
@@ -12847,7 +14593,11 @@ fn judge_streamed(
             matched(&multiset(r, k), &console, near)
         };
         let reordered = runs.iter().all(|r| (0..c.buffers.len()).all(|k| alike(r, k)));
-        let reordered: &[(usize, usize)] = if reordered { &c.appended } else { &[] };
+        let reordered: &[(usize, usize)] = if !c.allocation_slots.is_empty() {
+            // Every run already matched one complete schedule. Its
+            // other words must still pass the ordinary comparisons.
+            &c.allocation_slots
+        } else if reordered { &c.appended } else { &[] };
         // A later dispatch can be the only one to permute the list.
         // Count each changed slot once, independent of dispatch order.
         appends += reordered.iter().filter(|&&(k, i)| {
@@ -12883,10 +14633,15 @@ fn judge_streamed(
         clean += 1;
         // Compare counters and packed records before applying float
         // tolerances or NaN equivalence. A mantissa bit can change a channel or coordinate.
-        let packed = c.packed_output.into_iter().flat_map(|k| (0..c.buffers[k].len() / 4).map(move |i| (k, i)));
+        let packed = c.packed_output.into_iter().chain(c.bitwise_buffers.iter().copied())
+            .flat_map(|k| (0..c.buffers[k].len() / 4).map(move |i| (k, i)));
         // Require the complete buffer from a single rounding mode.
         // A mixture of reference and RTZ words cannot qualify.
         let rtz = c.packed_output.filter(|&k| c.packed_rtz.as_ref() == Some(&runs[0][k]));
+        // No per-word choice of NaN payloads or rounding modes. The
+        // entire block image must agree on every repeated dispatch.
+        let probe_nan = c.packed_output.filter(|&k| runs.len() >= 2
+            && c.probe_nan.as_ref().is_some_and(|alt| runs.iter().all(|r| &r[k] == alt)));
         let mut wrong_bits = Vec::new();
         // A replay can explain roundoff in a color, but must never
         // explain away a discard. Depth can legitimately equal its clear.
@@ -12910,8 +14665,80 @@ fn judge_streamed(
             let console = word(&c.buffers, buffer, dword);
             let host = word(&runs[0], buffer, dword);
             if console != host && !quiet.contains(&(buffer, dword)) {
-                if rtz == Some(buffer) {
+                if probe_nan == Some(buffer) {
+                    probe_nan_words += 1;
+                    approximate += 1;
+                } else if rtz == Some(buffer) {
                     narrowed += 1;
+                } else {
+                    wrong_bits.push(Mismatch { buffer, dword, console, host });
+                }
+                quiet.push((buffer, dword));
+            }
+        }
+        if let Some((buffer, start)) = c.pose_rows {
+            let (a, b) = (&c.buffers[buffer], &runs[0][buffer]);
+            for (dword, (x, y)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                if x == y || quiet.contains(&(buffer, dword)) { continue; }
+                // These are packed records, never f32 values. Require the
+                // whole word from the reference or one narrowing replay.
+                if pose_nan_word(a, b, start, dword) {
+                    pose_nan_words += 1;
+                    approximate += 1;
+                } else if c.narrowed.iter().any(|r| pose_nan_word(&r[buffer], b, start, dword)) {
+                    narrowed += 1;
+                } else {
+                    wrong_bits.push(Mismatch { buffer, dword, console: word(&c.buffers, buffer, dword),
+                        host: word(&runs[0], buffer, dword) });
+                }
+                quiet.push((buffer, dword));
+            }
+        }
+        if let Some(buffer) = c.sim_rows {
+            // Word 7's upper bits are two quantized fields and a flag.
+            // Require them bit for bit and one replay for all three halves.
+            let indices = || (0..c.buffers[buffer].len() / 4).filter(|i| matches!(i % 9, 6 | 7));
+            let changed: Vec<_> = indices()
+                .filter_map(|dword| {
+                    let console = word(&c.buffers, buffer, dword);
+                    let host = word(&runs[0], buffer, dword);
+                    (console != host && !quiet.contains(&(buffer, dword)))
+                        .then_some(Mismatch { buffer, dword, console, host })
+                }).collect();
+            let exact_fields = |m: &Mismatch| m.dword % 9 == 6 || (m.console ^ m.host) >> 16 == 0;
+            let whole = |r: &Vec<Arc<Vec<u8>>>| indices().all(|i| {
+                let a = word(r, buffer, i);
+                let b = word(&runs[0], buffer, i);
+                (i % 9 == 6 || (a ^ b) >> 16 == 0) && canonical_half_pair(a, b)
+            });
+            let needs_replay = changed.iter().any(|m| !canonical_half_pair(m.console, m.host));
+            let replay = needs_replay && c.narrowed.iter().any(whole);
+            let alternate = needs_replay && !replay && c.picked.as_ref().is_some_and(whole);
+            for m in changed {
+                quiet.push((buffer, m.dword));
+                if !exact_fields(&m) {
+                    wrong_bits.push(m);
+                } else if canonical_half_pair(m.console, m.host) {
+                    sim_nan_words += 1;
+                    approximate += 1;
+                } else if replay {
+                    narrowed += 1;
+                } else if alternate {
+                    picked += 1;
+                } else {
+                    wrong_bits.push(m);
+                }
+            }
+        }
+        for &buffer in &c.graph_halves {
+            if c.buffers[buffer] == runs[0][buffer] { continue; }
+            for dword in 0..c.buffers[buffer].len() / 4 {
+                let console = word(&c.buffers, buffer, dword);
+                let host = word(&runs[0], buffer, dword);
+                if console == host || quiet.contains(&(buffer, dword)) { continue; }
+                if canonical_half_pair(console, host) {
+                    graph_nan_words += 1;
+                    approximate += 1;
                 } else {
                     wrong_bits.push(Mismatch { buffer, dword, console, host });
                 }
@@ -12923,9 +14750,32 @@ fn judge_streamed(
         // any, again with those `widen` names and its nudged runs'.
         let (mut wide, mut widened): (Widened, bool) = Default::default();
         let mut lost = Vec::new();
+        let matches_mixed = |changes: &[Mismatch]| {
+            !c.mixed_fma.is_empty() && !changes.is_empty()
+                && changes.iter().all(|m| finite_pair(m.console, m.host)
+                    && c.mixed_fma.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+                && c.mixed_fma.iter().all(|&(k, i, expected)| runs.iter().all(|r| word(r, k, i) == expected))
+        };
+        // A divergent sample or level query can use the sampler's minimum
+        // level. Require one whole replay across every host run, including
+        // changes outside the mismatches. Never choose a mip per word.
+        let matches_flat_lod = |changes: &[Mismatch]| {
+            !changes.is_empty() && !c.flat_lod_words.is_empty()
+                && c.flat_lod_words.iter().all(|&(k, i, x)| runs.iter().all(|r| word(r, k, i) == x))
+                && changes.iter().all(|m| c.flat_lod_words.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+        };
+        // Float render targets expand even compressed exports to f32.
+        // Their low mantissa bits are neither a half zero nor a half NaN.
+        let float_channel = |(k, i): (usize, usize)| {
+            let (Some(d), Some(drawn)) = (draw, w.drawn) else { return false };
+            let Some(pixel) = &d.pixel else { return false };
+            k == drawn.stream && !d.stream.is_empty()
+                && d.stream[i % d.stream.len()].is_some_and(|(target, _, _)| pixel.targets.contains(&(target, true)))
+        };
+        let is_signed_zero = |m: &Mismatch| signed_zero_word(m.console, m.host, float_channel((m.buffer, m.dword)));
         let (found, others, mesh_midpoints, pixel_midpoints) = loop {
             let loose = |at: &(usize, usize)| c.approximate.as_ref().is_none_or(|a| a.binary_search(at).is_ok()) || wide.0.binary_search(at).is_ok();
-            let nudged = |(k, i): (usize, usize), b: u32| c.nudged.iter().chain(&wide.1).any(|n| same(word(n, k, i), b, tol));
+            let nudged = |(k, i): (usize, usize), b: u32| c.nudged.iter().chain(&wide.1).any(|n| same_word(word(n, k, i), b, tol, float_channel((k, i))));
             // Or a float between the reference's and its nudged runs' (a sine a host gives between
             // the reference's and 2^-22 off: [`interp::Memory::nudge`]).
             let between = |(k, i): (usize, usize), a: u32, b: u32| {
@@ -12936,22 +14786,37 @@ fn judge_streamed(
             // A small change before a dependent texture read can move the
             // output far beyond direct float tolerance. Count those words
             // separately, only on the final pass over the original reference.
-            let judged = |console: &[Arc<Vec<u8>>], more: &[(usize, usize)], mut counts: Option<&mut [usize; 2]>| {
+            #[derive(Default)]
+            struct ReplayCounts {
+                matched: usize,
+                exact: usize,
+                intervals: Vec<(usize, usize, u32)>,
+            }
+            let judged = |console: &[Arc<Vec<u8>>], more: &[(usize, usize)], mut counts: Option<&mut ReplayCounts>| {
                 compare_by(console, &runs[0], &quiet, |at, a, b| {
                     if !loose(&at) && more.binary_search(&at).is_err() {
                         return identical(a, b);
                     }
-                    if same(a, b, tol) { return true; }
+                    if same_word(a, b, tol, float_channel(at)) { return true; }
                     if !finite_pair(word(&c.buffers, at.0, at.1), b) { return false; }
                     let matched = nudged(at, b);
                     if !matched && !between(at, a, b) { return false; }
                     if let Some(totals) = counts.as_deref_mut() && !quiet.contains(&at) {
-                        totals[usize::from(!matched)] += 1;
+                        // A later probe may match the bits even if the first
+                        // successful one was only within float tolerance.
+                        if matched {
+                            totals.matched += 1;
+                            if c.nudged.iter().chain(&wide.1).any(|n| word(n, at.0, at.1) == b) {
+                                totals.exact += 1;
+                            }
+                        } else {
+                            totals.intervals.push((at.0, at.1, b));
+                        }
                     }
                     true
                 })
             };
-            let mut counts = [0; 2];
+            let mut counts = ReplayCounts::default();
             let mut found = judged(&c.buffers, &[], Some(&mut counts));
             if !widened && c.unfused.is_some() {
                 lost = lost_mesh_directions(w.drawn, &found);
@@ -12967,7 +14832,8 @@ fn judge_streamed(
             let mut pixel_midpoints = 0;
             found.retain(|m| {
                 let key = (m.buffer, m.dword, m.host);
-                let matched = c.reciprocal_words.binary_search(&key).is_ok() || wide.3.binary_search(&key).is_ok();
+                let matched = (c.reciprocal_words.binary_search(&key).is_ok() || wide.3.binary_search(&key).is_ok())
+                    && runs.iter().all(|r| word(r, m.buffer, m.dword) == m.host);
                 // Loop reciprocal replays only move one f32 step.
                 if matched && m.console.abs_diff(m.host) > 1 && draw.is_some_and(|d| d.mesh.is_some()) {
                     mesh_midpoints += 1;
@@ -12992,7 +14858,7 @@ fn judge_streamed(
             let sides = c.unfused.iter().map(|u| (0, u)).chain(c.plain.iter().map(|u| (1, u))).chain(c.narrowed.iter().map(|u| (2, u))).chain(c.picked.iter().map(|u| (5, u)));
             for (k, u) in sides {
                 if !found.is_empty() {
-                    let moved = |m: &Mismatch| k == 2 && m.console != word(&c.buffers, m.buffer, m.dword) && same(m.console, m.host, exact);
+                    let moved = |m: &Mismatch| k == 2 && m.console != word(&c.buffers, m.buffer, m.dword) && same_word(m.console, m.host, exact, float_channel((m.buffer, m.dword)));
                     let neither: std::collections::HashSet<_> = judged(u, if k == 2 { &spread } else { &[] }, None).iter().filter(|m| !moved(m)).map(|m| (m.buffer, m.dword)).collect();
                     let before = found.len();
                     // A split multiply-add can change a branch and turn a
@@ -13007,29 +14873,70 @@ fn judge_streamed(
             // within a few units of the reference's.
             let before = found.len();
             let regroups = |at| c.regrouped.binary_search(&at).is_ok() || wide.2.binary_search(&at).is_ok();
-            found.retain(|m| !regroups((m.buffer, m.dword)) || !same(m.console, m.host, REGROUPED));
+            let shared_rgb = !c.regrouped_rgb.is_empty() && c.regrouped_rgb.iter().all(|&(k, i, expected)| {
+                let original = word(&c.buffers, k, i);
+                original.abs_diff(expected) == 1 && f32::from_bits(original).is_normal()
+                    && f32::from_bits(expected).is_normal() && runs.iter().all(|r| word(r, k, i) == expected)
+            });
+            found.retain(|m| !(shared_rgb && c.regrouped_rgb.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
+                && (!regroups((m.buffer, m.dword)) || !same_word(m.console, m.host, REGROUPED, float_channel((m.buffer, m.dword)))));
             others[3] = before - found.len();
             // A difference between the reference runs alone says nothing
             // about the host. Keep only interior values for fusion review.
             // A mixed sequence can also land outside this interval, but
             // such a result needs its own replay before being explained.
             let before = found.len();
-            if let Some(u) = &c.unfused {
+            // A complete bit-for-bit replay is stronger evidence than an
+            // interval. Keep those words together for mixed_export below.
+            let mut interior = Vec::new();
+            if let Some(u) = &c.unfused && !matches_mixed(&found) {
                 found.retain(|m| {
                     let other = word(u, m.buffer, m.dword);
                     let [a, b, x] = [m.console, other, m.host].map(f32::from_bits);
-                    zero_signs(m.console, m.host) || same(m.console, other, tol)
+                    let keep = is_signed_zero(m) || same_word(m.console, other, tol, float_channel((m.buffer, m.dword)))
                         || ![a, b, x].iter().all(|v| v.is_normal() || *v == 0.0)
-                        || !(a.min(b) < x && x < a.max(b))
+                        || !(a.min(b) < x && x < a.max(b));
+                    if !keep && x.is_normal() && a.is_normal() && same_word(m.console, m.host, tol, float_channel((m.buffer, m.dword))) {
+                        interior.push((m.buffer, m.dword, m.host));
+                    }
+                    keep
                 });
             }
             others[4] = before - found.len();
-            if !widened && found.iter().any(|m| !zero_signs(m.console, m.host)) {
+            // Exact agreement with an existing replay needs no per-site
+            // rounding probes. Keep probing if fusion is still in question.
+            if !widened && found.iter().any(|m| !is_signed_zero(m))
+                && (others[4] != 0 || !matches_flat_lod(&found))
+            {
                 (wide, widened) = (widen(w), true);
                 continue;
             }
-            nudge_matches += counts[0];
-            nudge_intervals += counts[1];
+            // An interval alone used to skip the per-site probes. In
+            // particular, rounding before a packed normal export can
+            // move one coordinate by a bin. Upgrade the evidence only
+            // when one replay reproduces every word in the interval set
+            // exactly, on every host. Leave the comparison itself intact.
+            let fusion_interval = !interior.is_empty() && interior.len() == others[4];
+            if !widened && (fusion_interval || !counts.intervals.is_empty()) {
+                let (affected, probes, ..) = widen(w);
+                let reproduced = |words: &[(usize, usize, u32)]| {
+                    words.iter().all(|&(k, i, x)| affected.binary_search(&(k, i)).is_ok()
+                        && runs.iter().all(|r| word(r, k, i) == x))
+                        && probes.iter().any(|p| words.iter().all(|&(k, i, x)| word(p, k, i) == x))
+                };
+                if fusion_interval && reproduced(&interior) {
+                    fusion_replay += others[4];
+                    others[4] = 0;
+                }
+                if !counts.intervals.is_empty() && reproduced(&counts.intervals) {
+                    counts.matched += counts.intervals.len();
+                    counts.exact += counts.intervals.len();
+                    counts.intervals.clear();
+                }
+            }
+            nudge_matches += counts.matched;
+            nudge_intervals += counts.intervals.len();
+            nudge_exact += counts.exact;
             break (found, others, mesh_midpoints, pixel_midpoints);
         };
         rsq_half += mesh_midpoints;
@@ -13041,17 +14948,24 @@ fn judge_streamed(
         regrouped += others[3];
         fusing += others[4];
         picked += others[5];
-        let (signed, mut mismatches): (Vec<_>, Vec<_>) = found.into_iter().partition(|m| zero_signs(m.console, m.host));
-        if !mismatches.is_empty() && !c.mixed_fma.is_empty()
-            && mismatches.iter().all(|m| finite_pair(m.console, m.host)
-                && c.mixed_fma.binary_search(&(m.buffer, m.dword, m.host)).is_ok())
-            && c.mixed_fma.iter().all(|&(k, i, expected)| runs.iter().all(|r| word(r, k, i) == expected))
-        {
+        let (signed, mut mismatches): (Vec<_>, Vec<_>) = found.into_iter().partition(|m| is_signed_zero(m));
+        if matches_mixed(&mismatches) {
             if let Some(mesh) = draw.and_then(|d| d.mesh.as_ref()) {
-                stats.mixed_export(mesh, c);
+                stats.mixed_export(w.seed, mesh, c);
             }
             mixed_fma += mismatches.len();
             unfused += mismatches.len();
+            other += mismatches.len();
+            mismatches.clear();
+        }
+        if !mismatches.is_empty()
+            && mismatches.iter().all(|m| c.log_rgb.iter().any(|&(k, start, _, moved)|
+                m.buffer == k && (start..start+3).contains(&m.dword) && m.host == moved))
+            && c.log_rgb.iter().all(|&(k, start, base, moved)| [base, moved].iter().any(|&color|
+                runs.iter().all(|r| (start..start+3).all(|i| word(r, k, i) == color))))
+        {
+            log_rtz += mismatches.len();
+            narrowed += mismatches.len();
             other += mismatches.len();
             mismatches.clear();
         }
@@ -13072,6 +14986,10 @@ fn judge_streamed(
             fine_lod += mismatches.len();
             mismatches.clear();
         }
+        if matches_flat_lod(&mismatches) {
+            flat_lod += mismatches.len();
+            mismatches.clear();
+        }
         // Count only compared packed words. Require every dispatch
         // to match the full replay, even where the original reference
         // excluded a word because traversal order could affect it.
@@ -13087,12 +15005,41 @@ fn judge_streamed(
         }
         if !mismatches.is_empty() {
             worlds.push((w.seed, mismatches.len()));
+            // Leave the original verdict and race exclusions intact. A zero
+            // neighbor can select another mip even when the reading lane's
+            // own coordinates give the same answer as the stale registers.
+            if c.took.stale_quad && stats.rules.len() < 8192 {
+                if let Some(native) = &stats.quad_replay {
+                    let how = How { zero_missing_quad: true, ..How::default() };
+                    stats.rules += &format!("; seed={}", w.seed);
+                    match run_groups(native, w, w.groups, how) {
+                        Ok((alt, ..)) => stats.rules.push_str(&replay_detail("zero_quad", c, alt, &runs, &mismatches, tol)),
+                        Err(_) => stats.rules.push_str(" zero_quad=failed"),
+                    }
+                }
+            }
+            if let Some(describe) = stats.describe_mismatches {
+                if stats.rules.len() < 8192 {
+                    stats.rules.push_str(&describe(w, c, &mismatches));
+                    if let Some(native) = &stats.lane_replay {
+                        let how = How { separate_lane_writes: true, ..How::default() };
+                        match run_groups(native, w, w.groups, how) {
+                            Ok((alt, ..)) => stats.rules.push_str(&replay_detail("lane_replay", c, alt, &runs, &mismatches, tol)),
+                            Err(_) => stats.rules.push_str(" lane_replay=failed"),
+                        }
+                    }
+                } else if !stats.rules.ends_with("; further dispatches omitted") {
+                    stats.rules.push_str("; further dispatches omitted");
+                }
+            }
             if differs.is_none() {
                 let mut labels: Vec<String> = w.buffers.iter().map(|b| b.label.clone()).collect();
                 if let Some(at) = c.met {
                     labels[mismatches[0].buffer] += &format!(" (a legacy product the translation takes plain met a zero and an infinity or a NaN at {at:#x})");
                 }
-                differs = Some((w.seed, mismatches.into_iter().take(FIRST_MISMATCHES).collect(), labels));
+                mismatches.truncate(FIRST_MISMATCHES);
+                let bitwise_words = bitwise_mismatches(c, &mismatches);
+                differs = Some((w.seed, mismatches, labels, bitwise_words));
             }
             continue;
         }
@@ -13100,17 +15047,17 @@ fn judge_streamed(
         // with no tolerance still takes two 16-bit NaNs for one).
         let changes = compare_by(&c.buffers, &runs[0], &quiet, |_, a, b| identical(a, b));
         approximate += changes.len() - signed.len() - other;
-        stats.pixel(w, draw, &changes);
+        stats.streamed(w, draw, &changes);
         signs += signed.len();
         if first_signs.is_none() && !signed.is_empty() {
             first_signs = Some((w.seed, signed.into_iter().take(FIRST_MISMATCHES).collect(), w.buffers.iter().map(|b| b.label.clone()).collect()));
         }
     }
     let dropped = runs.len() - clean;
-    if let Some((seed, mismatches, labels)) = differs {
+    if let Some((seed, mismatches, labels, bitwise_words)) = differs {
         let total = worlds[0].1;
         worlds.sort_by_key(|w| std::cmp::Reverse(w.1));
-        return Verdict::Differs { seed, mismatches, total, labels, worlds };
+        return Verdict::Differs { seed, mismatches, bitwise_words, total, labels, worlds };
     }
     if let Some(v) = loop_cut(clean) {
         return v;
@@ -13119,14 +15066,32 @@ fn judge_streamed(
         && approximate + signs + fusing + regrouped + picked + unfused + plain + narrowed + appends > 0
     {
         stats.rules = format!("; rules float={approximate} zero={signs} fusion={fusing} regrouped={regrouped} nan={picked} unfused={unfused} legacy={plain} narrowed={narrowed} append={appends} dropped={dropped} noisy={noisy} excluded={raced}");
+        if pose_nan_words != 0 {
+            stats.rules += &format!(" pose_half_nan={pose_nan_words}");
+        }
+        if sim_nan_words != 0 {
+            stats.rules += &format!(" sim_half_nan={sim_nan_words}");
+        }
+        if graph_nan_words != 0 {
+            stats.rules += &format!(" graph_half_nan={graph_nan_words}");
+        }
         if nudge_matches + nudge_intervals != 0 {
-            stats.rules += &format!(" nudge_match={nudge_matches} nudge_interval={nudge_intervals}");
+            stats.rules += &format!(" nudge_match={nudge_matches} nudge_interval={nudge_intervals} nudge_exact={nudge_exact}");
+        }
+        if log_rtz != 0 {
+            stats.rules += &format!(" log_rtz={log_rtz}");
         }
         if sample_rtz != 0 {
             stats.rules += &format!(" sample_rtz={sample_rtz}");
         }
+        if probe_nan_words != 0 {
+            stats.rules += &format!(" probe_nan={probe_nan_words}");
+        }
         if edge_words != 0 {
             stats.rules += &format!(" triangle_edge={edge_words}");
+        }
+        if flat_lod != 0 {
+            stats.rules += &format!(" flat_lod={flat_lod}");
         }
         if fine_lod != 0 {
             stats.rules += &format!(" fine_lod={fine_lod}");
@@ -13136,6 +15101,9 @@ fn judge_streamed(
         }
         if mixed_fma != 0 {
             stats.rules += &format!(" mixed_fma={mixed_fma}");
+        }
+        if fusion_replay != 0 {
+            stats.rules += &format!(" fusion_replay={fusion_replay}");
         }
         if rsq_half != 0 {
             stats.rules += &format!(" rsq_half={rsq_half}");
@@ -13163,7 +15131,7 @@ fn judge_streamed(
     } else if allocations != 0 {
         Verdict::AllocationOrder { seeds: clean, dropped, alternate: allocations, written }
     } else if appends != 0 {
-        Verdict::AppendOrder { seeds: clean, dropped, dwords: appends, written }
+        Verdict::AppendOrder { seeds: clean, dropped, dwords: appends, written, approximate }
     } else {
         Verdict::Equal { seeds: clean, dropped, approximate, noisy, raced, written, console: console_written }
     }
@@ -13219,15 +15187,41 @@ pub fn prepare(container: &[u8], seeds: &[u64]) -> Result<Prepared, Verdict> {
 
 fn comparable_write((w, result): &(World, Result<Console, String>)) -> bool {
     let Ok(c) = result else { return false };
-    let initial: Vec<_> = w.buffers.iter().map(|b| Arc::clone(&b.bytes)).collect();
     let exact = Tolerance { ulps: 0, relative: 0.0, absolute: 0.0 };
-    compare(&initial, &c.buffers, &c.raced, exact).iter().any(|m| !c.unstreamed.contains(&(m.buffer, m.dword)))
+    // Stop at the first observable write. A full diff can allocate one
+    // mismatch per pixel channel just to answer this question.
+    w.buffers.iter().zip(&c.buffers).enumerate().any(|(k, (b, output))| {
+        if Arc::ptr_eq(&b.bytes, output) || b.bytes == *output { return false; }
+        b.bytes.chunks_exact(4).zip(output.chunks_exact(4)).enumerate().any(|(i, (a, b))| {
+            let word = |x: &[u8]| u32::from_le_bytes(x.try_into().unwrap());
+            a != b && !same(word(a), word(b), exact) && !c.raced.contains(&(k, i)) && !c.unstreamed.contains(&(k, i))
+        })
+    })
+}
+
+// A discarded pixel or an empty mesh cannot establish coverage.
+// Retain every requested input. Only the reference chooses extra draws.
+fn seek_draw_writes(runs: &mut Referenced, batch: &[u64], extra_seeds: std::ops::RangeInclusive<u64>, run: impl Fn(&[u64]) -> Referenced) {
+    if batch.len() < 2 || runs.iter().any(comparable_write) { return; }
+    let mut observed = 0;
+    for seed in extra_seeds {
+        if batch.contains(&seed) { continue; }
+        let extra = run(&[seed]);
+        observed += extra.iter().filter(|r| comparable_write(r)).count();
+        runs.extend(extra);
+        if observed >= 2 { break; }
+    }
 }
 
 /// Run the reference after the caller has inspected the translation's wave size.
 pub fn prepare_shaped(program: Shaped, seeds: &[u64]) -> Result<Prepared, Verdict> {
     let Shaped { native, shader, shape } = program;
-    let batch = test_seeds(&native.code, &shape, seeds);
+    let mut batch = test_seeds(&native.code, &shape, seeds);
+    if seeds.len() > 1 && interp::packed_probe(&native) {
+        for seed in PROBE_INPUTS.map(|n| PROBE_BLOCKS + n) {
+            if !batch.contains(&seed) { batch.to_mut().push(seed); }
+        }
+    }
     let run = |inputs: &[u64]| reference_runs(inputs, |seed| make_world(&native, &shape, seed, true), |w| reference(&native, &shape, w, false));
     let mut runs = run(&batch);
     // Retry only inputs the reference rejected for a view mismatch.
@@ -13241,7 +15235,8 @@ pub fn prepare_shaped(program: Shaped, seeds: &[u64]) -> Result<Prepared, Verdic
             if mismatch && alt != w.seed && !batch.contains(&alt) {
                 let bounded = native.stage == HwStage::Ps
                     && (mirror_tables(&shape, alt) || textured_draw(&native.code, alt)
-                        || pedestrian_draw(&native.code, alt) || particle_draw(&native.code, alt));
+                        || pedestrian_draw(&native.code, alt) || particle_draw(&native.code, alt)
+                        || textured_eight_draw(&native.code, alt));
                 let other = make_world(&native, &shape, alt, bounded);
                 if let Ok(c) = reference(&native, &shape, &other, false) {
                     *w = other;
@@ -13330,6 +15325,13 @@ pub fn prepare_shaped(program: Shaped, seeds: &[u64]) -> Result<Prepared, Verdic
             }
         }
     }
+    if seeds.len() > 1 {
+        match native.stage {
+            HwStage::Ps => seek_draw_writes(&mut runs, &batch, 5..=24, run),
+            HwStage::Ms => seek_draw_writes(&mut runs, &batch, 9..=12, run),
+            _ => {}
+        }
+    }
     if seeds.len() > 1 && !seeds.contains(&MESH_TRIANGLE) && mesh_triangle(&shape).is_some()
         && runs.iter().all(|(_, r)| r.as_ref().is_err_and(|e| e.starts_with("console fault at ") && e.ends_with("write: false }")))
     {
@@ -13390,10 +15392,19 @@ impl Prepared {
     pub fn verdict_with_stats(
         &self, hosts: &[shaders::emit::host::Host], ready: impl FnOnce(), replay: impl Fn(bool), stats: &mut AgreementStats,
     ) -> Verdict {
-        *stats = AgreementStats::default();
+        stats.reset_for_verdict();
+        if self.shape.draw.is_none() && self.runs.iter().any(|(_, c)| c.as_ref().is_ok_and(|c| c.took.stale_quad)) {
+            stats.quad_replay = Some(self.native.clone());
+        }
+        stats.octa_vertex = octa_basis(&self.native.code, &self.shape).is_some();
         let pipelines: Vec<_> = hosts.iter().map(|h| host::pipeline(h, &self.shader, self.shape.draw.as_ref())).collect();
+        // A probe NaN replay requires independent submissions even
+        // when the caller has only one device.
+        let repeat_probe = hosts.len() == 1 && self.runs.iter()
+            .any(|(_, c)| c.as_ref().is_ok_and(|c| c.probe_nan.is_some()));
         let run = |w: &World| {
-            hosts.iter().zip(&pipelines).map(|(h, p)| host::run_shared(h, &self.shader, p.as_ref().map_err(Clone::clone)?, w, None, &|_, _, _| false)).collect()
+            let submissions = hosts.iter().zip(&pipelines);
+            submissions.clone().chain(submissions.take(usize::from(repeat_probe))).map(|(h, p)| host::run_shared(h, &self.shader, p.as_ref().map_err(Clone::clone)?, w, None, &|_, _, _| false)).collect()
         };
         let mut runs = std::borrow::Cow::Borrowed(&self.runs);
         if let Some(d) = self.shape.draw.as_ref().filter(|d| d.vertex.is_some() && hosts.iter().any(|h| !h.streams_distances())) {
@@ -13408,12 +15419,19 @@ impl Prepared {
             }
         }
         ready();
-        judge_shared(&runs, run, |w| {
+        let verdict = judge_shared(&runs, run, |w| {
             replay(true);
             let widened = self.widened(w);
             replay(false);
             widened
-        }, self.shape.tolerance(), self.shape.draw.as_ref(), stats)
+        }, self.shape.tolerance(), self.shape.draw.as_ref(), stats);
+        for (w, result) in runs.iter() {
+            if let Ok(c) = result && c.took.volume_nonfinite != [0; 3] {
+                let [x, y, z] = c.took.volume_nonfinite;
+                stats.rules += &format!("; volume seed={} nonfinite_xyz={x},{y},{z}", w.seed);
+            }
+        }
+        verdict
     }
 }
 
@@ -13682,9 +15700,13 @@ pub mod host {
     /// The description of the host's texture of image `d` (`uav`: one an
     /// unordered view writes): the whole resource, in the format the
     /// world's T# has ([`IMAGE_FORMATS`]).
-    fn texture(d: &interp::ImageDescriptor, uav: bool) -> D3D12_RESOURCE_DESC {
-        let l = interp::ImageLayout::of(d).expect("a world's image");
-        D3D12_RESOURCE_DESC {
+    fn texture(d: &interp::ImageDescriptor, uav: bool) -> Result<D3D12_RESOURCE_DESC, String> {
+        // An unknown DXGI format makes GetCopyableFootprints return
+        // invalid row offsets before resource creation can report it.
+        let format = IMAGE_FORMATS.iter().find(|f| f.0 == d.format)
+            .ok_or_else(|| format!("no host texture format for image format {}", d.format))?;
+        let l = interp::ImageLayout::of(d)?;
+        Ok(D3D12_RESOURCE_DESC {
             Dimension: match d.ty {
                 8 | 12 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
                 10 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
@@ -13694,11 +15716,19 @@ pub mod host {
             Height: l.height,
             DepthOrArraySize: l.depth as u16,
             MipLevels: u16::from(d.max_mip) + 1,
-            Format: DXGI_FORMAT(IMAGE_FORMATS.iter().find(|f| f.0 == d.format).map_or(0, |f| f.1 as i32)),
+            Format: DXGI_FORMAT(format.1 as i32),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
-        }
+        })
+    }
+
+    #[test]
+    fn reject_unmapped_texture_before_requesting_footprints() {
+        let mut d = interp::ImageDescriptor { ty: 9, width: 23, height: 24, format: 2, ..Default::default() };
+        assert!(texture(&d, false).is_err());
+        d.format = 57;
+        assert_eq!(texture(&d, false).unwrap().Format.0, 31);
     }
 
     /// The views of the whole of texture `t` (of an image of `TYPE` `ty`):
@@ -13806,29 +15836,29 @@ pub mod host {
     /// vertices written out by stream output; a vertex program's alone, the
     /// channels of its `draw` written out by stream output.
     pub fn pipeline(host: &Host, shader: &HostShader, draw: Option<&Draw>) -> Result<Pipeline, String> {
-        let root = root_signature(host, shader)?;
+        let root = root_signature(host, shader).map_err(|e| format!("creating the root signature: {e}"))?;
         let pso = match shader.stage {
             HwStage::Gs => {
                 let vs = shaders::emit::host::pass_vs(signature(&shader.dxil, shaders::FourCC::ISG1)?);
-                host.pipeline_with(&root, &vs.dxil, Some(&shader.dxil), None)?
+                host.pipeline_with(&root, &vs.dxil, Some(&shader.dxil), None)
             }
             // Its targets as [`targets`] has them.
             HwStage::Ps => {
                 let vs = shaders::emit::host::pass_vs(fed(signature(&shader.dxil, shaders::FourCC::ISG1)?));
-                host.pipeline_with(&root, &vs.dxil, None, Some(&shader.dxil))?
+                host.pipeline_with(&root, &vs.dxil, None, Some(&shader.dxil))
             }
             HwStage::Vs => {
                 let streamed = draw.and_then(|d| d.vertex.as_ref()).map(|v| &v.streamed[..]);
-                host.pipeline_streaming(&root, &shader.dxil, None, None, Some(streamed.ok_or("a vertex program without its draw")?))?
+                host.pipeline_streaming(&root, &shader.dxil, None, None, Some(streamed.ok_or("a vertex program without its draw")?))
             }
             // Its outputs stored to the capture ([`crate::capture`]), behind a pixel shader that
             // draws nothing (none of its primitives is drawn).
             HwStage::Ms => {
                 let captured = crate::capture::capture(&shader.dxil, capture_slot())?;
-                host.mesh_pipeline_with(&root, &captured, &shaders::emit::host::stub_ps().dxil)?
+                host.mesh_pipeline_with(&root, &captured, &shaders::emit::host::stub_ps().dxil)
             }
-            _ => host.compute_pipeline_with(&root, &shader.dxil)?,
-        };
+            _ => host.compute_pipeline_with(&root, &shader.dxil),
+        }.map_err(|e| format!("creating the {:?} pipeline: {e}", shader.stage))?;
         Ok(Pipeline { root, pso, spare: Mutex::default() })
     }
 
@@ -13902,11 +15932,12 @@ pub mod host {
     }
 
     // The sampler issues many small, synchronous transfers on the same
-    // device. Keep one upload/readback pair only until this sampler is dropped.
+    // device. Retain only small allocations for the sampler's lifetime.
     #[derive(Default)]
     pub(crate) struct SampleTransfers {
         upload: Option<ID3D12Resource>,
         readback: Option<ID3D12Resource>,
+        buffers: [Option<ID3D12Resource>; 2],
     }
 
     // The sampling oracle indexes only texture 0, input 1 and output 2.
@@ -14035,7 +16066,7 @@ pub mod host {
                     if read_back(k) { back_bytes = upload_bytes; }
                     continue;
                 };
-                let desc = texture(d, written[k]);
+                let desc = texture(d, written[k])?;
                 let n = u32::from(desc.MipLevels) * if d.ty == 10 { 1 } else { u32::from(desc.DepthOrArraySize) };
                 let mut p = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
                 let mut total = 0;
@@ -14090,7 +16121,7 @@ pub mod host {
                     let r = if let Some(d) = &b.image {
                         let mut r: Option<ID3D12Resource> = None;
                         let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                        let desc = texture(d, written[k]);
+                        let desc = texture(d, written[k])?;
                         device
                             .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
                             .map_err(err)?;
@@ -14101,7 +16132,13 @@ pub mod host {
                         }
                         r
                     } else {
-                        let r = buffer(device, (b.bytes.len() as u64).next_multiple_of(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+                        let size = (b.bytes.len() as u64).next_multiple_of(256);
+                        // The sampler's input and output are buffers. Both decay
+                        // to COMMON after execution, and we rewrite every byte
+                        // visible through the new views before dispatch.
+                        let r = transfers.as_mut().and_then(|t| t.buffers[k - 1].take())
+                            .filter(|r| r.GetDesc().Width >= size)
+                            .unwrap_or_else(|| buffer(device, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON));
                         list.CopyBufferRegion(&r, 0, &staging, offsets[k], b.bytes.len() as u64);
                         r
                     };
@@ -14437,6 +16474,9 @@ pub mod host {
             back.Unmap(0, None);
             if let Some(t) = transfers {
                 t.readback = (back.GetDesc().Width <= 256 * 1024).then_some(back);
+                for (slot, r) in t.buffers.iter_mut().zip(resources.into_iter().skip(1)) {
+                    *slot = (r.GetDesc().Width <= 256 * 1024).then_some(r);
+                }
             }
             drop((keep, textures));
             Ok(out)
@@ -14597,6 +16637,54 @@ pub(crate) mod tests {
         let sum = c[0].wrapping_add(c[1]).wrapping_add(loaded).wrapping_add(u32::from(plus_one));
         out[uav][..4].copy_from_slice(&sum.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn upper_append_requires_a_complete_scalar_permutation() {
+        let words = |xs: [u32; 4]| xs.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let base = words([1, 2, 1, 3]);
+        let other = words([2, 1, 3, 1]);
+        assert_eq!(scalar_append_slots(&base, &other), Some(vec![0, 1, 2, 3]));
+        assert_eq!(scalar_append_slots(&base, &words([2, 2, 3, 1])), None);
+        let native = sum_program(false);
+        let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        w.buffers.truncate(1);
+        w.buffers[0].bytes = Arc::new(vec![0; 16]);
+        let c = Console {
+            upper_append: Some((0, Arc::new(other.clone()))),
+            appended: (0..4).map(|i| (0, i)).collect(),
+            bitwise_buffers: vec![0],
+            ..Console::from(vec![base.clone()])
+        };
+        let runs = vec![(w, Ok(c))];
+        let check = |b: Vec<u8>| judge_runs(&runs, |_| Ok(vec![vec![base.clone()], vec![b.clone()]]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(check(other), Verdict::AppendOrder { .. }));
+        assert!(matches!(check(words([3, 1, 1, 2])), Verdict::HostNondeterministic { .. }));
+        assert!(matches!(check(words([2, 2, 3, 1])), Verdict::HostNondeterministic { .. }));
+    }
+
+    #[test]
+    fn split_allocations_check_the_union_and_keep_unrelated_outputs() {
+        let native = sum_program(false);
+        let mut w = world(&native, &shape(&native, &translated(&native)).unwrap(), 1);
+        w.buffers.truncate(2);
+        for b in &mut w.buffers { b.bytes = Arc::new(vec![0; 8]); }
+        let buffers = |a: u32, b: u32, x: u32| vec![
+            [a.to_le_bytes(), x.to_le_bytes()].concat(),
+            [b.to_le_bytes(), 0u32.to_le_bytes()].concat(),
+        ];
+        let base = Console::from(buffers(1, 2, 3));
+        let delta = |a, b| compare_by(&base.buffers, &Console::from(buffers(a, b, 3)).buffers, &[], |_, _, _| false);
+        let c = Console {
+            allocations: Some(vec![delta(4, 2), delta(1, 5)]),
+            allocation_slots: vec![(0, 0), (1, 0)],
+            ..base
+        };
+        let runs = vec![(w, Ok(c))];
+        let check = |a,b,x| judge_runs(&runs, |_| Ok(vec![buffers(a,b,x)]), |_| Default::default(), Tolerance::default());
+        assert!(matches!(check(4,2,3), Verdict::AllocationOrder { .. }));
+        assert!(matches!(check(4,5,3), Verdict::Differs { .. }));
+        assert!(matches!(check(4,2,6), Verdict::Differs { .. }));
     }
 
     #[test]
@@ -15200,7 +17288,12 @@ pub(crate) mod tests {
         c.nudged = vec![replay];
         c.approximate = Some(vec![(uav, 0)]);
         let runs = vec![(w, Ok(c))];
-        for (value, rule) in [(1.000001f32, None), (1.25, Some("nudge_match=0 nudge_interval=1")), (1.5, Some("nudge_match=1 nudge_interval=0"))] {
+        for (value, rule) in [
+            (1.000001f32, None),
+            (1.25, Some("nudge_match=0 nudge_interval=1 nudge_exact=0")),
+            (1.500001, Some("nudge_match=1 nudge_interval=0 nudge_exact=0")),
+            (1.5, Some("nudge_match=1 nudge_interval=0 nudge_exact=1")),
+        ] {
             let mut b = owned(&runs[0].1.as_ref().unwrap().buffers);
             b[uav][..4].copy_from_slice(&value.to_le_bytes());
             let mut stats = AgreementStats::default();
@@ -15211,6 +17304,22 @@ pub(crate) mod tests {
             } else {
                 assert!(!stats.detail().contains("nudge_"));
             }
+        }
+        // Only an exact replay of an affected word can replace
+        // interval evidence. The underlying verdict stays the same.
+        for (affected, probe, exact) in [(false, 1.25f32, false), (true, 1.250001, false), (true, 1.25, true)] {
+            let mut b = owned(&runs[0].1.as_ref().unwrap().buffers);
+            b[uav][..4].copy_from_slice(&1.25f32.to_le_bytes());
+            let mut replay = runs[0].1.as_ref().unwrap().buffers.clone();
+            Arc::make_mut(&mut replay[uav])[..4].copy_from_slice(&probe.to_le_bytes());
+            let wide = |_: &World| (if affected { vec![(uav, 0)] } else { vec![] },
+                vec![replay.clone()], vec![], vec![], vec![]);
+            let mut stats = AgreementStats::default();
+            let v = judge_runs_with_stats(&runs, |_| Ok(vec![b.clone()]), wide, Tolerance::default(), &mut stats);
+            assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
+            let rule = if exact { "nudge_match=1 nudge_interval=0 nudge_exact=1" }
+                else { "nudge_match=0 nudge_interval=1 nudge_exact=0" };
+            assert!(stats.detail().contains(rule), "{}", stats.detail());
         }
     }
 
@@ -15416,6 +17525,28 @@ pub(crate) mod tests {
             let v = judge_runs(&runs, move |_| Ok(vec![b.clone()]), |_| Default::default(), Tolerance::default());
             assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "s1 {s1}: {v:?}");
         }
+    }
+
+    #[test]
+    fn zero_mask_nudges_only_replay_trigonometric_arguments() {
+        let probes = |sites, trig| {
+            let mut cases = Vec::new();
+            let buffers = [vec![0u8; 4]];
+            nudged_dwords(sites, trig, Some(&buffers), &buffers, true, |how| {
+                cases.push((how.flip, how.moved, how.nudge, how.fine, how.unfused));
+                Ok(buffers.to_vec())
+            }).unwrap();
+            cases
+        };
+        assert_eq!(probes(1, [false, false]).len(), 4);
+        let plain = probes(5, [false, false]);
+        assert_eq!(plain.len(), 4 * (1 + 3 * 3));
+        assert!(plain.iter().all(|p| p.0 != Some(0)));
+        let half = probes(5, [true, false]);
+        assert_eq!(half.len(), plain.len() + 4);
+        let trig = probes(5, [false, true]);
+        assert_eq!(trig.iter().filter(|p| p.0 == Some(0)).count(), 4);
+        assert_eq!(trig.into_iter().filter(|p| p.0 != Some(0) && !p.3).collect::<Vec<_>>(), plain);
     }
 
     #[test]
@@ -15880,6 +18011,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn float_channel_mantissas_are_not_packed_halves() {
+        let tol = Tolerance::default();
+        assert!(signed_zero_word(0, 0x8000_0000, true));
+        assert!(zero_signs(0xbdd1_8000, 0xbdd1_0000));
+        assert!(!signed_zero_word(0xbdd1_8000, 0xbdd1_0000, true));
+        assert!(!same_word(0xbdd1_8000, 0xbdd1_0000, tol, true));
+        assert!(same(0x3f80_7e00, 0x3f80_fe00, tol));
+        assert!(!same_word(0x3f80_7e00, 0x3f80_fe00, tol, true));
+        assert!(same_word(0x7fc0_0001, 0xffc0_0002, tol, true));
+    }
+
+    #[test]
     fn dwords_that_differ_only_in_the_signs_of_zeros_have_a_verdict_of_their_own() {
         for (a, b) in [(0x8000_0000, 0), (0x8000, 0), (0x8000_8000, 0), (0x3c00_8000, 0x3c00_0000), (0x8000_0000, 0x0000_8000)] {
             assert!(zero_signs(a, b) && zero_signs(b, a), "{a:#x} {b:#x}");
@@ -16064,6 +18207,26 @@ pub(crate) mod tests {
         };
         let v = judge(&[1], make, |w| Ok(update(w).into()), |w| Ok(vec![update(w)]), Tolerance::default());
         assert_eq!(v, Verdict::Equal { seeds: 1, dropped: 0, approximate: 0, noisy: 0, raced: 0, written: 1, console: 1 });
+    }
+
+    #[test]
+    fn pixel_coverage_keeps_original_inputs_and_skips_unobservable_writes() {
+        let native = sum_program(false);
+        let shape = shape(&native, &translated(&native)).unwrap();
+        let make = |seed| {
+            let w = world(&native, &shape, seed);
+            let mut c = Console::from(w.buffers.iter().map(|b| b.bytes.to_vec()).collect::<Vec<_>>());
+            Arc::make_mut(&mut c.buffers[0])[0] ^= 1;
+            if seed == 1 { c.raced.push((0, 0)); }
+            if seed == 5 { c.unstreamed.push((0, 0)); }
+            (w, Ok(c))
+        };
+        let mut runs = vec![make(1)];
+        seek_draw_writes(&mut runs, &[1], 5..=24, |_| unreachable!());
+        runs.push(make(5));
+        seek_draw_writes(&mut runs, &[1, 5], 5..=24, |seeds| vec![make(seeds[0])]);
+        assert_eq!(runs.iter().map(|r| r.0.seed).collect::<Vec<_>>(), [1, 5, 6, 7]);
+        seek_draw_writes(&mut runs, &[1, 5, 6, 7], 5..=24, |_| unreachable!());
     }
 
     #[test]
@@ -17059,6 +19222,8 @@ pub(crate) mod tests {
         for (tag, expected) in [
             (0xd9e8b64903ff4519u64, &[1, 23, 27][..]),
             (0x74044f2403fe03c3, &[1, 23, 27]),
+            (0x07c351fc03feade6, &[1, 23, 12]),
+            (0x1976b6e203ffb314, &[1, 23, 5]),
             (0x8f87afd503ffeb92, &[1, 23, 9]),
             (0x75f5536c03ff9f8e, &[1, 23, 9]),
             (0xab97a8f103feed02, &[1, 23, 6, 8, 9, 64]),
@@ -17158,6 +19323,13 @@ pub(crate) mod tests {
         assert_eq!(read(1, 7, 0), 1);
         assert_eq!(read(1, 6, 8), 1 << 31);
         assert_eq!(read(0, 36, 8), read(0, 52, 0x710));
+        for n in [20, 21, 100, 65535] {
+            let hit = world(&native, &shape, RESOLVE_BASE + n);
+            let view = hit.tables[1].entries[7].unwrap();
+            let count = &hit.buffers[hit.views[view].buffer].bytes[..4];
+            assert_eq!(count, 1u32.to_le_bytes());
+            assert_eq!(&hit.constants[0].1[..2], &[0, 2]);
+        }
         let quad = world(&native, &shape, RESOLVE_QUAD);
         assert_eq!(&*test_seeds(&[], &shape, &[RESOLVE_QUAD]), &[RESOLVE_QUAD]);
         let input = |entry: usize, byte: usize| {
@@ -18107,20 +20279,38 @@ pub(crate) mod tests {
             (0, 2, 0), (0, 3, 0), (0, mesh.slot(), 1.25f32.to_bits()),
         ];
         let mut stats = AgreementStats::default();
-        stats.mixed_export(&mesh, &console);
+        stats.mixed_export(7, &mesh, &console);
         assert_eq!(stats.channels.len(), 2);
         assert_eq!(stats.channels[&(47, 1)].signed, 0.75);
         assert_eq!(stats.channels[&(47, 2)].signed, -0.25);
+        stats.rules = "; rules mixed_fma=3".into();
+        assert!(stats.detail().contains("peak=5.00000000e-1 seed=7 dword=0 reference=1e0 host=1.5e0"));
+    }
+
+    #[test]
+    fn channel_directions_count_distinct_seeds_after_cancellation() {
+        let mut stats = AgreementStats::default();
+        stats.rules = "; rules float=5".into();
+        let e = stats.channels.entry((1, 2)).or_default();
+        e.record(7, 0, 1.0, 1.5);
+        e.record(8, 0, -1.0, -0.5);
+        e.record(7, 1, 1.0, 0.5);
+        e.record(9, 0, 1.0, 0.75);
+        e.record(9, 1, 1.0, 0.75);
+        e.record(10, 1, 0.0, -0.0);
+        e.record(11, 1, f32::NAN, 1.0);
+        assert!(stats.detail().contains("changed_seeds=3 net_up=1 net_down=1 net_grow=0 net_shrink=2"));
     }
 
     #[test]
     fn opposite_errors_can_cancel_while_magnitudes_shrink() {
         let mut e = ChannelError::default();
-        e.record(1.0, 0.75);
-        e.record(-1.0, -0.75);
-        e.record(-0.0, 0.0);
-        e.record(f32::NAN, 1.0);
-        e.record(1.0, f32::INFINITY);
+        e.record(7, 12, 1.0, 0.75);
+        e.record(8, 2, -1.0, -0.75);
+        e.record(9, 0, -0.0, 0.0);
+        e.record(9, 0, f32::NAN, 1.0);
+        e.record(9, 0, 1.0, f32::INFINITY);
+        assert_eq!((e.peak.seed, e.peak.dword, e.peak.error), (7, 12, 0.25));
         assert_eq!((e.up, e.down, e.signed, e.absolute, e.magnitude), (1, 1, 0.0, 0.5, -0.5));
     }
 
@@ -18178,6 +20368,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn particle_pops_have_distinct_records_and_space_to_append() {
+        let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
+        let mut table = Table { slot: 1, address: 0, entries: vec![None; 12] };
+        let first = w.buffers.len();
+        for (entry, stride, count) in [(7, 68, 6), (8, 4, 2), (9, 4, 3), (10, 4, 1), (11, 4, 5)] {
+            table.entries[entry] = Some(w.views.len());
+            w.views.push(View { buffer: w.buffers.len(), kind: Kind::Structured(stride), uav: true });
+            w.buffers.push(Buffer { address: 0, bytes: vec![0xff; stride as usize * count].into(), label: String::new(), image: None });
+        }
+        w.tables = vec![table];
+        w.groups = [2, 1, 1];
+        let mut code: Vec<_> = [0xe0c84000u32, 0x80030100, 0xbf8c3f70, 0x4a0202c1, 0xe0302000, 0x80000200]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(particle_free_list(&code, &mut w), None);
+        code[20] = 1;
+        particle_free_list(&code, &mut w).unwrap();
+        let words = |i: usize| w.buffers[first + i].bytes.as_chunks::<4>().0.iter().map(|a| u32::from_le_bytes(*a)).collect::<Vec<_>>();
+        assert_eq!(words(1), [5, 3]);
+        assert_eq!(words(3), [0]);
+        let mut stack = words(4);
+        stack.sort_unstable();
+        assert_eq!(stack, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
     fn a_decal_stack_claims_only_available_in_range_records() {
         let mut w = world(&table_program(&[], &[], &[]), &Shape::default(), 1);
         let mut table = Table { slot: 1, address: 0, entries: vec![None; 10] };
@@ -18191,15 +20406,34 @@ pub(crate) mod tests {
         w.heap = vec![Some(w.views.len())];
         w.views.push(View { buffer: w.buffers.len(), kind: Kind::Typed(22), uav: false });
         w.buffers.push(Buffer { address: 0, bytes: vec![0xff; 24].into(), label: String::new(), image: None });
-        let mut code = vec![0u8; 0xb58];
-        code[0xa28..0xa30].copy_from_slice(&0xfa0000a0_f4080614u64.to_le_bytes());
-        assert_eq!(decal_stack(&code, &mut w), None);
-        code[0xb50..].copy_from_slice(&0x3fffffff_36061effu64.to_le_bytes());
-        decal_stack(&code, &mut w).unwrap();
+        let mut code: Vec<_> = [0x3fffffffu32, 0xe0c84000, 0x80060f00, 0xe0c46000, 0x80061107,
+            0xe0c86000, 0x80060712, 0xe0300000, 0x0b070f00, 0xe0c44000, 0x0b071100,
+            0xe0300000, 0x80060000, 0xe0c44000, 0x80060100, 0xe0c46000, 0x80070306]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(decal_stack(&code, &mut w, false), None); // publish to a different stack
+        code[66] = 6;
+        assert_eq!(decal_pauses(&code), Some([20, 28, 44]));
+        let groups = w.groups;
+        decal_stack(&code, &mut w, false).unwrap();
         let words = |k: usize| w.buffers[k].bytes.chunks_exact(4).map(|a| u32::from_le_bytes(a.try_into().unwrap())).collect::<Vec<_>>();
-        assert_eq!(w.groups[0], 1);
+        assert_eq!(w.groups, groups);
         assert_eq!(words(stack), [5, 0x80000001, 0x80000002, 0x80000003, 0x80000004, 0x80000005, 0, 0]);
         assert_eq!(words(w.buffers.len() - 1), [0, 1, 2, 0, 1, 2]);
+        w.buffers.last_mut().unwrap().bytes = vec![0xff; 1024].into();
+        decal_stack(&code, &mut w, true).unwrap();
+        let mesh = w.views[w.tables.last().unwrap().entries[0].unwrap()].buffer;
+        assert_eq!(w.buffers[mesh].bytes[0] & 4, 4);
+        let data = &w.buffers.last().unwrap().bytes;
+        let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+        let base = word(0) * 16 + 12;
+        for i in 0..word(4) {
+            let tri = word(base + 4 * i);
+            let indices = [0, 7, 14].map(|shift| {
+                let pos = base + 4 * word(4) + 2 * ((tri >> shift) & 127usize);
+                u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap())
+            });
+            assert_eq!(indices, [0, 1, 2]);
+        }
     }
 
     #[test]
@@ -18493,6 +20727,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn probe_scheduler_adds_four_counter_controls() {
+        let mut native = table_program(&[], &[], &[]);
+        native.layout[0].slot = 2;
+        let mut code = vec![0u8; 24];
+        code[16..].copy_from_slice(&0x6898a3eb03ffb176u64.to_le_bytes());
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for entry in 0..10 {
+            let kind = match entry {
+                0 | 7 => Kind::Typed(22),
+                9 => Kind::Constants,
+                _ => Kind::Typed(77),
+            };
+            shape.entries.push(Entry { place: Place::Table { slot: 1, entry }, kind, uav: (1..9).contains(&entry) });
+        }
+        let seeds = test_seeds(&native.code, &shape, &[1, 2, 3, 4]);
+        assert_eq!(&seeds[..4], &[1, 2, 3, 4]);
+        for seed in 1..=4 {
+            assert!(seeds.contains(&(BUFFER_CASE | seed)));
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
+            let view = |entry: usize| &w.views[table.entries[entry].unwrap()];
+            let word = |entry, i: usize| {
+                let buffer = &w.buffers[view(entry).buffer];
+                u32::from_le_bytes(buffer.bytes[i*4..i*4+4].try_into().unwrap())
+            };
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(&w.constants[0].1[..2], &[(seed as u32 - 1) & 1, 1]);
+            assert_eq!(word(0, 0) >> 23, u32::from(seed > 2));
+            assert_eq!(word(6, 4), 224);
+            assert_eq!(view(5).kind, Kind::Typed(22));
+            assert_eq!(word(5, 224), 1234);
+            assert_eq!([word(7, 3), word(7, 6), word(7, 5), word(7, 8)], [1, 1, 0, 0]);
+        }
+    }
+
+    #[test]
     fn probe_bins_assign_each_ray_a_separate_counter_and_destination() {
         let mut native = table_program(&[], &[], &[]);
         let mut code = vec![0u8; 24];
@@ -18630,6 +20901,144 @@ pub(crate) mod tests {
         let c = Console { nudged: vec![alternative], packed_output: Some(0), ..vec![a.to_le_bytes().to_vec()].into() };
         let result = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![vec![b.to_le_bytes().to_vec()]]), |_| Default::default(), Tolerance::default());
         assert!(matches!(result, Verdict::Differs { .. }), "{result:?}");
+        let (_, text) = result.said();
+        assert!(text.contains(&format!("xor {:#010x}", a ^ b)), "{text}");
+    }
+
+    #[test]
+    fn volume_sample_tracks_nonfinite_axes_independently() {
+        let mut took = Took::default();
+        took.volume_sample([f32::NEG_INFINITY, 1.0, f32::NAN]);
+        took.volume_sample([f32::INFINITY, f32::MAX, -0.0]);
+        took.volume_sample([0.0, -2.0, 1.5]);
+        assert_eq!(took.volume_lanes, 3);
+        assert_eq!(took.volume_nonfinite, [2, 0, 1]);
+    }
+
+    #[test]
+    fn pose_nan_words_follow_byte_offsets_and_preserve_the_flag() {
+        for start in 0..16 {
+            for field in [8, 10, 12, 14] {
+                let mut a = [0u8; 32];
+                let i = start + field;
+                a[i..i + 2].copy_from_slice(&0xff6au16.to_le_bytes());
+                let mut b = a;
+                b[i] = 0xff;
+                b[i + 1] = if field == 14 { 0xff } else { 0x7f };
+                for j in i..=i + 1 {
+                    assert!(pose_nan_word(&a, &b, start, j / 4));
+                }
+                b[i + 1] = 0x7e;
+                assert!(!pose_nan_word(&a, &b, start, i / 4));
+                b[i + 1] = 0x7f;
+                if field == 14 { assert!(!pose_nan_word(&a, &b, start, i / 4)); }
+                a[i + 1] = 0x3c;
+                assert!(!pose_nan_word(&a, &b, start, i / 4));
+            }
+        }
+        let mut a = [0u8; 16];
+        a[6..10].copy_from_slice(&[0x6a, 0xff, 0x6a, 0xff]);
+        let mut b = a;
+        b[6..10].copy_from_slice(&[0xff, 0x7f, 0xff, 0x7f]);
+        assert!(!pose_nan_word(&a, &b, 0, 1));
+        b[10] = 1;
+        assert!(!pose_nan_word(&a, &b, 0, 2));
+    }
+
+    #[test]
+    fn sim_rows_require_exact_flags_and_a_consistent_half_replay() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 36].into(), label: "sim".into(), image: None }];
+        let row = |a: u32, b: u32| [0, 0, 0, 0, 0, 0, a, b, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let judge = |a, b| {
+            let c = Console { sim_rows: Some(0), narrowed: vec![vec![Arc::new(row(0xffc0_3bff, 0xfe00_3bff))]],
+                ..vec![row(0xffc0_3c00, 0xfe00_3c00)].into() };
+            judge_runs(&vec![(w.clone(), Ok(c))], |_| Ok(vec![vec![row(a, b)]]), |_| Default::default(), Tolerance::default())
+        };
+        assert!(matches!(judge(0x7fff_3c00, 0xfe00_3c00), Verdict::Equal { approximate: 1, .. }));
+        assert!(matches!(judge(0x7fff_3bff, 0xfe00_3bff), Verdict::Narrowed { .. }));
+        assert!(matches!(judge(0x7fff_3c00, 0x7fff_3c00), Verdict::Differs { .. }));
+        assert!(matches!(judge(0x7fff_3bff, 0xfe00_3c00), Verdict::Differs { .. }));
+        assert!(matches!(judge(0x7fff_3c01, 0xfe00_3c00), Verdict::Differs { .. }));
+    }
+
+    #[test]
+    fn graph_half_nan_checks_both_components_before_float_comparison() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 4].into(), label: "row".into(), image: None }];
+        let judge = |a: u32, b: u32| {
+            let c = Console { graph_halves: vec![0], ..vec![a.to_le_bytes().to_vec()].into() };
+            let mut stats = AgreementStats::default();
+            let v = judge_runs_with_stats(&vec![(w.clone(), Ok(c))], |_| Ok(vec![vec![b.to_le_bytes().to_vec()]]),
+                |_| Default::default(), Tolerance::default(), &mut stats);
+            (v, stats.rules)
+        };
+        for (a, b) in [(0xfe00_fc7e, 0x7fff_7fff), (0x3f4b_fdd4, 0x3f4b_7fff), (0xfe00_5800, 0x7fff_5800)] {
+            let (v, rules) = judge(a, b);
+            assert!(matches!(v, Verdict::Equal { approximate: 1, .. }), "{v:?}");
+            assert!(rules.contains(" graph_half_nan=1"));
+        }
+        for a in [0xffc0_3c01, 0xffc0_8000, 0xfc00_3c00, 0x7bff_3c00] {
+            let b = if a == 0xffc0_8000 { 0x7fff_0000 } else { 0x7fff_3c00 };
+            assert!(matches!(judge(a, b).0, Verdict::Differs { .. }));
+        }
+    }
+
+    #[test]
+    fn dispatch_diagnostics_see_every_word_before_truncation() {
+        let native = table_program(&[], &[], &[]);
+        let n = FIRST_MISMATCHES + 1;
+        let runs = [1, 2].into_iter().map(|seed| {
+            let mut w = world(&native, &Shape::default(), seed);
+            w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; n * 4].into(), label: "hits".into(), image: None }];
+            let c = Console { packed_output: Some(0), ..vec![vec![0; n * 4]].into() };
+            (w, Ok(c))
+        }).collect();
+        let mut stats = AgreementStats::default();
+        stats.describe_mismatches = Some(|w, _, changes| format!("; {}={}", w.seed, changes.len()));
+        stats.rules.push_str("; previous verdict");
+        stats.reset_for_verdict();
+        let verdict = judge_runs_with_stats(&runs, |_| Ok(vec![vec![vec![1; n * 4]]]),
+            |_| Default::default(), Tolerance::default(), &mut stats);
+        assert!(matches!(verdict, Verdict::Differs { total, mismatches, .. }
+            if total == n && mismatches.len() == FIRST_MISMATCHES));
+        assert_eq!(stats.detail(), format!("; 1={n}; 2={n}"));
+    }
+
+    #[test]
+    fn integer_reduction_diagnostic_preserves_float_neighbors() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 8].into(), label: "probe".into(), image: None }];
+        let bytes = |a: u32, b: f32| vec![[a, b.to_bits()].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()];
+        let c = Console { sums: vec![(0, 0)], ..bytes(0x3e38cbf0, 1.).into() };
+        let verdict = judge_runs(&vec![(w, Ok(c))], |_| Ok(vec![bytes(0x3e38cbf1, 2.); 2]), |_| Default::default(), Tolerance::default());
+        let (kind, text) = verdict.said();
+        assert_eq!(kind, "differs");
+        assert!(text.contains(&format!("probe dword 0: console 0x3e38cbf0 (u32 {}) host 0x3e38cbf1 (u32 {})", 0x3e38cbf0, 0x3e38cbf1)), "{text}");
+        assert!(text.contains("probe dword 1: console 0x3f800000 (1) host 0x40000000 (2)"), "{text}");
+    }
+
+    #[test]
+    fn lane_replay_keeps_extra_changes_and_second_run_disagreements_visible() {
+        let bytes = |a: u32, b: u32| vec![Arc::new([a, b].into_iter().flat_map(u32::to_le_bytes).collect())];
+        let c = Console::from(vec![vec![0; 8]]);
+        let mismatches = [Mismatch { buffer: 0, dword: 0, console: 0, host: 1 }];
+        let hosts = [bytes(1, 0), bytes(1, 0)];
+        let check = |c: &Console, alt, hosts: &[Vec<Arc<Vec<u8>>>]| replay_detail("lane_replay", c, alt, hosts, &mismatches, Tolerance::default());
+        assert_eq!(check(&c, bytes(1, 0), &hosts), " lane_replay=1/1 close=0 extra=0 raced_extra=0 extra_exact=0");
+        assert_eq!(check(&c, bytes(1, 2), &hosts), " lane_replay=1/1 close=0 extra=1 raced_extra=0 extra_exact=0");
+        assert!(check(&c, bytes(1, 2), &[bytes(1, 2), bytes(1, 2)]).ends_with("extra_exact=1"));
+        let mixed = [bytes(1, 0), bytes(2, 0)];
+        assert_eq!(check(&c, bytes(1, 0), &mixed), " lane_replay=0/1 close=0 extra=0 raced_extra=0 extra_exact=0");
+        let mut c = c;
+        c.raced.push((0, 1));
+        let near = [bytes(0x3f800001, 0)];
+        assert_eq!(check(&c, bytes(0x3f800000, 2), &near), " lane_replay=0/1 close=1 extra=1 raced_extra=1 extra_exact=0");
+        c.packed_output = Some(0);
+        assert_eq!(check(&c, bytes(0x3f800000, 2), &near), " lane_replay=0/1 close=0 extra=1 raced_extra=1 extra_exact=0");
     }
 
     #[test]
@@ -18662,6 +21071,23 @@ pub(crate) mod tests {
         for changed in [[0xb4, 0x100, 1], [0xb4, 0x1fe, 1], [0xb4, 0x1ff, 2]] {
             assert!(matches!(check(vec![bytes(changed); 2]).0, Verdict::Differs { .. }));
         }
+    }
+
+    #[test]
+    fn packed_probe_nan_replay_requires_the_whole_image_twice() {
+        let native = table_program(&[], &[], &[]);
+        let mut w = world(&native, &Shape::default(), 1);
+        w.buffers = vec![Buffer { address: BUFFER_ADDRESS, bytes: vec![0; 8].into(), label: "probe".to_owned(), image: None }];
+        let words = |x: u32, y: u32| [x.to_le_bytes(), y.to_le_bytes()].concat();
+        let a = 0x5618af23;
+        let b = 0x5210af23;
+        let c = Console { packed_output: Some(0), probe_nan: Some(Arc::new(words(b, b))), ..vec![words(a, a)].into() };
+        let runs = vec![(w, Ok(c))];
+        let check = |out: Vec<Vec<Vec<u8>>>| judge_runs(&runs, |_| Ok(out.clone()), |_| Default::default(), Tolerance::default());
+        assert!(matches!(check(vec![vec![words(b, b)]; 2]), Verdict::Equal { approximate: 2, .. }));
+        assert!(matches!(check(vec![vec![words(b, b)]]), Verdict::Differs { .. }));
+        assert!(matches!(check(vec![vec![words(a, b)]; 2]), Verdict::Differs { .. }));
+        assert!(!matches!(check(vec![vec![words(b, b)], vec![words(b, a)]]), Verdict::Equal { .. }));
     }
 
     #[test]
@@ -18991,16 +21417,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn particle_order_keeps_height_differences_and_rejects_partial_reservations() {
+        let reference: Vec<_> = (0..144u8).collect();
+        let slots: Vec<_> = (0..36).map(|i| (0, i)).collect();
+        let mut other = reference.clone();
+        other.rotate_left(48);
+        other[8] ^= 1;
+        let mut host = Arc::new(other.clone());
+        assert!(align_particles(&reference, &mut host, &slots[1..]).is_empty());
+        assert_eq!(*host, other);
+        assert_eq!(align_particles(&reference, &mut host, &slots).len(), 36);
+        assert_eq!(host[56], reference[56] ^ 1);
+        assert!(!record_appends::<48>(&reference, &host, &slots, 0));
+        other.copy_within(0..48, 48);
+        let mut duplicate = Arc::new(other.clone());
+        assert!(align_particles(&reference, &mut duplicate, &slots).is_empty());
+        assert_eq!(*duplicate, other);
+    }
+
+    #[test]
     fn triangle_reordering_preserves_each_record() {
         let original: Vec<_> = (0..132u8).collect();
         let moved = [(2, 11), (2, 12), (2, 22), (2, 23)];
         let mut other = original.clone();
         other[44..].rotate_left(44);
-        assert!(triangle_appends(&original, &other, &moved, 2));
+        assert!(record_appends::<44>(&original, &other, &moved, 2));
         for i in 0..4 { other.swap(44 + i, 88 + i); }
-        assert!(!triangle_appends(&original, &other, &moved, 2));
-        assert!(!triangle_appends(&original, &original[..88], &moved, 2));
-        assert!(!triangle_appends(&original, &original, &[(2, 33)], 2));
+        assert!(!record_appends::<44>(&original, &other, &moved, 2));
+        assert!(!record_appends::<44>(&original, &original[..88], &moved, 2));
+        assert!(!record_appends::<44>(&original, &original, &[(2, 33)], 2));
     }
 
     #[test]
@@ -19130,6 +21575,16 @@ pub(crate) mod tests {
                 let pick = Pick::Every { slot: 0, entry: 21, stride: 336, byte, float: false };
                 shape.entries.push(Entry { place: Place::Heap { pick, offset: 0 }, kind, uav: false });
             }
+            shape.words.push((Word::Constant { slot, dword: 3 }, Class::Offset));
+            shape.scalar_reach.push((Place::Table { slot: 0, entry: 21 }, 512));
+            let full = world(&native, &shape, 14);
+            let mut fixed = make_world(&native, &shape, 14, true);
+            let table = fixed.tables.iter().find(|t| t.slot == 0).unwrap();
+            let k = fixed.views[table.entries[21].unwrap()].buffer;
+            assert_eq!(full.buffers[k].bytes.len(), 512 * 336);
+            assert_eq!(fixed.buffers[k].bytes.as_slice(), &full.buffers[k].bytes[..256 * 336]);
+            fixed.buffers[k].bytes = full.buffers[k].bytes.clone();
+            assert_eq!(fixed, full);
             assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::GuidePose { slot }));
             for (i, count) in [1, 32, 64, 65].into_iter().enumerate() {
                 let w = world(&native, &shape, BUFFER_CASE + 1 + i as u64);
@@ -19489,6 +21944,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shallow_water_downscale_bounds_both_grids_and_clamps_the_bed() {
+        let mut native = table_program(&[], &[], &[]);
+        let code: Vec<_> = [0xf0001f0au32, 0xf0001708].repeat(16).into_iter().flat_map(u32::to_le_bytes).collect();
+        native.code = code.into();
+        let mut shape = Shape::default();
+        for entry in 0..6 {
+            let kind = match entry {
+                0 => Kind::Image(ImageUse::of("image_load", 1, 15, false).unwrap()),
+                1 => Kind::Image(ImageUse::of("image_load", 1, 7, false).unwrap()),
+                2 => Kind::Image(ImageUse::of("image_store", 1, 1, false).unwrap()),
+                _ => Kind::Constants,
+            };
+            shape.entries.push(Entry { place: Place::Table { slot: 0, entry }, kind, uav: entry == 2 });
+        }
+        assert_eq!(bounded_case(&native.code[..124], &shape), None);
+        assert_eq!(bounded_case(&native.code, &shape), Some(BufferCase::WaterDownscale));
+        for (seed, side, floor) in [(1, 32, 0.0f32), (2, 64, 0.25), (3, 32, 0.125), (4, 64, 0.5)] {
+            let w = world(&native, &shape, BUFFER_CASE | seed);
+            let at = |entry: usize| &w.buffers[w.views[w.tables[0].entries[entry].unwrap()].buffer].bytes;
+            let word = |entry, offset: usize| u32::from_le_bytes(at(entry)[offset..offset+4].try_into().unwrap());
+            assert_eq!(w.groups, [1; 3]);
+            assert_eq!(word(5, 0) * 16, side);
+            assert_eq!((word(3, 16), word(3, 20)), (side, side));
+            assert_eq!(word(3, 52), floor.to_bits());
+            assert_eq!(at(0).len(), (side * side * 16) as usize);
+            assert_eq!(at(1).len(), at(0).len());
+            assert_eq!(at(2).len(), 16 * 16 * 16);
+            assert!(f32::from_bits(word(0, 12)) < -floor);
+            assert!(f32::from_bits(word(0, side as usize * 8 + 12)) > -floor);
+        }
+    }
+
+    #[test]
     fn shallow_water_dispatches_each_tile_once_and_places_a_dry_edge_on_the_seam() {
         for (tag, output, params) in [(0xd7909f1403ff75e1u64, 3, 5), (0x0d25af6503ffe3a3, 3, 4), (0xeb7978ef03ff3996, 4, 5), (0x8226710203ff9f61, 3, 4)] {
             let mut native = table_program(&[], &[], &[]);
@@ -19691,8 +22179,8 @@ pub(crate) mod tests {
             w.views.push(View { buffer: w.buffers.len(), kind, uav });
             w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 2048].into(), label: String::new(), image: None });
         }
-        let mut code = [0u8; 24];
-        code[16..].copy_from_slice(&0xe66aa6e203fe3160u64.to_le_bytes());
+        let code: Vec<_> = [0xe0c84000u32, 0x80000100, 0xe0d82000, 0x80020103, 0xe0c82004, 0x80020203]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
         let case = buffer_case(&code, &shape).unwrap();
         place_buffer_case(&mut w, case, 1).unwrap();
         let read = |entry: usize, byte: usize| {
@@ -19714,7 +22202,7 @@ pub(crate) mod tests {
             Arc::make_mut(&mut c.buffers[pool])[4 * i..4 * i + 4].copy_from_slice(&28543u32.to_le_bytes());
             gpu[pool][4 * i..4 * i + 4].copy_from_slice(&29631u32.to_le_bytes());
         }
-        c.sums.extend(water_seed_words(&w).unwrap());
+        c.sums.extend(water_seed_words(&w, 1).unwrap());
         let verdict = judge_runs(&vec![(w.clone(), Ok(c))], |_| Ok(vec![gpu.clone()]), |_| Default::default(), Default::default());
         assert!(matches!(verdict, Verdict::Differs { total: 2, .. }), "{verdict:?}");
         w.buffers[pool].bytes = vec![0; 32 * 48 - 1].into();
@@ -19740,9 +22228,10 @@ pub(crate) mod tests {
             w.views.push(View { buffer: w.buffers.len(), kind, uav });
             w.buffers.push(Buffer { address: 0, bytes: vec![0xaa; 2048].into(), label: String::new(), image: None });
         }
-        for tag in [0xf236748003fee96cu64, 0xeb4d9bdf03ffe128] {
-            let mut code = [0u8; 24];
-            code[16..].copy_from_slice(&tag.to_le_bytes());
+        for padding in [0, 16] {
+            let mut code = vec![0; padding];
+            code.extend([0xe0c84000u32, 0x80001200, 0xe0d82000, 0x80001214, 0xe0c82004, 0x80001314]
+                .into_iter().flat_map(u32::to_le_bytes));
             let case = buffer_case(&code, &shape).unwrap();
             for seed in 1..=4 {
                 place_buffer_case(&mut w, case, seed).unwrap();
@@ -19845,17 +22334,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn water_quantization_needs_the_byte_permutation() {
+        let mut bytes: Vec<_> = [0x4b7ff2e4u32, 0, 0x07020100].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(packed_water_records(&bytes));
+        assert!(!packed_water_records(&bytes[4..]));
+        bytes[8] ^= 1;
+        assert!(!packed_water_records(&bytes));
+    }
+
+    #[test]
+    fn water_clip_uses_complete_triangles_and_quads() {
+        for root in [false, true] {
+            let mut native = table_program(&[], &[], &[]);
+            let words = [0xd8383926u32, 0x00010205, 0xd8381300, 0x00030405,
+                if root { 0xd8340130 } else { 0xd8d800d4 }, 0x00020101];
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            native.code = code.into();
+            let mut shape = Shape::default();
+            let slot = u8::from(root);
+            let mut add = |entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
+            let image = Kind::Image(ImageUse::of("image_load", 1, 15, true).unwrap());
+            for i in 0..3 { add(i, image, false); }
+            let header = if root { 5 } else { 3 };
+            add(header, Kind::Raw, true);
+            add(header + 1, Kind::Structured(8), true);
+            if !root {
+                add(5, image, true);
+                add(6, image, true);
+            }
+            for i in 7..=9 { add(i, Kind::Constants, false); }
+            if root {
+                add(10, Kind::Constants, false);
+                shape.entries.push(Entry { place: Place::Table { slot: 0, entry: 146 }, kind: Kind::Constants, uav: false });
+            }
+            let pass = if root { WaterJob::RootClip } else { WaterJob::Clip };
+            assert_eq!(WaterJob::detect(&native.code, &shape), Some(pass));
+            for seed in 1..=4 {
+                let w = world(&native, &shape, BUFFER_CASE | seed);
+                let table = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                let at = |entry: usize| &w.buffers[w.views[table.entries[entry].unwrap()].buffer];
+                let word = |entry, i: usize| u32::from_le_bytes(at(entry).bytes[i*4..i*4+4].try_into().unwrap());
+                let triangle = seed % 2 == 1;
+                assert_eq!(word(8, 0), u32::from(triangle));
+                let vertices = if root == triangle { 2 } else { 1 };
+                let width = seed as usize * if triangle { 9 } else { 12 };
+                assert_eq!(at(vertices).bytes.len(), width * 4);
+                assert_eq!(at(vertices).image.unwrap().width as usize, width);
+                if root {
+                    assert_eq!(word(8, 2), seed as u32);
+                } else {
+                    assert_eq!(word(3, 61), seed as u32);
+                    assert_eq!(word(6, (seed as usize - 1) * 8 + 3), if triangle { 0 } else { 2 });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn water_jobs_place_the_count_in_the_column_loaded_by_each_pass() {
-        for (tag, job, header) in [
-            (0xf627cb2403fead8eu64, WaterJob::Glue, 5),
-            (0xd771fa3203ffd9b5, WaterJob::Glue, 5),
-            (0xc70a764203ff77c8, WaterJob::Primary, 6),
-            (0xeb021ad703febdcc, WaterJob::Secondary, 7),
-            (0x77ca2e5103fe0b8e, WaterJob::Finest, 7),
+        for (count, job, header) in [
+            (216, WaterJob::Glue, 5),
+            (224, WaterJob::Primary, 6),
+            (0, WaterJob::PrimaryDispatch, 6),
+            (220, WaterJob::Secondary { header: 7 }, 7),
+            (220, WaterJob::Secondary { header: 6 }, 6),
+            (224, WaterJob::Finest, 7),
         ] {
             let mut native = table_program(&[], &[], &[]);
-            let mut code = vec![0u8; 24];
-            code[16..].copy_from_slice(&tag.to_le_bytes());
+            let words = [0xd8383926u32, 0x00010205, 0xd8381300, 0x00030405, 0xd8d80000 | count, 0x02000001];
+            let primary = job == WaterJob::PrimaryDispatch;
+            let config = if primary { 10 } else { 11 };
+            let mut code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            if primary {
+                code.truncate(16);
+                code.extend([0xd8384835u32, 0x00020202, 0xd8384936, 0x00010101].into_iter().flat_map(u32::to_le_bytes));
+            }
             native.code = code.into();
             let mut shape = Shape::default();
             let mut add = |slot, entry, kind, uav| shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav });
@@ -19868,11 +22421,20 @@ pub(crate) mod tests {
                 for entry in [9, 10, 12] { add(0, entry, Kind::Constants, false); }
             } else {
                 add(0, 146, Kind::Constants, false);
-                add(1, if job == WaterJob::Primary { 4 } else { 3 }, image, false);
-                for entry in 11..=14 { add(1, entry, Kind::Constants, false); }
+                if matches!(job, WaterJob::Secondary { .. } | WaterJob::PrimaryDispatch) {
+                    add(1, header + 1, Kind::Structured(8), true);
+                    add(1, if header == 6 { 3 } else { 2 }, image, false);
+                }
+                add(1, 9, image, true);
+                add(1, if header == 6 { 4 } else { 3 }, image, false);
+                for entry in config..config+4 { add(1, entry, Kind::Constants, false); }
             }
             assert_eq!(buffer_case(&native.code, &shape), Some(BufferCase::WaterJobs(job)));
-            if matches!(job, WaterJob::Glue | WaterJob::Secondary) {
+            let mut bad = native.code.to_vec();
+            bad[12] ^= 1;
+            assert_eq!(WaterJob::detect(&bad, &shape), None);
+            assert_eq!(WaterJob::detect(&native.code[..16], &shape), None);
+            if matches!(job, WaterJob::Glue | WaterJob::Secondary { .. }) {
                 let mut w = world(&native, &shape, 1);
                 let t = w.tables.iter().find(|t| t.slot == u8::from(!glue)).unwrap();
                 let index = |entry: usize| w.views[t.entries[entry].unwrap()].buffer;
@@ -19888,6 +22450,34 @@ pub(crate) mod tests {
                 let b = &w.buffers[data].bytes;
                 assert_eq!(b[offset..offset+4], (if glue { 256u32 } else { 4 }).to_le_bytes());
                 assert_eq!(b[304+offset..308+offset], 3u32.to_le_bytes());
+                if !glue {
+                    // Records 32 and 33 read the third queue row. Preserve
+                    // both counts even when the old queue had one short row.
+                    let t = w.tables.iter().find(|t| t.slot == 1).unwrap();
+                    let queue = w.views[t.entries[9].unwrap()].buffer;
+                    let layout = w.views[t.entries[11].unwrap()].buffer;
+                    let vertices = w.views[t.entries[header as usize + 1].unwrap()].buffer;
+                    Arc::make_mut(&mut w.buffers[base].bytes)[12..16].copy_from_slice(&32u32.to_le_bytes());
+                    let b = Arc::make_mut(&mut w.buffers[data].bytes);
+                    b.resize(34 * 304, 0xff);
+                    b[32 * 304..].fill(0xff);
+                    job.place(&mut w, 0).unwrap();
+                    let read = |k: usize, i: usize| u32::from_le_bytes(
+                        w.buffers[k].bytes[i*4..i*4+4].try_into().unwrap());
+                    assert_eq!(read(base, 3), 32);
+                    assert_eq!((read(layout, 0), read(layout, 1), read(layout, 2)), (256, 0, 256));
+                    assert_eq!(w.buffers[vertices].bytes.len(), 34 * 256 * 8);
+                    assert_eq!((read(layout, 69), read(layout, 70)), (0, 4));
+                    let image = w.buffers[queue].image.unwrap();
+                    assert_eq!((image.width, image.height), (256, 3));
+                    for record in [32, 33] {
+                        assert_eq!(read(data, record * 76), 0);
+                        assert_eq!(read(data, record * 76 + 69), 4);
+                        for tile in 0..4 {
+                            assert_eq!(read(queue, record * 64 + tile * 16 + 12), 2);
+                        }
+                    }
+                }
             }
             if !glue {
                 let w = world(&native, &shape, 1);
@@ -19912,11 +22502,17 @@ pub(crate) mod tests {
                 } else {
                     assert_eq!(read(0, 146, 4), 5);
                     assert_eq!(read(0, 146, 8), 5);
-                    assert_eq!(read(1, 14, 12), 0);
-                    assert_eq!(read(1, 12, 8), seed as u32);
-                    if job == WaterJob::Secondary {
-                        assert_eq!(read(1, 7, 276), seed as u32);
-                    } else {
+                    assert_eq!(read(1, config as usize + 3, 12), 0);
+                    assert_eq!(read(1, config as usize + 1, 8), seed as u32);
+                    assert_eq!(read(1, config as usize + 2, 8), 4);
+                    for i in 0..4 {
+                        assert_eq!(read(1, 9, i * 64 + 48), 2);
+                        let source = if header == 6 { 4 } else { 3 };
+                        assert_eq!(read(1, source, i * 80 + 8), 1f32.to_bits());
+                    }
+                    if matches!(job, WaterJob::Secondary { .. }) {
+                        assert_eq!(read(1, header as usize, 276), seed as u32);
+                    } else if !primary {
                         assert_eq!(read(1, 11, 288), 8);
                     }
                 }
@@ -20485,6 +23081,23 @@ pub(crate) mod tests {
                     assert_eq!(&stream[at..at+2], &[255, 0]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn floating_vegetation_prefix_covers_terrain_inputs_and_last_record() {
+        for seed in [1, 24, BUFFER_CASE + 1, BUFFER_CASE + 8] {
+            assert_eq!(floating_vegetation_prefix(seed, (53, 236), 40, 60), Some(15360));
+            assert_eq!(floating_vegetation_prefix(seed, (53, 236), 57, 912), Some(233472));
+            assert_eq!(floating_vegetation_prefix(seed, (53, 236), 43, 60), None);
+            assert_eq!(floating_vegetation_prefix(seed, (53, 187), 40, 60), None);
+            assert_eq!(floating_vegetation_prefix(seed, (55, 187), 43, 60), Some(15360));
+            assert_eq!(floating_vegetation_prefix(seed, (55, 187), 60, 912), Some(233472));
+            assert_eq!(floating_vegetation_prefix(seed, (55, 187), 43, 48), None);
+        }
+        for seed in [0, 25, BUFFER_CASE, BUFFER_CASE + 9] {
+            assert_eq!(floating_vegetation_prefix(seed, (53, 236), 40, 60), None);
+            assert_eq!(floating_vegetation_prefix(seed, (55, 187), 43, 60), None);
         }
     }
 
@@ -21789,6 +24402,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn decoration_blend_only_replaces_zero_pixel_divisors() {
+        let mut native = table_program(&[0; 4], &[], &[0]);
+        native.stage = HwStage::Ps;
+        let place = Place::Table { slot: 1, entry: 1 };
+        let mut shape = Shape::default();
+        shape.entries.push(Entry { place, kind: Kind::Constants, uav: false });
+        for byte in [0, 16, 124] {
+            shape.words.push((Word::View { place, byte }, Class::Count));
+        }
+        let controls = |native: &NativeProgram, seed| {
+            let w = make_world(native, &shape, seed, true);
+            let v = w.tables[0].entries[1].unwrap();
+            (*w.buffers[w.views[v].buffer].bytes).clone()
+        };
+        let mut replaced = 0;
+        for seed in 1..=32 {
+            native.code[16..24].fill(0);
+            let mut expected = controls(&native, seed);
+            if expected[16..20] == [0; 4] {
+                expected[16..20].copy_from_slice(&SIDE.to_le_bytes());
+                replaced += 1;
+            }
+            native.code[16..24].copy_from_slice(&0x2b8c757203fe4b9bu64.to_le_bytes());
+            assert_eq!(controls(&native, seed), expected);
+        }
+        assert!((1..32).contains(&replaced));
+    }
+
+    #[test]
     fn decoration_tables_require_the_matching_controls_and_record_layout() {
         for (entry, controls) in [(0, 3), (1, 6)] {
             let place = Place::Table { slot: 1, entry };
@@ -21816,6 +24458,25 @@ pub(crate) mod tests {
         assert!(displacement_table(&code, 4));
         assert!(!displacement_table(&code, 5));
         assert!(!displacement_table(&code[..23], 1));
+    }
+
+    #[test]
+    fn extended_compute_inputs_preserve_deep_reads_and_distinguish_lists() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0xf8fccd3703fe5fe9u64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, 16, 1, 3, 16), Some(512 * 16));
+        assert_eq!(compute_prefix(&code, 17, 1, 3, 16), None);
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 1, 1, 3, 16), None);
+        code[16..].copy_from_slice(&0x5bd6c3aa03febbf0u64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, 16, 0, 21, 336), Some(8192 * 336));
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 4, 0, 9, 420), Some(512 * 420));
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 5, 0, 9, 420), None);
+        code[16..].copy_from_slice(&0x8e13ab7103ff2b89u64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 4, 0, 9, 420), None);
+        assert_eq!(compute_prefix(&code, 16, 1, 1, 4), Some(2048 * 4));
+        code[16..].copy_from_slice(&0x466a2a6f03fe4920u64.to_le_bytes());
+        assert_eq!(compute_prefix(&code, BUFFER_CASE | 1, 0, 0, 136), Some(256 * 136));
+        assert_eq!(compute_prefix(&code, 1, 1, 0, 136), None);
     }
 
     #[test]
@@ -21862,14 +24523,23 @@ pub(crate) mod tests {
 
     #[test]
     fn cascade_shadow_prefix_keeps_large_fire_indices() {
-        let mut code = [0; 24];
-        code[16..].copy_from_slice(&0x928723d303ff693cu64.to_le_bytes());
-        assert_eq!(cascade_shadow_prefix(&code, 4, 0, 13, 48), Some(65536 * 48));
-        assert_eq!(cascade_shadow_prefix(&code, 1, 0, 59, 48), Some(256 * 48));
-        assert_eq!(cascade_shadow_prefix(&code, 5, 0, 13, 48), None);
-        assert_eq!(cascade_shadow_prefix(&code, 4, 1, 13, 48), None);
-        assert_eq!(cascade_shadow_prefix(&code, 4, 0, 13, 12), None);
-        assert_eq!(cascade_shadow_prefix(&[0; 24], 4, 0, 13, 48), None);
+        let matches = |entries: &[u32], exports: &[u32]| {
+            let code: Vec<_> = entries.iter().flat_map(|&i| [0xf4080504, 0xfa000000 | (i << 5)])
+                .chain(exports.iter().copied()).flat_map(u32::to_le_bytes).collect();
+            cascade_shadow_tables(&code)
+        };
+        let fire = [58, 59, 13, 21, 27, 36];
+        let alpha = [58, 59, 32];
+        assert!(matches(&fire, &[0xf8001890]));
+        assert!(matches(&alpha, &[0xf800040f, 0xf8001c13]));
+        assert!(!matches(&fire[1..], &[0xf8001890]));
+        assert!(!matches(&fire, &[0xf800040f, 0xf8001c13]));
+        assert!(!matches(&alpha, &[0xf8001890]));
+        assert_eq!(cascade_shadow_prefix(4, 0, 13, 48), Some(65536 * 48));
+        assert_eq!(cascade_shadow_prefix(1, 0, 59, 48), Some(256 * 48));
+        assert_eq!(cascade_shadow_prefix(5, 0, 13, 48), None);
+        assert_eq!(cascade_shadow_prefix(4, 1, 13, 48), None);
+        assert_eq!(cascade_shadow_prefix(4, 0, 13, 12), None);
     }
 
     #[test]
@@ -21889,6 +24559,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dynamic_decal_prefix_keeps_each_layouts_records() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0xf3cf37b203fee59au64.to_le_bytes());
+        assert_eq!(dynamic_decal_prefix(&code, 16, 1, 3, 384), Some(98304));
+        assert_eq!(dynamic_decal_prefix(&code, 17, 1, 3, 384), None);
+        assert_eq!(dynamic_decal_prefix(&code, 1, 1, 2, 384), None);
+        code[16..].copy_from_slice(&0x07c351fc03feade6u64.to_le_bytes());
+        assert_eq!(dynamic_decal_prefix(&code, 12, 1, 3, 384), Some(98304));
+        assert_eq!(dynamic_decal_prefix(&code, 17, 1, 3, 384), None);
+        code[16..].copy_from_slice(&0x1976b6e203ffb314u64.to_le_bytes());
+        assert_eq!(dynamic_decal_prefix(&code, 5, 1, 2, 384), Some(98304));
+        assert_eq!(dynamic_decal_prefix(&code, 5, 1, 3, 384), None);
+        assert_eq!(dynamic_decal_prefix(&code, 17, 1, 2, 384), None);
+        code[16..].copy_from_slice(&0x39999c2403fea995u64.to_le_bytes());
+        assert_eq!(dynamic_decal_prefix(&code, 1, 1, 3, 384), None);
+    }
+
+    #[test]
+    fn deferred_pedestrian_draw_stops_at_the_last_traced_input() {
+        let mut code = [0u8; 24];
+        for (tag, last) in [(0x919b34ef03ffa54du64, 48), (0x0b5353aa03ff45bc, 16), (0xf6e6110f03fefb2c, 4)] {
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            assert!(deferred_pedestrian_draw(&code, last));
+            assert!(!deferred_pedestrian_draw(&code, last + 1));
+            assert!(!deferred_pedestrian_draw(&code, 0));
+        }
+        assert!(!deferred_pedestrian_draw(&[0; 24], 1));
+    }
+
+    #[test]
     fn pedestrian_decal_prefix_preserves_unmeasured_inputs_and_layouts() {
         let mut code = [0; 24];
         for tag in [0xe01db6a003ff9b53u64, 0x2f142bb203ff1947, 0x72e8399603fead2f, 0x1b8ba97903ffab46] {
@@ -21902,7 +24602,25 @@ pub(crate) mod tests {
             assert_eq!(pedestrian_decal_prefix(&code, 1, 1, 37, 420), None);
             assert_eq!(pedestrian_decal_prefix(&code, 1, 0, 37, 416), None);
         }
+        assert_eq!(pedestrian_decal_prefix(&code, 1, 0, 56, 32), None);
+        for tag in [0xc329143603ff4bb0u64, 0xeb9214d803ff9383] {
+            code[16..].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(pedestrian_decal_prefix(&code, 12, 0, 56, 32), Some(8192));
+            assert_eq!(pedestrian_decal_prefix(&code, 12, 0, 37, 420), Some(512 * 420));
+            assert_eq!(pedestrian_decal_prefix(&code, 13, 0, 56, 32), None);
+        }
         assert_eq!(pedestrian_decal_prefix(&[0; 24], 1, 0, 37, 420), None);
+    }
+
+    #[test]
+    fn resolve_deferred_prefix_requires_traced_draw_and_stride() {
+        let mut code = [0u8; 24];
+        code[16..].copy_from_slice(&0xbc9203c403fff3eau64.to_le_bytes());
+        assert_eq!(resolve_deferred_prefix(&code, 12, 0, 1, 64), Some(16384));
+        assert_eq!(resolve_deferred_prefix(&code, 13, 0, 1, 64), None);
+        assert_eq!(resolve_deferred_prefix(&code, 1, 1, 1, 64), None);
+        assert_eq!(resolve_deferred_prefix(&code, 1, 0, 1, 32), None);
+        assert_eq!(resolve_deferred_prefix(&[0; 24], 1, 0, 1, 64), None);
     }
 
     #[test]
@@ -22010,6 +24728,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn extended_pedestrian_draws_keep_deep_views_and_stop_at_traced_seeds() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0xd385cdb503ff63c4u64.to_le_bytes());
+        assert_eq!(pedestrian_visible_prefix(&code, 12, 0, 34, 420), Some(512 * 420));
+        assert_eq!(pedestrian_visible_prefix(&code, 12, 0, 54, 32), None);
+        assert_eq!(pedestrian_visible_prefix(&code, 13, 0, 34, 420), None);
+        code[16..].copy_from_slice(&0x145ba3f703ffc512u64.to_le_bytes());
+        assert_eq!(alpha_draw_prefix(&code, 12, 0, 21, 48), Some(69632 * 48));
+        assert_eq!(alpha_draw_prefix(&code, 13, 0, 21, 48), None);
+        code[16..].copy_from_slice(&0x07d88a9e03fe63c5u64.to_le_bytes());
+        assert!(pedestrian_draw(&code, VISIBLE_QUAD | OTHER_SHADOW_VIEW));
+        assert!(!pedestrian_draw(&code, 14));
+    }
+
+    #[test]
     fn alpha_draw_keeps_deep_records_and_limits_only_known_layouts() {
         let mut code = [0; 24];
         code[16..].copy_from_slice(&0x0d9dd13a03ffff79u64.to_le_bytes());
@@ -22064,6 +24797,40 @@ pub(crate) mod tests {
         assert_eq!(deferred_tables(&shape, 1, 25, 84), None);
         shape.entries[3].uav = true;
         assert_eq!(deferred_tables(&shape, 1, 25, 76), None);
+    }
+
+    #[test]
+    fn textured_eight_limits_only_traced_materials() {
+        let mut code = [0; 24];
+        code[16..].copy_from_slice(&0xe7fac63303ff43a9u64.to_le_bytes());
+        for seed in [1, 4, VISIBLE_QUAD] {
+            assert!(textured_eight_draw(&code, seed));
+        }
+        for seed in [0, 5, VISIBLE_MASK | 8, VISIBLE_QUAD | OTHER_SHADOW_VIEW] {
+            assert!(!textured_eight_draw(&code, seed));
+        }
+        code[16..].copy_from_slice(&0x190088a603ffb5a4u64.to_le_bytes());
+        assert!(textured_eight_draw(&code, 5));
+        assert!(textured_eight_draw(&code, VISIBLE_QUAD));
+        assert!(!textured_eight_draw(&code, 6));
+        assert!(!textured_eight_draw(&code, VISIBLE_MASK | 5));
+        code[16..].copy_from_slice(&0x585d6f0203ff53f6u64.to_le_bytes());
+        assert!(textured_eight_draw(&code, VISIBLE_MASK | 8));
+        assert!(!textured_eight_draw(&code, VISIBLE_MASK | 7));
+        code[16..].copy_from_slice(&0x19391ce903ffa780u64.to_le_bytes());
+        assert!(textured_eight_draw(&code, LIT_QUAD | 6));
+        assert!(!textured_eight_draw(&code, 6));
+        assert!(!textured_eight_draw(&code, LIT_QUAD | 7));
+        code[16..].copy_from_slice(&0xcfbabc9003fe3fd2u64.to_le_bytes());
+        assert!(textured_eight_draw(&code, VISIBLE_QUAD | OTHER_SHADOW_VIEW));
+        assert!(textured_eight_draw(&code, LIT_QUAD | 3));
+        assert!(!textured_eight_draw(&code, LIT_QUAD | 2));
+        assert!(!textured_eight_draw(&code, 5));
+        code[16..].copy_from_slice(&0x24f8e3ff03fef561u64.to_le_bytes());
+        assert!(textured_eight_draw(&code, VISIBLE_MASK | 8));
+        assert!(!textured_eight_draw(&code, VISIBLE_MASK | 7));
+        assert!(!textured_eight_draw(&code, 5));
+        assert!(!textured_eight_draw(&[0; 24], 1));
     }
 
     #[test]
@@ -22806,6 +25573,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn octa_projection_errors_keep_clip_and_residual_channels_separate() {
+        let (bytes, native, shader) = vertex_program(Vertex::Right);
+        let mut shape = Shape::default();
+        shape.draw = Some(vertex_draw(&bytes, &native, &shader).unwrap());
+        let w = world(&native, &shape, 12);
+        let buffer = w.drawn.unwrap().stream;
+        let draw = shape.draw.as_mut().unwrap();
+        draw.stream = vec![
+            Some((12, 0, Part::Whole)), Some((37, 0, Part::Whole)), Some((38, 0, Part::Whole)),
+            Some((38, 3, Part::Whole)), Some((37, 1, Part::Low)), Some((40, 2, Part::Whole)), None,
+        ];
+        let mut changes: Vec<_> = (0..9).map(|dword| Mismatch {
+            buffer, dword, console: 1f32.to_bits(), host: (dword as f32).to_bits(),
+        }).collect();
+        changes.push(Mismatch { buffer: buffer + 1, dword: 1, console: 0, host: 100f32.to_bits() });
+        let mut stats = AgreementStats::default();
+        stats.streamed(&w, Some(draw), &changes);
+        assert!(stats.channels.is_empty());
+        stats.octa_vertex = true;
+        stats.streamed(&w, Some(draw), &changes);
+        assert_eq!(stats.channels.len(), 3);
+        assert_eq!(stats.channels[&(12, 0)].signed, 5.0);
+        assert_eq!(stats.channels[&(37, 0)].peak.dword, 8);
+        assert_eq!(stats.channels[&(38, 0)].absolute, 1.0);
+    }
+
+    #[test]
     fn octa_draws_select_only_the_three_stored_columns() {
         let (bytes, mut native, shader) = vertex_program(Vertex::Right);
         let mut shape = Shape::default();
@@ -22819,7 +25613,13 @@ pub(crate) mod tests {
             assert_eq!(octa_basis(&native.code, &shape), Some(entry));
             assert_eq!(&test_seeds(&native.code, &shape, &[3])[..], &[3]);
             let seeds = test_seeds(&native.code, &shape, &[1, 2]);
-            assert_eq!(seeds.len(), 5);
+            let projections = match tag {
+                0x67846dbb03ff430e => [22, 84],
+                0x607c9b0903feefaa => [12, 9],
+                _ => [65, 86],
+            };
+            assert_eq!(&seeds[5..], &projections);
+            assert_eq!(test_seeds(&native.code, &shape, &seeds), seeds);
             for &seed in seeds.iter() {
                 let w = world(&native, &shape, seed);
                 let table = w.tables.iter().find(|t| t.slot == 1).unwrap();
@@ -23140,6 +25940,16 @@ pub(crate) mod tests {
             };
             assert_eq!(mismatches, [Mismatch { buffer: 0, dword: at, console: console[at], host }]);
         }
+        // A one-step reciprocal root replay explains only its exact result
+        // in the same channel. The opposite neighbor is still a discrepancy.
+        let replay = |value| {
+            let host = [value, console[1], console[2], console[3]];
+            judge_runs(&vec![(w.clone(), reference(&w))], |_| Ok(vec![bytes(&host), bytes(&host)]),
+                |_| (vec![], vec![], vec![], vec![(0, 0, console[0] + 1)], vec![]), Tolerance::default())
+        };
+        assert_eq!(replay(console[0] + 1), equal(1));
+        assert!(matches!(replay(console[0] - 1), Verdict::Differs { .. }));
+        assert!(matches!(replay(console[0] + 2), Verdict::Differs { .. }));
         // The host of the other model the reference gives is neither equal
         // nor unexplained, where each dword is that model's or the console's.
         let other = [f(1.0) + 1, f(3.0), f(5.0), f(f32::NAN)];
@@ -23150,6 +25960,29 @@ pub(crate) mod tests {
         let sampled = |host: [u32; 4]| judge(&[1], |_| w.clone(), sample, |_| Ok(vec![bytes(&host)]), Tolerance::default());
         assert!(matches!(sampled(other), Verdict::Narrowed { dwords: 2, .. }));
         assert!(matches!(sampled([other[0], other[1], other[2] + 1, other[3]]), Verdict::Differs { .. }));
+        let log = |_: &World| Ok(Console {
+            log_rgb: vec![(0, 0, f(0.5), f(0.5) + 2)],
+            ..reference(&w).unwrap()
+        });
+        let rgb = |host: [u32; 4]| judge(&[1], |_| w.clone(), log, |_| Ok(vec![bytes(&host)]), Tolerance::default());
+        let mut exact = [f(0.5) + 2; 4];
+        exact[3] = console[3];
+        assert!(matches!(rgb(exact), Verdict::Narrowed { dwords: 3, .. }));
+        for partial in [f(0.5), f(0.5) + 1, console[1]] {
+            let mut host = exact;
+            host[1] = partial;
+            assert!(matches!(rgb(host), Verdict::Differs { .. }));
+        }
+        // The common RGB scale has to explain the entire set of changes,
+        // including the channel that normally has float tolerance.
+        let regroup = |step: u32, actual: [u32; 4]| judge(&[1], |_| w.clone(), |_| Ok(Console {
+            regrouped_rgb: vec![(0, 0, console[0] + step), (0, 1, console[1] - 1)],
+            ..reference(&w).unwrap()
+        }), |_| Ok(vec![bytes(&actual)]), Tolerance::default());
+        let scaled = [console[0] + 1, console[1] - 1, console[2], console[3]];
+        assert!(matches!(regroup(1, scaled), Verdict::Regrouped { dwords: 1, .. }));
+        assert!(matches!(regroup(1, [scaled[0], console[1], scaled[2], scaled[3]]), Verdict::Differs { .. }));
+        assert!(matches!(regroup(2, [scaled[0] + 1, scaled[1], scaled[2], scaled[3]]), Verdict::Differs { .. }));
         let mixed = |_: &World| Ok(Console {
             mixed_fma: vec![(0, 0, other[0]), (0, 2, other[2])],
             ..reference(&w).unwrap()
@@ -23194,7 +26027,49 @@ pub(crate) mod tests {
         ] {
             assert!(matches!(lod(partial), Verdict::Differs { .. }));
         }
+        let flat = |_: &World| Ok(Console {
+            flat_lod_words: vec![(0, 0, other[0]), (0, 2, other[2])],
+            ..reference(&w).unwrap()
+        });
+        let lod = |host: [u32; 4]| judge(&[1], |_| w.clone(), flat, |_| Ok(vec![bytes(&host)]), Tolerance::default());
+        assert!(matches!(lod(other), Verdict::Equal { approximate: 2, .. }));
+        let exact = judge_runs(&vec![(w.clone(), flat(&w))], |_| Ok(vec![bytes(&other)]),
+            |_| panic!("exact LOD replay should skip rounding probes"), Tolerance::default());
+        assert!(matches!(exact, Verdict::Equal { approximate: 2, .. }));
+        for partial in [
+            [other[0], console[1], console[2], console[3]],
+            [other[0], console[1], other[2] + 1, console[3]],
+            [other[0], f(8.0), other[2], console[3]],
+        ] {
+            assert!(matches!(lod(partial), Verdict::Differs { .. }));
+        }
         let two = |_: &World| Ok(Console { unfused: Some(shared_bytes(&other)), ..reference(&w).unwrap() });
+        // An interior result alone is inconclusive. Both words must depend on
+        // the probed operations and agree with the same replay, bit for bit.
+        let pair = [f(1.0), f(3.0), f(2.0), console[3]];
+        let actual = [pair[0] + 2, pair[1], pair[2] + 1, pair[3]];
+        let check_pair = |affected: Vec<_>, probes: &[[u32; 4]]| {
+            let c = Console {
+                approximate: Some(Vec::new()),
+                unfused: Some(shared_bytes(&[f(1.25), pair[1], f(2.5), pair[3]])),
+                ..bytes(&pair).into()
+            };
+            let mut stats = AgreementStats::default();
+            let v = judge_runs_with_stats(&vec![(w.clone(), Ok(c))], |_| Ok(vec![bytes(&actual)]),
+                |_| (affected.clone(), probes.iter().map(|p| shared_bytes(p)).collect(), vec![], vec![], vec![]),
+                Tolerance::default(), &mut stats);
+            (v, stats.detail().to_string())
+        };
+        let both = vec![(0, 0), (0, 2)];
+        let (v, detail) = check_pair(both.clone(), &[actual]);
+        assert_eq!(v, Verdict::Equal { seeds: 1, dropped: 0, approximate: 2, noisy: 0, raced: 0, written: 4, console: 4 });
+        assert!(detail.contains("fusion_replay=2"), "{detail}");
+        assert!(matches!(check_pair(vec![(0, 0)], &[actual]).0, Verdict::FusionSensitive { dwords: 2, .. }));
+        let mut left = actual;
+        let mut right = actual;
+        left[0] += 1;
+        right[2] += 1;
+        assert!(matches!(check_pair(both, &[left, right]).0, Verdict::FusionSensitive { dwords: 2, .. }));
         let verdict = |host: [u32; 4]| judge(&[1], |_| w.clone(), two, |_| Ok(vec![bytes(&host)]), Tolerance::default());
         assert_eq!(verdict(console), equal(0));
         assert_eq!(verdict(other), Verdict::Unfused { seeds: 1, dropped: 0, dwords: 2, written: 4 });
@@ -23205,6 +26080,14 @@ pub(crate) mod tests {
         let Verdict::Differs { mismatches, total: 1, .. } = verdict(host) else { panic!("{host:x?}") };
         assert_eq!(mismatches, [Mismatch { buffer: 0, dword: 0, console: console[0], host: host[0] }]);
         assert_eq!(verdict([f(1.0) + 1, f(3.0), f(4.0), f(f32::NAN)]), Verdict::FusionSensitive { seeds: 1, dropped: 0, dwords: 1, written: 4 });
+        let replay = |_: &World| Ok(Console {
+            mixed_fma: vec![(0, 0, other[0]), (0, 2, f(4.0))],
+            ..two(&w).unwrap()
+        });
+        let check = |x, z| judge(&[1], |_| w.clone(), replay, |_| Ok(vec![bytes(&[x, f(3.0), z, f(f32::NAN)])]), Tolerance::default());
+        assert!(matches!(check(other[0], f(4.0)), Verdict::Unfused { dwords: 2, .. }));
+        assert!(matches!(check(console[0], f(4.0)), Verdict::FusionSensitive { dwords: 1, .. }));
+        assert!(matches!(check(other[0], f(4.0) + 1), Verdict::FusionSensitive { dwords: 1, .. }));
         // (A zero of the other sign is not lost beside an unfused dword.)
         assert!(matches!(verdict([f(1.0) + 1, f(3.0), f(-0.0), f(f32::NAN)]), Verdict::ZeroSigns { total: 1, .. }));
         // (Floats a unit apart whose low halves are both 16-bit NaNs are two dwords, not one.)
@@ -23935,6 +26818,50 @@ pub(crate) mod tests {
         assert!(!voxel_draw(&code, &Shape::default()));
         code[16] ^= 1;
         assert!(!voxel_draw(&code, &shape));
+    }
+
+    #[test]
+    fn masked_depth_uses_the_draw_grid_and_splits_quads() {
+        let program = pixel_program(Pixel::Right);
+        let mut shape = pixel_shape(&program);
+        let mut native = program.0;
+        let code: Vec<_> = [0xfa000ac0u32, 0xfa0014e0, 0xfa000044, 0xfa00004c]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        for (slot, entry, kind) in [(0, 86, Kind::Structured(4)), (1, 4, Kind::Structured(288)),
+            (0, 167, Kind::Image(ImageUse::of("image_sample", 1, 1, false).unwrap()))]
+        {
+            shape.entries.push(Entry { place: Place::Table { slot, entry }, kind, uav: false });
+        }
+        assert!(!masked_depth(&code[..12], &shape));
+        assert!(masked_depth(&code, &shape));
+        let mut hdr = shape.clone();
+        hdr.draw.as_mut().unwrap().pixel.as_mut().unwrap().attributes.push((1, 3));
+        hdr.entries.push(Entry { place: Place::Table { slot: 0, entry: 10 }, kind: Kind::Raw, uav: false });
+        hdr.entries.push(Entry { place: Place::Table { slot: 1, entry: 8 }, kind: Kind::Constants, uav: false });
+        let mut colors = code.clone();
+        colors.extend([0x7c0292f2u32, 0xd4010001, 0x294f2, 0xd4010002, 0x290f2]
+            .into_iter().flat_map(u32::to_le_bytes));
+        assert!(!hdr_material(&colors, &shape));
+        assert!(hdr_material(&colors, &hdr));
+        *colors.last_mut().unwrap() ^= 1;
+        assert!(!hdr_material(&colors, &hdr));
+        native.code = code.into();
+        let batch = test_seeds(&native.code, &shape, &[1, 2, 3, 4]);
+        for (case, bits) in [(1, 0u32), (2, u32::MAX), (3, 0xaa55aa55), (4, 0xf0f00f0f)] {
+            let seed = DEPTH_INPUT | case;
+            assert!(batch.contains(&seed));
+            let w = world(&native, &shape, seed);
+            let at = |slot, entry: usize| {
+                let t = w.tables.iter().find(|t| t.slot == slot).unwrap();
+                &w.buffers[w.views[t.entries[entry].unwrap()].buffer]
+            };
+            let d = at(0, 167).image.as_ref().unwrap();
+            assert_eq!((d.width, d.height, d.max_mip), (SIDE, SIDE, 0));
+            assert_eq!(at(0, 167).bytes.len(), (SIDE * SIDE * 4) as usize);
+            assert_eq!(&at(0, 86).bytes[..4], &bits.to_le_bytes());
+            assert_eq!(&at(1, 4).bytes[68..76], &(SIDE as f32).to_le_bytes().repeat(2));
+            assert_eq!(&at(1, 4).bytes[76..84], &(SIDE as f32).recip().to_le_bytes().repeat(2));
+        }
     }
 
     #[test]

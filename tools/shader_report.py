@@ -65,7 +65,11 @@ def audit_row(key, device, kind, name, detail):
     # A software-renderer note can have its own, unrelated counters.
     primary = detail.partition(" (WARP:")[0]
     rules = dict(re.findall(r"(\w+)=(\d+)", primary.partition("; rules ")[2].partition(";")[0]))
-    channels = re.findall(r"f32\[\d+\.\d+\] up=\d+ down=\d+ signed=\S+ absolute=\S+ magnitude=[-+.\de]+", primary)
+    channels = re.findall(
+        r"f32\[\d+\.\d+\] up=\d+ down=\d+ signed=\S+ absolute=\S+ magnitude=[-+.\de]+"
+        r"(?: peak=[-+.\de]+ seed=\d+ dword=\d+ reference=[-+.\de]+ host=[-+.\de]+)?",
+        primary,
+    )
 
     def count(pattern):
         found = re.search(pattern, primary)
@@ -94,12 +98,21 @@ def audit_row(key, device, kind, name, detail):
         review += ". RTZ accepted unless error accumulates"
     if int(rules.get("mixed_fma", 0)):
         review += f". A fixed mix of fused and split operations matched the entire live channel and explains {rules['mixed_fma']} of the unfused count. Check directional bias"
+    if int(rules.get("fusion_replay", 0)):
+        review += f". Per-site probes reproduced {rules['fusion_replay']} float differences between fused and unfused results bit for bit"
     if int(rules.get("rsq_half", 0)):
         review += f". Mesh reciprocal square root and RTZ replay explains {rules['rsq_half']} float differences"
     if int(rules.get("sample_rtz", 0)):
         review += f". RTZ replay including implicit texture samples explains {rules['sample_rtz']} of the narrowed count"
-    if int(rules.get("nudge_match", 0)):
-        review += f". Beyond direct tolerance, {rules['nudge_match']} float words matched a perturbed reference within tolerance"
+    if int(rules.get("log_rtz", 0)):
+        review += f". RTZ and a one-step log2 replay matched complete RGB triples and explain {rules['log_rtz']} of the narrowed count. Check directional bias"
+    matched = int(rules.get("nudge_match", 0))
+    if matched and "nudge_exact" in rules:
+        exact = int(rules["nudge_exact"])
+        review += (f". Of {matched} float words beyond direct tolerance, {exact} matched a perturbed reference"
+                   f" bit for bit and {matched - exact} matched only within tolerance")
+    elif matched:
+        review += f". Beyond direct tolerance, {matched} float words matched a perturbed reference within tolerance"
     if int(rules.get("nudge_interval", 0)):
         review += f". Only the range of perturbed references covered {rules['nudge_interval']} float words. Check error magnitude and bias"
     if int(rules.get("pixel_reciprocal", 0)):

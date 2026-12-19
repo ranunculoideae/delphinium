@@ -129,6 +129,11 @@ pub use sample::{EDGE, Sample, SampleLane, SamplerDescriptor, decode_sampler_des
 pub enum Order {
     #[default]
     Forward,
+    /// Keep group and wave order, but issue lanes 32..64 first for
+    /// wave64 buffer atomics, as two independently scheduled warps can.
+    UpperHalfFirst,
+    /// Only one buffer atomic issues its upper lanes first.
+    UpperHalfAt(usize),
     /// From the second, the first last: every place moved, so that what the
     /// order decides (the slots a counter's atomic hands out) comes out
     /// otherwise.
@@ -264,11 +269,11 @@ pub trait Memory {
         false
     }
 
-    /// Pixel normalization sites to replay with the other nearest
-    /// float when the reciprocal square root is close to a midpoint.
-    fn rsq_sites(&self) -> &'static [usize] {
-        &[]
-    }
+    /// A single logarithm whose non-exact result can round one step farther from zero.
+    fn log_site(&self) -> Option<usize> { None }
+
+    /// Replay pixel reciprocal roots near a midpoint with the adjacent float.
+    fn pixel_rsq(&self) -> bool { false }
 
     /// Whether each fused 32-bit multiply-add (`v_fma_f32`, `v_fmac_f32`,
     /// their constant and legacy forms) is taken as a product, rounded, and
@@ -307,6 +312,14 @@ pub trait Memory {
     fn zeroed(&self) -> bool {
         false
     }
+
+    /// Diagnostic only. Keep stack writes to lanes outside EXEC visible
+    /// to readlane but out of the lane's own vector arithmetic.
+    fn separate_lane_writes(&self) -> bool { false }
+
+    /// Replay packed probe blocks with NVIDIA's half NaN encoding only
+    /// in lanes where a nonpositive logarithm argument invalidated the block.
+    fn probe_nan(&self) -> bool { false }
 
     /// Whether the f32 values the console narrows to f16 where the
     /// translation narrows them with the host's conversion ([`narrows`])
@@ -347,6 +360,12 @@ pub trait Memory {
         false
     }
 
+    /// Diagnostic replay of implicit compute gradients. Substitute zero
+    /// for a missing neighbor, as observed on NVIDIA through Wine.
+    fn zero_missing_quad(&mut self) -> bool {
+        false
+    }
+
     /// Truncate implicit and bias-adjusted 2D samples to half in a separate replay.
     fn sample_rtz(&mut self) -> bool {
         false
@@ -355,6 +374,12 @@ pub trait Memory {
     /// In a diagnostic replay of a 2D LOD query with stale quad
     /// coordinates, use the lane's own row and column for differences.
     fn fine_lod(&mut self) -> bool {
+        false
+    }
+
+    /// Replay zero gradients for partial mipmapped 2D samples and for
+    /// level queries where an inactive lane missed a coordinate update.
+    fn flat_lod(&mut self) -> bool {
         false
     }
 
@@ -399,6 +424,8 @@ pub trait Memory {
 /// ([`Ranges::map_image`]): the simple [`Memory`] every test uses.
 #[derive(Default, Debug, Clone)]
 pub struct Ranges {
+    #[cfg(test)]
+    separate_lane_writes: bool,
     #[cfg(test)]
     narrowed: bool,
     /// By start address, in order, each shared ([`Ranges::share`]) until written.
@@ -448,6 +475,9 @@ impl Ranges {
 }
 
 impl Memory for Ranges {
+    #[cfg(test)]
+    fn separate_lane_writes(&self) -> bool { self.separate_lane_writes }
+
     #[cfg(test)]
     fn narrowed(&self) -> bool {
         self.narrowed
@@ -617,7 +647,7 @@ fn compute<const PAIR: bool>(
     let pause = pauses.first().map_or(usize::MAX, |p| p.0);
     let order = mem.inner.order();
     let ordered = |i: u32, n: u32| match order {
-        Order::Forward => i,
+        Order::Forward | Order::UpperHalfFirst | Order::UpperHalfAt(_) => i,
         Order::Rotated => (i + 1) % n,
         Order::Reversed => n - 1 - i,
     };
@@ -1295,6 +1325,10 @@ const NULL: usize = 125;
 const EXEC: usize = 126;
 
 struct Wave {
+    nonpositive_log: u64,
+    /// Alternate readlane values (register, lane, bits) in a diagnostic
+    /// replay. Empty in the hardware model, where writelane ignores EXEC.
+    lane_writes: Vec<(usize, usize, u32)>,
     /// Scalar registers by operand code (0-127).
     s: [u32; 128],
     scc: bool,
@@ -1323,7 +1357,7 @@ struct Wave {
 impl Wave {
     fn new(_lanes: usize) -> Self {
         let written = vec![(0, 0); 256];
-        Wave { s: [0; 128], scc: false, v: vec![0; 256 * 64], pc: 0, mode: DEFAULT_MODE, state: State::Ready, first_lane: 0, ran: Ran::default(), routine: None, attributes: Vec::new(), steps: 0, written, cols: Vec::new(), passes: Vec::new() }
+        Wave { nonpositive_log: 0, lane_writes: Vec::new(), s: [0; 128], scc: false, v: vec![0; 256 * 64], pc: 0, mode: DEFAULT_MODE, state: State::Ready, first_lane: 0, ran: Ran::default(), routine: None, attributes: Vec::new(), steps: 0, written, cols: Vec::new(), passes: Vec::new() }
     }
 
     fn mask(&self, at: usize, lanes: usize) -> u64 {
@@ -1358,6 +1392,9 @@ impl Wave {
 
     /// Notes `lanes` of `reg` written by this step.
     fn mark(&mut self, reg: usize, lanes: u64) {
+        if !self.lane_writes.is_empty() {
+            self.lane_writes.retain(|&(r, l, _)| r != reg || lanes & (1 << l) == 0);
+        }
         let (at, written) = &mut self.written[reg & 0xFF];
         if *at != self.steps {
             (*at, *written) = (self.steps, 0);
@@ -1449,7 +1486,38 @@ impl ProductSites {
 static PLAIN_PRODUCTS: ProductSites = ProductSites::new(shaders::emit::plain_products);
 static REGROUP_PRODUCTS: ProductSites = ProductSites::new(find_regroupable);
 
+/// Both probe encoders gather a 4x4 RGB block, inset each endpoint
+/// by up to 1/32 of its logarithmic range, then store a 128-bit block.
+/// Its half bits (including NaN payloads) are data, not float outputs.
+pub(crate) fn packed_probe(program: &NativeProgram) -> bool {
+    if !program.wave64 || !matches!(&program.io, StageIo::Cs(io)
+        if io.threads == [8, 8, 1] && io.lds_bytes() == 0)
+    {
+        return false;
+    }
+    let mut gathers = [0; 3];
+    let mut scales = 0;
+    let mut stores = 0;
+    let mut prev = 0;
+    for b in program.code.chunks_exact(4) {
+        let w = u32::from_le_bytes(b.try_into().unwrap());
+        match w & !2 {
+            0xf11c0108 => gathers[0] += 1,
+            0xf11c0208 => gathers[1] += 1,
+            0xf11c0408 => gathers[2] += 1,
+            0xf0201f08 => stores += 1,
+            _ if w == 0x3d000000 && prev & 0xfe0001ff == 0x0e0000ff => scales += 1,
+            _ => {}
+        }
+        prev = w;
+    }
+    gathers == [4; 3] && scales == 3 && stores == 1
+}
+
 struct Machine {
+    probe_nan: bool,
+    separate_lane_writes: bool,
+    pixel: bool,
     instructions: std::rc::Rc<Instructions>,
     /// [`unmodelled`]: jumps anywhere are fine.
     probe: bool,
@@ -1462,7 +1530,8 @@ struct Machine {
     fine: bool,
     reciprocal_ties: i32,
     rsq_midpoint: bool,
-    rsq_sites: &'static [usize],
+    log_site: Option<usize>,
+    pixel_rsq: bool,
     unfused: bool,
     split_sites: &'static [usize],
     plain: Vec<usize>,
@@ -1525,16 +1594,20 @@ impl Instructions {
 impl Machine {
     fn start(instructions: std::rc::Rc<Instructions>, probe: bool) -> Self {
         let decoded = instructions.insts.iter().map(|_| Default::default()).collect();
-        Self { instructions, probe, nudge: 0, flip: None, only: None, fine: false, reciprocal_ties: 0, rsq_midpoint: false, rsq_sites: &[], unfused: false, split_sites: &[], plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, decoded, limit: u32::MAX, extended: None, cut: Default::default() }
+        Self { probe_nan: false, separate_lane_writes: false, instructions, pixel: false, probe, nudge: 0, flip: None, only: None, fine: false, reciprocal_ties: 0, rsq_midpoint: false, log_site: None, pixel_rsq: false, unfused: false, split_sites: &[], plain: Vec::new(), regroup: (0, Vec::new()), zeroed: false, decoded, limit: u32::MAX, extended: None, cut: Default::default() }
     }
 
     /// The modes `mem` runs `program` in.
     fn new(program: &NativeProgram, mem: &dyn Memory) -> Result<Self, Error> {
         let mut m = Self::start(Instructions::cached(program.patched_code(), program.wave64, program.vgprs)?, false);
+        m.probe_nan = mem.probe_nan() && packed_probe(program);
+        m.separate_lane_writes = mem.separate_lane_writes();
+        m.pixel = program.stage == shaders::HwStage::Ps;
         (m.nudge, m.flip, m.only, m.fine, m.unfused, m.zeroed) = (mem.nudge(), mem.nudge_flip(), mem.nudge_only(), mem.nudge_fine(), mem.unfused(), mem.zeroed());
         m.reciprocal_ties = mem.reciprocal_ties();
         m.rsq_midpoint = mem.rsq_midpoint();
-        m.rsq_sites = mem.rsq_sites();
+        m.log_site = mem.log_site();
+        m.pixel_rsq = mem.pixel_rsq();
         m.split_sites = mem.split_sites();
         m.plain = if mem.plain() { PLAIN_PRODUCTS.offsets(program) } else { Vec::new() };
         use shaders::HwStage::{Cs, Ps};
@@ -1550,10 +1623,7 @@ impl Machine {
             0 => (0, Vec::new()),
             n => (n, regroupable(program)),
         };
-        // CompressLQ packs the half bits as integers. Its RTZ replay
-        // must keep NaN signs and payloads, including negative endpoints.
-        let packed = program.code.get(16..24) == Some(&0x09e5e59703ffe9fau64.to_le_bytes()[..]);
-        set_narrowing(mem.narrowed(), packed);
+        set_narrowing(mem.narrowed(), packed_probe(program));
         STEPPED.set(mem.stepped());
         PICKED.set(mem.picked());
         Ok(m)
@@ -2557,6 +2627,10 @@ fn f16_round(x: f64, rest: f64, rtz: bool) -> u16 {
     sign | bits as u16
 }
 
+fn probe_half(nonpositive_log: u64, lane: usize, bits: u64) -> u64 {
+    if nonpositive_log >> lane & 1 != 0 && is_nan(bits, Ty::F16) { 0x7fff } else { bits }
+}
+
 fn set_narrowing(narrowed: bool, packed: bool) {
     NARROWED.set(narrowed);
     CANONICAL_HALF_NAN.set(narrowed && !packed);
@@ -3042,7 +3116,11 @@ impl Machine {
         // argument (in turns) is what a flip moves.
         let flush = !name.contains("_class_");
         let turned = self.flip.is_some() && (name.starts_with("v_sin_") || name.starts_with("v_cos_"));
-        let nudge = if self.nudge != 0 && approximate(name) && !turned { self.nudge_at(pc) } else { 0 };
+        let nudge = if name == "v_log_f32" && self.log_site == Some(pc) {
+            1
+        } else if self.nudge != 0 && approximate(name) && !turned {
+            self.nudge_at(pc)
+        } else { 0 };
         let host = if self.plain.binary_search(&pc).is_ok() { plain(name) } else { name };
         let op = if self.unfused || self.split_sites.contains(&pc) { unfused(host) } else { host };
         let alu = match alu(op) {
@@ -3074,7 +3152,7 @@ impl Machine {
             _ => {}
         }
         if inst.encoding == Encoding::Vop3p {
-            return self.vop3p(w, name, v);
+            return self.vop3p(w, name, v, inst.offset);
         }
         let k = self.index(inst.offset).unwrap_or_default();
         let op = self.decoded[k].get_or_init(|| self.decode(name, v, inst.offset));
@@ -3205,7 +3283,7 @@ impl Machine {
                     );
                     float_out(if invalid { r } else { candidate }, dt, v, &typed[..n])
                 }
-                r if name == "v_rsq_f32" && self.rsq_sites.contains(&inst.offset) => {
+                r if name == "v_rsq_f32" && self.pixel_rsq => {
                     let alt = rsq_neighbor(f32::from_bits(typed[0].0 as u32), f32::from_bits(r as u32));
                     float_out(u64::from(alt.to_bits()), dt, v, &typed[..n])
                 }
@@ -3223,6 +3301,17 @@ impl Machine {
                 r if float_dst => float_out(r, dt, v, &typed[..n]),
                 r => r,
             };
+        }
+        if self.probe_nan && matches!(name, "v_log_f32" | "v_cvt_f16_f32") {
+            for lane in (0..lanes).filter(|&l| on >> l & 1 != 0) {
+                if name == "v_log_f32" {
+                    if f32::from_bits(cols[0][lane] as u32) <= 0.0 {
+                        w.nonpositive_log |= 1 << lane;
+                    }
+                } else {
+                    out[lane] = probe_half(w.nonpositive_log, lane, out[lane]);
+                }
+            }
         }
         let (reg, hi, wide) = (usize::from(reg) & 0xFF, v.opsel >> 3 & 1 != 0, dwords >= 2 && v.sdwa.is_none() && dt.bits() != 16);
         for lane in (0..lanes).filter(|&l| on >> l & 1 != 0) {
@@ -3258,14 +3347,27 @@ impl Machine {
                     let e = w.exec(lanes);
                     if e == 0 { 0 } else { e.trailing_zeros() as usize }
                 };
-                let x = self.vsrc(w, &src(0)?, lane, Ty::B32)?;
+                let input = src(0)?;
+                if self.separate_lane_writes && name == "v_readlane_b32"
+                    && let Operand::Vector { reg, .. } = input
+                    && let Some(&(_, _, value)) = w.lane_writes.iter()
+                        .find(|&&(r, l, _)| r == usize::from(reg) && l == lane)
+                {
+                    return self.set_scalar(w, &dst, u64::from(value));
+                }
+                let x = self.vsrc(w, &input, lane, Ty::B32)?;
                 self.set_scalar(w, &dst, x & 0xFFFF_FFFF)
             }
             _ => {
                 let x = self.scalar(w, &src(0)?, Ty::B32)? as u32;
                 let lane = self.scalar(w, &src(1)?, Ty::B32)? as usize & (lanes - 1);
                 let Operand::Vector { reg, .. } = dst else { return unsupported(name) };
-                w.set_vgpr(usize::from(reg), lane, x);
+                if self.separate_lane_writes && w.exec(lanes) & (1 << lane) == 0 {
+                    w.lane_writes.retain(|&(r, l, _)| r != usize::from(reg) || l != lane);
+                    w.lane_writes.push((usize::from(reg), lane, x));
+                } else {
+                    w.set_vgpr(usize::from(reg), lane, x);
+                }
                 Ok(())
             }
         }
@@ -3352,7 +3454,7 @@ impl Machine {
         Ok(())
     }
 
-    fn vop3p(&self, w: &mut Wave, name: &str, v: &Valu) -> R<()> {
+    fn vop3p(&self, w: &mut Wave, name: &str, v: &Valu, pc: usize) -> R<()> {
         let lanes = self.lanes;
         let exec = w.exec(lanes);
         let Some(Operand::Vector { reg, .. }) = v.dst else { return unsupported(name) };
@@ -3366,6 +3468,7 @@ impl Machine {
             o => uniform[i].get_or_init(|| self.scalar(w, &o, t)).clone(),
         };
         if let Some(kind) = name.strip_prefix("v_fma_mix") {
+            let split = self.unfused || self.split_sites.contains(&pc);
             if v.opsel >> 3 != 0 {
                 return unsupported(format!("{name} with op_sel[3]"));
             }
@@ -3390,18 +3493,19 @@ impl Machine {
                     typed[i] = (u64::from(b), t);
                 }
                 // The host's f32 multiply-add (its `FMad`, which it may not fuse).
-                let f32_mad = if self.unfused { (a[0] as f32 * a[1] as f32) + a[2] as f32 } else { (a[0] as f32).mul_add(a[1] as f32, a[2] as f32) };
+                let f32_mad = if split { (a[0] as f32 * a[1] as f32) + a[2] as f32 } else { (a[0] as f32).mul_add(a[1] as f32, a[2] as f32) };
                 let r = if kind == "_f32" {
                     float_out(u64::from(f32_mad.to_bits()), Ty::F32, v, &typed)
                 } else {
                     // Narrowed or unfused: that f32, toward zero or to nearest.
-                    let h = if NARROWED.get() || self.unfused {
+                    let h = if NARROWED.get() || split {
                         f16_narrowed(f64::from(f32_mad))
                     } else {
                         fma_f16(a[0], a[1], a[2])
                     };
                     // A NaN as the f32 one, narrowed: the sources are taken to f32 first.
                     let h = float_out(u64::from(h), Ty::F16, v, &[(nan_as(nan_result(Ty::F32, &typed), Ty::F32, Ty::F16), Ty::F16)]);
+                    let h = if self.probe_nan { probe_half(w.nonpositive_log, lane, h) } else { h };
                     let old = w.vgpr(reg, lane);
                     u64::from(if kind == "lo_f16" { old & 0xFFFF_0000 | h as u32 } else { old & 0xFFFF | (h as u32) << 16 })
                 };
@@ -4686,7 +4790,9 @@ impl Machine {
         let size = if wide { 8 } else { 4 };
         let dw = size / 4;
         check_aligned(name, exec, lanes, size as u64, &raw)?;
-        for lane in 0..lanes {
+        let order = mem.inner.order();
+        let first = if lanes == 64 && (order == Order::UpperHalfFirst || order == Order::UpperHalfAt(w.pc)) { 32 } else { 0 };
+        for lane in (first..lanes).chain(0..first) {
             if exec >> lane & 1 == 0 {
                 continue;
             }
@@ -4879,6 +4985,34 @@ pub mod tests {
             io: StageIo::Cs(ComputeIo { rsrc2, threads }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn probe_nan_replay_leaves_other_lanes_and_finite_values_alone() {
+        for bits in [0xfe00, 0x7e01, 0xffff] {
+            assert_eq!(probe_half(2, 1, bits), 0x7fff);
+            assert_eq!(probe_half(2, 0, bits), bits);
+        }
+        for bits in [0, 0x8000, 0x3c00, 0x7bff, 0x7c00, 0xfc00] {
+            assert_eq!(probe_half(2, 1, bits), bits);
+        }
+    }
+
+    #[test]
+    fn probe_compression_requires_three_gathers_per_quad_and_scaled_ranges() {
+        let mut w = [0xf11c0108, 0xf11c020a, 0xf11c0408].repeat(4);
+        for reg in 1..=3 {
+            w.extend([0x0e0000ff | reg << 17 | reg << 9, 0x3d000000]);
+        }
+        w.push(0xf0201f08);
+        let detects = |words: &[u32]| packed_probe(&native(words, true, [8, 8, 1], 0));
+        assert!(detects(&w));
+        for i in 0..w.len() {
+            let mut other = w.clone();
+            other[i] = 0;
+            assert!(!detects(&other));
+        }
+        assert!(!packed_probe(&native(&w, true, [64, 1, 1], 0)));
     }
 
     /// The output buffer's V# (user SGPRs s0..s3).
@@ -5431,6 +5565,36 @@ pub mod tests {
     }
 
     #[test]
+    fn shared_traversal_stack_writes_reach_inactive_lanes_after_reconvergence() {
+        // ScreenProbes 306e8053bb5c7b83 stores a node pointer in v27[6]
+        // at 0x1f44. Lane 6 can have finished its own walk already.
+        let mut b = vec![
+            vop1("v_mov_b32", 27, k(0)),
+            sop1("s_mov_b32", 20, EXEC_LO),
+            sop1("s_mov_b32", EXEC_LO, k(1)),
+            sopk("s_movk_i32", 22, 0x3e),
+        ];
+        b.extend(vop3("v_writelane_b32", 27, [22, k(6), 0]));
+        b.extend(vop3("v_readlane_b32", 23, [v(27), k(6), 0]));
+        b.push(vop1("v_mov_b32", 27, k(0)));
+        b.push(sop1("s_mov_b32", EXEC_LO, 20));
+        b.push(vop1("v_mov_b32", 28, 23));
+        b.extend(store(27, 0));
+        b.extend(store(28, 1));
+        let mem = run(&b, false, 8);
+        for lane in 0..8 {
+            assert_eq!(out(&mem, 0, lane), if lane == 6 { 0x3e } else { 0 });
+            assert_eq!(out(&mem, 1, lane), 0x3e);
+        }
+        let mut replay = Ranges { separate_lane_writes: true, ..Default::default() };
+        run_in(&b, false, 8, &[], &mut replay).unwrap();
+        for lane in 0..8 {
+            assert_eq!(out(&replay, 0, lane), 0);
+            assert_eq!(out(&replay, 1, lane), 0x3e);
+        }
+    }
+
+    #[test]
     fn carries_compares_and_lane_access() {
         let mut b = Vec::new();
         // v2 = v0 - 1, carry out for lanes 1..3 into VCC.
@@ -5630,6 +5794,47 @@ pub mod tests {
                 assert_eq!(got, want, "wave64 {wave64}, thread {t}");
             }
         }
+    }
+
+    #[test]
+    fn upper_half_first_keeps_lane_order_and_exec_within_each_warp() {
+        struct Counter(Order, Vec<u32>);
+        impl Memory for Counter {
+            fn order(&self) -> Order { self.0 }
+            fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), Fault> {
+                assert_eq!(addr, 0x20000);
+                out.copy_from_slice(&self.1.last().copied().unwrap_or(0).to_le_bytes());
+                Ok(())
+            }
+            fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), Fault> {
+                assert_eq!(addr, 0x20000);
+                self.1.push(u32::from_le_bytes(data.try_into().unwrap()));
+                Ok(())
+            }
+        }
+        let mut code = mubuf("buffer_atomic_add", 1, 0, 8, k(0), 0, false, false, true).to_vec();
+        code.push(ENDPGM);
+        let run = |wave64, order| {
+            let lanes = if wave64 { 64 } else { 32 };
+            let mut values = vec![1; lanes];
+            values[31] = 2;
+            if wave64 { values[32] = 4; values[63] = 8; }
+            let desc = vsharp(0x20000, 0, 4, [4, 5, 6, 7], 20, 3);
+            let start = Start {
+                sgprs: (8..12).zip(desc).collect(),
+                vgprs: vec![(1, values)],
+                exec: if wave64 { 0x80000001_80000001 } else { 0x80000001 },
+                ..Start::default()
+            };
+            let mut mem = Counter(order, Vec::new());
+            run_wave(&native(&code, wave64, [1; 3], 0), &start, &mut [], &mut mem).unwrap();
+            mem.1
+        };
+        assert_eq!(run(true, Order::Forward), [1, 3, 7, 15]);
+        assert_eq!(run(true, Order::UpperHalfFirst), [4, 12, 13, 15]);
+        assert_eq!(run(true, Order::UpperHalfAt(0)), [4, 12, 13, 15]);
+        assert_eq!(run(true, Order::UpperHalfAt(8)), [1, 3, 7, 15]);
+        assert_eq!(run(false, Order::UpperHalfFirst), [1, 3]);
     }
 
     #[test]
@@ -5963,6 +6168,34 @@ pub mod tests {
     /// A wave starts with the registers nothing gives holding `rest`, and
     /// `nudge` moves the last place of what the hardware approximates (the
     /// reciprocal here), of nothing else.
+    #[test]
+    fn mixed_precision_fma_splits_only_the_selected_site() {
+        struct Split;
+        impl Memory for Split {
+            fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), Fault> { unreachable!() }
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Fault> { unreachable!() }
+            fn split_sites(&self) -> &'static [usize] { &[8] }
+        }
+        // Both instructions compute x*x - 1 with the addend in the low half of v3.
+        let mad = |dst| vop3p("v_fma_mix_f32", dst, [v(0), v(0), v(3)], 0, 4, [0, 0]);
+        let words = [mad(1).as_slice(), &mad(2), &[0xF800_00C3, 0x0000_0201, ENDPGM]].concat();
+        let program = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let x = 1.0 + 3.0 * f32::EPSILON;
+        let start = Start { vgprs: vec![(0, vec![x.to_bits()]), (3, vec![0xbc00])], exec: 1, ..Start::default() };
+        let out = run_wave(&program, &start, &mut [], &mut Split).unwrap().exports[0].lanes[0].1;
+        assert_ne!(out[0], out[1]);
+        assert_eq!(out[0], Some(x.mul_add(x, -1.0).to_bits()));
+        assert_eq!(out[1], Some((x * x - 1.0).to_bits()));
+    }
+
     #[test]
     fn a_wave_takes_the_rest_of_its_registers_and_a_nudge_of_approximate_results() {
         // v1 = 1 / v0, v2 = v0 * v0, v4 = s5; pos0 = (v1, v2, v3, v4).

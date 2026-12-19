@@ -134,6 +134,9 @@ pub(crate) struct Object {
     heap: Heap,
     /// 0 while in the class, else the [`Leave`] it left by.
     left: AtomicU8,
+    /// True while `producer.writer` is `Some(_)`; lets hot lock/unlock/open_span
+    /// paths skip `producer` Mutex completely for non-section objects.
+    has_writer: std::sync::atomic::AtomicBool,
     producer: std::sync::Mutex<Producer>,
     /// Write locks open on it now.
     open: AtomicU32,
@@ -184,6 +187,7 @@ impl Object {
             mem_flags,
             heap,
             left: AtomicU8::new(0),
+            has_writer: std::sync::atomic::AtomicBool::new(false),
             producer: std::sync::Mutex::new(Producer {
                 retired: false,
                 writer: None,
@@ -205,6 +209,7 @@ impl Object {
             let mut producer = self.producer.lock().unwrap();
             if self.in_class() && !producer.retired {
                 producer.writer = crate::section_ram::buffer_writer(self.start, self.len);
+                self.has_writer.store(producer.writer.is_some(), Relaxed);
             }
         }
     }
@@ -214,9 +219,13 @@ impl Object {
         p.retired = true;
         p.open.clear();
         drop(p.writer.take());
+        self.has_writer.store(false, Relaxed);
     }
 
     pub(crate) fn begin_write(&self, at: usize, len: usize) {
+        if !self.has_writer.load(Relaxed) {
+            return;
+        }
         let mut p = self.producer.lock().unwrap();
         let Some(writer) = &p.writer else { return };
         let guard = at
@@ -228,10 +237,14 @@ impl Object {
             p.retired = true;
             p.open.clear();
             drop(p.writer.take());
+            self.has_writer.store(false, Relaxed);
         }
     }
 
     pub(crate) fn finish_write(&self, at: usize, len: usize) {
+        if !self.has_writer.load(Relaxed) {
+            return;
+        }
         let mut p = self.producer.lock().unwrap();
         if p.writer.is_none() {
             return;
@@ -243,6 +256,7 @@ impl Object {
             p.retired = true;
             p.open.clear();
             drop(p.writer.take());
+            self.has_writer.store(false, Relaxed);
         }
     }
 
@@ -259,6 +273,9 @@ impl Object {
     /// Bounding `(start, len)` span across currently open write locks when a
     /// section writer is active and at least one non-empty lock is open.
     pub(crate) fn open_span(&self) -> Option<(usize, usize)> {
+        if !self.has_writer.load(Relaxed) {
+            return None;
+        }
         let p = self.producer.lock().unwrap();
         if p.writer.is_none() || p.open.is_empty() {
             return None;

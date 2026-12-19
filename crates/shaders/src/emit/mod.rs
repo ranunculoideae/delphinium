@@ -115,7 +115,10 @@ pub mod render_tests;
 #[cfg(all(any(test, feature = "testing"), windows))]
 mod test_gpu;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, extended_pixel_loop, rules_for, set_nvidia_wine};
+mod feedback;
+mod pixel_loops;
+pub use pixel_loops::extended_pixel_loop;
+pub use by_hash::{code_key, rules_for, nvidia_wine, set_nvidia_wine};
 pub mod census;
 pub mod sites;
 /// The container writer, for `shader-diff` (a console container's signatures: its tests' and
@@ -541,22 +544,17 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let h = by_hash::hash(c);
-    // the rules of this one program, for every form of it tried below
-    let _rules = by_hash::enter(by_hash::rules(c));
-    // and its lowering details by its own hash ([`by_hash::Lowering`])
-    let _lowering = by_hash::enter_lowering(by_hash::lowering(h));
+    let _lowering = by_hash::enter_lowering(by_hash::program_lowering(h, Some(native)));
     let rule = by_hash::rule(h);
-    lower::with_idle_lds_reads(by_hash::idle_lds_reads(h), || {
-        ir::with_gone(by_hash::stripped_gone(h), || {
-            match emit_forms(c, rule, native, p, st, io, res) {
-                // A descriptor only measured: once more with eight-dword loads taken for 2D
-                // images ([`lower::with_measured_descriptors`]).
-                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                    lower::with_measured_descriptors(|| emit_forms(c, rule, native, p, st, io, res))
-                }
-                r => r,
+    ir::with_gone(by_hash::stripped_gone(h), || {
+        match emit_forms(c, rule, native, p, st, io, res) {
+            // A descriptor only measured: once more with eight-dword loads taken for 2D
+            // images ([`lower::with_measured_descriptors`]).
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                lower::with_measured_descriptors(|| emit_forms(c, rule, native, p, st, io, res))
             }
-        })
+            r => r,
+        }
     })
 }
 
@@ -841,16 +839,19 @@ fn emit_forms(
         other => other,
     };
     let original = original.map(|(shader, _)| shader);
-    // Retry unsupported programs only. Threading can separate an unknown
+    // Retry unsupported programs only. Narrowing indexed arrays excludes
+    // unrelated registers. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
         return original;
     }
     let edges = threading::constant_edges(p, st);
-    if edges.is_empty() {
-        return original;
-    }
-    let p = ir::thread_edges(p, &edges)?;
+    let p = if edges.is_empty() {
+        let Some(narrowed) = ir::relative::narrow(p, st) else { return original };
+        narrowed
+    } else {
+        ir::thread_edges(p, &edges)?
+    };
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;

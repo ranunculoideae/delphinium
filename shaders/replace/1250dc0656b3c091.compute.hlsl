@@ -1,5 +1,11 @@
 // 1250dc0656b3c091, compute: RTShadowTrace32TemporalHQ_Tiled.
 //
+// Tiled shadow replay seeds 43432, 43435, 43437, 43439, 60021 fault in the console reference.
+// A far walk writes its shared stack into v50 or v35 in lanes that already hit near.
+// On reconvergence the near hit uses the overwritten base for an unmapped instance +52
+// read (0x11d58, 0x20ca8, 0x24938, 0x37444). Keep those replays separate from comparisons
+// with valid reference outputs. The host query retains its own instance data.
+//
 // The layer's translation of the console program, its walks left in, turned into HLSL
 // (bindings restored as the translation makes them), with these changes, each marked where it is:
 // - each walk of the console's ray-tracing structure (`// site N`) is a host ray query of the structure view
