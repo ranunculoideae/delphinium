@@ -625,7 +625,10 @@ fn ready_cold(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if p.base.is_none() || p.lasting() {
+        // Only compute and lasting pipelines block the draw thread; normal
+        // non-lasting graphics PSOs build asynchronously on the worker pool
+        // (`REQUESTED` lane) so a 700+ ms driver PSO creation never freezes gameplay.
+        if p.lasting() || p.computes() {
             if waits_for_all() {
                 wait_for(p, frame);
             } else {

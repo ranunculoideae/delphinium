@@ -29,16 +29,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The kinds of allocator: for direct lists, for the copy queue's, and for
 /// the compute queue's (`crate::queues::COMPUTE_TYPE`). The copy queue is a
 /// compute queue: its lists copy buffers and scatter the fed heap
-/// (`crate::heapfeed::record_scatter`). DMA is reserved for pure COPY lists.
+/// (`crate::heapfeed::record_scatter`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 pub(crate) const COMPUTE: usize = 2;
-pub(crate) const DMA: usize = 3;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 4] = [
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_DIRECT,
     crate::queues::COMPUTE_TYPE,
     crate::queues::COMPUTE_TYPE,
-    D3D12_COMMAND_LIST_TYPE_COPY,
 ];
 
 /// One allocator and what it is used for.
@@ -251,7 +249,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
                 return Err(windows::core::Error::empty());
             };
             let label = match kind {
-                COPY | DMA => "copy command allocator",
+                COPY => "copy command allocator",
                 COMPUTE => "compute command allocator",
                 _ => "command allocator",
             };

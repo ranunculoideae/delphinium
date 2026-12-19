@@ -2987,16 +2987,17 @@ fn eval_buttons(
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    // Space) acts as Xbox A handbrake instead of its on-foot binding — both yield
+    // back to their on-foot bindings in Cinematic Camera so holding the prompted
+    // key (e.g. Ctrl/B in Classic or Space/X in Modern) enables/disables Auto Drive.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let lean_active = driving && !cinematic;
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+            !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3096,8 +3097,8 @@ fn apply_driving_overrides(
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
+        *left_y = on(0x10) - on(0x11);
     }
-    *left_y = on(0x10) - on(0x11);
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -4147,6 +4148,13 @@ mod tests {
         assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
         assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        // Classic preset: Ctrl (B) is suppressed for lean in normal driving, but
+        // yields back to B in Cinematic Camera so `ENABLE AUTO DRIVE [Ctrl]` works.
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0x11)];
+        assert_eq!(eval_buttons(&classic, &ctrl, 0, false, false, false), B);
+        assert_eq!(eval_buttons(&classic, &ctrl, 0, true, false, false), 0);
+        assert_eq!(eval_buttons(&classic, &ctrl, 0, true, true, false), B);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;

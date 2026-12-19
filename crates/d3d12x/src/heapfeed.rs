@@ -960,7 +960,6 @@ pub(crate) fn record_scatter(
     heap: &ID3D12Resource,
     number: u64,
     count: impl FnOnce(u64, u64),
-    acquire_transfer: impl FnOnce() -> Option<ID3D12GraphicsCommandList>,
 ) -> Option<ID3D12Resource> {
     static PASS: OnceLock<Option<crate::rt::Pass>> = OnceLock::new();
     const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/passes/scatter.dxil"));
@@ -983,44 +982,17 @@ pub(crate) fn record_scatter(
                 .sum();
             let bytes: u64 = pieces.iter().flat_map(|(_, v)| v).map(|p| u64::from(p[2])).sum();
             count(n as u64, bytes);
-
-            // These ranges cannot share a destination dword with scatter's
-            // masked updates. Require enough work to cover the two queue waits.
-            let large = |p: &[u32; 3]| p[2] >= 64 * 1024 && (p[0] | p[1] | p[2]) & 3 == 0;
-            let transfer = if bytes >= 1 << 20 && pieces.iter().flat_map(|(_, v)| v)
-                .filter(|p| large(p)).map(|p| u64::from(p[2])).sum::<u64>() >= 1 << 20
-            {
-                acquire_transfer()
-            } else {
-                None
-            };
-            if let Some(dma) = &transfer {
-                let mut moved = 0;
-                for (buffer, ranges) in &pieces {
-                    for &[src, dst, size] in ranges.iter().filter(|p| large(p)) {
-                        // SAFETY: the sweep produced disjoint output intervals.
-                        // Both ends are retained through the normal upload fence.
-                        unsafe { dma.CopyBufferRegion(heap, dst.into(), buffer.0, src.into(), size.into()) };
-                        moved += 1;
-                    }
-                }
-                if moved == n {
-                    return None;
-                }
-            }
             // Each buffer's pieces, then of each of its KiB from the dword of its first byte, the first
             // piece ending past its start, then the count: the dispatch's t1 and t2.
             let ScatterScratch { records, dispatches, .. } = &mut *scratch;
             records.clear();
             records.reserve(3 * n + total_groups + pieces.len());
             dispatches.clear();
-            // A transferred span also splits the scatter window table: no
-            // thread groups are launched just to traverse the resulting hole.
+            // A dispatch searches disjoint source intervals. A repeated source
+            // needs a separate table even when the destinations are disjoint.
             let remaining = pieces.iter().enumerate().flat_map(|(bi, (_, ranges))| {
-                ranges.split(|p| transfer.is_some() && large(p))
-                    // A dispatch searches disjoint source intervals. A repeated source
-                    // needs a separate table even when the destinations are disjoint.
-                    .flat_map(|v| v.chunk_by(|a, b| a[0] + a[2] <= b[0]))
+                ranges
+                    .chunk_by(|a, b| a[0] + a[2] <= b[0])
                     .map(move |v| (bi, v))
             });
             for (bi, v) in remaining {
@@ -1218,7 +1190,6 @@ mod tests {
             .map(|bytes: Vec<u8>| (upload(&bytes), bytes))
             .collect();
         let rb = h.read_back_buffer(Pool::ReadBack, HEAP).unwrap();
-        let transfer = std::env::var("DELPHINIUM_DMA_UPLOADS").as_deref() == Ok("1");
         for round in (1..=23u64).chain(1..=23u64) {
             let copies = match round {
                 22 => vec![(0,0,0,HEAP),(1,9,65536,64),(2,123,2*65536,8),(1,255,HEAP-8192,8192)],
@@ -1239,10 +1210,7 @@ mod tests {
                 want[at as usize..(at + len) as usize].copy_from_slice(&sources[s].1[offset as usize..(offset + len) as usize]);
                 batch.push(Queued { buffer: sources[s].0.clone(), offset, arena: Some(0), at, len, seq: i as u64 + 1 });
             }
-            let moved = h.check_heap_batch(&batch, &heap);
-            if matches!(round, 5 | 10 | 21 | 22 | 23) {
-                assert_eq!(moved, transfer, "round {round}: unexpected transfer path");
-            }
+            h.check_heap_batch(&batch, &heap);
             // SAFETY: both buffers are live until the run has finished.
             run(&|l| {
                 unsafe { l.CopyBufferRegion(&rb, 0, &heap, 0, HEAP) };
@@ -1317,7 +1285,7 @@ mod tests {
                 batch.iter().for_each(|q| unsafe { l.CopyBufferRegion(&heap, q.at, &q.buffer, q.offset, q.len) });
                 None
             });
-            let scatter = timed(D3D12_COMMAND_LIST_TYPE_COMPUTE, &|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}, || None));
+            let scatter = timed(D3D12_COMMAND_LIST_TYPE_COMPUTE, &|l| record_scatter(l, &batch, &heap, u64::MAX, |_, _| {}));
             eprintln!(
                 "{n:>8} copies of {len:>6} B: copy queue {:>8.0} us running, {:>7.0} us recording; scatter {:>6.0} us running, {:>6.0} us recording",
                 copies.0, copies.1, scatter.0, scatter.1

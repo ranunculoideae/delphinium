@@ -65,7 +65,6 @@ thread_local! {
 }
 
 mod copy_wait;
-mod transfer;
 use copy_wait::{CopySignal, CopyWaitState};
 
 pub(crate) struct Host {
@@ -97,7 +96,6 @@ pub(crate) struct Host {
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
-    transfer: Option<transfer::Transfer>,
     copy_fence: ID3D12Fence,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
@@ -1763,7 +1761,6 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let _ = queue.SetName(windows::core::w!("delphinium_graphics"));
         let _ = compute.SetName(windows::core::w!("delphinium_compute"));
-        let transfer = transfer::Transfer::configured(&device);
         let _ = copy_queue.SetName(windows::core::w!("delphinium_copy"));
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -1789,7 +1786,6 @@ fn create() -> windows::core::Result<Host> {
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
-            transfer,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new(CopyWaitState::default()),
@@ -6574,7 +6570,7 @@ impl Host {
     #[track_caller]
     fn closed_list(&self, kind: usize) -> Option<ID3D12GraphicsCommandList> {
         let label = match kind {
-            crate::allocators::COPY | crate::allocators::DMA => "copy list",
+            crate::allocators::COPY => "copy list",
             crate::allocators::COMPUTE => "compute list",
             _ => "list",
         };
@@ -6819,7 +6815,7 @@ impl Host {
         }).collect();
         let mut up_sent = false;
         if let Some((ref queued, ref buffer)) = heap {
-            let (own, _, combined) = self.send_heap_batch(number, queued, buffer, &up_copies);
+            let (own, combined) = self.send_heap_batch(number, queued, buffer, &up_copies);
             up_sent = combined;
             if let Some(own) = own {
                 // SAFETY: a plain query of a live buffer.
@@ -6925,29 +6921,15 @@ impl Host {
         queued: &[crate::heapfeed::Queued],
         buffer: &ID3D12Resource,
         extra_copies: &[CopyRef<'_>],
-    ) -> (Option<ID3D12Resource>, bool, bool) {
+    ) -> (Option<ID3D12Resource>, bool) {
         let Some((lease, list)) = self.small_list_of(crate::allocators::COPY) else {
             fail(format_args!("no list for the copy queue"));
         };
         let mut counts = [0; 2 * COPY_CLASSES];
-        let mut dma = None;
         let own = crate::heapfeed::record_scatter(
             &list, queued, buffer, number,
             |n, bytes| counts[2 * CopyClass::Heap as usize..][..2].copy_from_slice(&[n, bytes]),
-            || {
-                let transfer = self.transfer.as_ref()?;
-                let small = self.small_list_of(crate::allocators::DMA)?;
-                let handle = small.1.clone();
-                dma = Some((transfer, small));
-                Some(handle)
-            },
         );
-        let split = dma.is_some();
-        if let Some((transfer, small)) = dma {
-            // SAFETY: both open lists belong to this submission thread.
-            unsafe { small.1.Close() }.unwrap_or_else(|e| fail(format_args!("closing heap transfer failed ({e})")));
-            self.send_copy(number, small, [0; 2 * COPY_CLASSES], Some(transfer));
-        }
         let mut combined = false;
         if !extra_copies.is_empty() {
             prof::buf_copies(extra_copies.len() as u64);
@@ -6955,8 +6937,7 @@ impl Host {
             let mut uploads = memmap::d3d12::UploadBatch::new(extra_copies);
             let count = uploads.runs();
             prof::mark(prof::BUF_COPY_PLAN, &mut prof_t);
-            let use_dma = self.transfer.is_some() && transfer::Transfer::eligible(count, extra_copies);
-            if !use_dma && count == 1 {
+            if count == 1 {
                 let mut run = 0;
                 record_upload_runs(&list, &mut uploads, &mut run, count, None, &mut counts);
                 combined = true;
@@ -6965,35 +6946,28 @@ impl Host {
         }
         // SAFETY: this thread owns the open list.
         unsafe { list.Close() }.unwrap_or_else(|e| fail(format_args!("closing heap scatter failed ({e})")));
-        self.send_copy(number, (lease, list), counts, None);
-        (own, split, combined)
+        self.send_copy(number, (lease, list), counts);
+        (own, combined)
     }
 
     #[cfg(test)]
-    pub(crate) fn check_heap_batch(&self, batch: &[crate::heapfeed::Queued], heap: &ID3D12Resource) -> bool {
-        let (records, split, _) = self.send_heap_batch(u64::MAX, batch, heap, &[]);
+    pub(crate) fn check_heap_batch(&self, batch: &[crate::heapfeed::Queued], heap: &ID3D12Resource) {
+        let (records, _) = self.send_heap_batch(u64::MAX, batch, heap, &[]);
         // SAFETY: keep both ends and any dedicated records alive until the
-        // upload queue finishes, including the return wait from COPY.
+        // upload queue finishes.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             self.copy_queue.Signal(&fence, 1).unwrap();
             fence.SetEventOnCompletion(1, Default::default()).unwrap();
         }
         drop(records);
-        split
     }
 
-    fn send_copy(&self, number: u64, small: Small, counts: [u64; 2 * COPY_CLASSES], transfer: Option<&transfer::Transfer>) {
+    fn send_copy(&self, number: u64, small: Small, counts: [u64; 2 * COPY_CLASSES]) {
         let list = ID3D12CommandList::from(small.1.clone());
-        let kind = if let Some(queue) = transfer {
-            queue.submit(&self.copy_queue, &list);
-            crate::allocators::DMA
-        } else {
-            // SAFETY: the list is closed and the caller retains both ends through number.
-            unsafe { self.copy_queue.ExecuteCommandLists(&[Some(list)]) };
-            crate::allocators::COPY
-        };
-        keep_small_of(kind, number, small, Vec::new());
+        // SAFETY: the list is closed and the caller retains both ends through number.
+        unsafe { self.copy_queue.ExecuteCommandLists(&[Some(list)]) };
+        keep_small_of(crate::allocators::COPY, number, small, Vec::new());
         for (counter, value) in COPY_COUNTS.iter().zip(counts) {
             if value != 0 {
                 counter.fetch_add(value, Ordering::Relaxed);
@@ -7005,20 +6979,14 @@ impl Host {
 
     /// Overlapping runs need COPY_DEST barriers or separate queue calls.
     fn record_and_send_copies(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
-        self.send_upload_runs(number, copies, self.transfer.as_ref())
-    }
-
-    fn send_upload_runs(&self, number: u64, copies: &[CopyRef<'_>], transfer: Option<&transfer::Transfer>) -> bool {
         prof::buf_copies(copies.len() as u64);
         let mut prof_t = prof::now();
         let mut uploads = memmap::d3d12::UploadBatch::new(copies);
         let count = uploads.runs();
         prof::mark(prof::BUF_COPY_PLAN, &mut prof_t);
-        let transfer = transfer.filter(|_| transfer::Transfer::eligible(count, copies));
-        let kind = if transfer.is_some() { crate::allocators::DMA } else { crate::allocators::COPY };
         let mut run = 0;
         while run < count {
-            let Some((lease, list)) = self.small_list_of(kind) else {
+            let Some((lease, list)) = self.small_list_of(crate::allocators::COPY) else {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut counts = [0; 2 * COPY_CLASSES];
@@ -7026,7 +6994,7 @@ impl Host {
             record_upload_runs(&list, &mut uploads, &mut run, count, enhanced.as_ref(), &mut counts);
             // SAFETY: this thread owns the open list.
             unsafe { list.Close() }.unwrap_or_else(|e| fail(format_args!("closing copy list failed ({e})")));
-            self.send_copy(number, (lease, list), counts, transfer);
+            self.send_copy(number, (lease, list), counts);
         }
         prof::mark(prof::BUF_COPY_REC, &mut prof_t);
         count != 0
