@@ -20,7 +20,6 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
-mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
@@ -28,38 +27,20 @@ mod hostmem;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
-#[cfg(feature = "diagnostics")]
-mod passes;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
-mod mip_sim;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
-/// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
-mod shows;
-/// Diagnostics: the slots a material's texture-index table names, by what each names.
-#[cfg(feature = "diagnostics")]
-pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
-/// The programs of the title's depth of field, listed; nothing acts on them yet.
-pub mod dof;
 pub mod ffx;
 pub mod fsr;
 pub mod capture;
 pub mod console;
 pub mod copyback;
-#[cfg(feature = "diagnostics")]
-pub mod passrec;
-#[cfg(feature = "diagnostics")]
-mod copystat;
-/// The diagnostics build's counting allocator, for the binary to wrap its
-/// own in.
-#[cfg(feature = "diagnostics")]
-pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -90,6 +71,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub mod rt_shadow_unpack;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -98,14 +80,8 @@ mod shadow;
 pub mod section_ram;
 mod safecopy;
 mod staging;
-#[cfg(feature = "diagnostics")]
-mod nullviews;
-#[cfg(feature = "diagnostics")]
-mod skinstat;
 pub mod signature;
 pub mod texevents;
-#[cfg(feature = "diagnostics")]
-mod texlevels;
 mod tdr;
 mod texture;
 pub mod texture_layout;
@@ -114,12 +90,9 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
-mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
-#[cfg(feature = "diagnostics")]
-mod writers;
 
 pub use host::{
     WindowHost, ask_sync_interval, on_every_report, on_failure, on_report, set_window_host,
@@ -130,8 +103,8 @@ pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`loader::hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
-pub fn mapping_call<T>(unmap: bool, f: impl FnOnce() -> T) -> T {
-    vmcalls::timed(f, |_| if unmap { vmcalls::Vm::Unmap } else { vmcalls::Vm::Map })
+pub fn mapping_call<T>(_unmap: bool, f: impl FnOnce() -> T) -> T {
+    f()
 }
 /// The runtime's memory-map calls other than mapping a view into a
 /// placeholder and taking one away ([`mapping_call`]).
@@ -141,26 +114,10 @@ pub enum MappingCall {
     /// or joining the placeholders a range lies over.
     Split,
 }
-/// For the runtime's other memory-map calls: `f`, a call of kind `kind`,
-/// timed with our own memory-map calls in diagnostics builds; `ok` says
-/// whether it did what it was asked (a split that failed is counted apart).
-pub fn mapping_call_of<T>(kind: MappingCall, f: impl FnOnce() -> T, ok: impl FnOnce(&T) -> bool) -> T {
-    vmcalls::timed(f, |r| match kind {
-        MappingCall::Split if ok(r) => vmcalls::Vm::Split,
-        MappingCall::Split => vmcalls::Vm::SplitFailed,
-    })
+pub fn mapping_call_of<T>(_kind: MappingCall, f: impl FnOnce() -> T, _ok: impl FnOnce(&T) -> bool) -> T {
+    f()
 }
-/// Diagnostics, for the runtime's changes of mapping: counts `n` under
-/// `what` (0 scattered mappings, 1 their pages, 2 their runs of addresses
-/// that follow one another, 3 pages mapped where they are shown already,
-/// 4 placeholder splits not made as the range was known to be one
-/// placeholder, 5 of those mappings failing all the same).
-pub fn mapping_note(what: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    vmcalls::mapping_note(what, n);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (what, n);
-}
+pub fn mapping_note(_what: usize, _n: u64) {}
 /// Where a change of title memory's mapping comes from ([`mapping_change`]).
 #[derive(Clone, Copy)]
 pub enum MappingOrigin {
@@ -171,14 +128,7 @@ pub enum MappingOrigin {
     /// title's image is at `image` (0 unknown).
     Title { at: usize, image: usize },
 }
-/// Diagnostics: one change of title memory's mapping from `origin`, mapping
-/// (`map`) or clearing `pages` pages.
-pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
-    #[cfg(feature = "diagnostics")]
-    vmcalls::mapping_change(origin, map, pages);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (origin, map, pages);
-}
+pub fn mapping_change(_origin: MappingOrigin, _map: bool, _pages: u64) {}
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

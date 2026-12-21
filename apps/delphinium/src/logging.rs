@@ -46,7 +46,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 /// The most verbose level this build can log.
-const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
+const CAP: LevelFilter = if false {
     LevelFilter::TRACE
 } else {
     LevelFilter::INFO
@@ -54,7 +54,7 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 
 /// The filter without `DELPHINIUM_LOG`: info, and in a diagnostics build the
 /// debug lines of targets starting with `delphinium`, the loader and `d3d12x`.
-const DEFAULT: &str = if cfg!(feature = "diagnostics") {
+const DEFAULT: &str = if false {
     "info,delphinium=debug,loader=debug,d3d12x=debug"
 } else {
     "info"

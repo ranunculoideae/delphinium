@@ -37,9 +37,5 @@ cc = "1"
 [dev-dependencies]
 shaders = { workspace = true, features = ["host"] }
 
-[features]
-# Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
-
 [lints]
 workspace = true

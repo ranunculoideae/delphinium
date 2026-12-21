@@ -106,7 +106,7 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture2D<float4> heap_RWTexture2D_float4(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWTexture2D<uint> heap_RWTexture2D_uint(uint i) { RWTexture2D<uint> r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;
@@ -417,7 +417,7 @@ void comp_main()
     uint _1079 = _925 ? _1068 : _78;
     if (_925)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1076, _1074)] = float4(asfloat(_1069), asfloat(_1079), asfloat(_1078), asfloat(_1077));
+        heap_RWTexture2D_uint(min(tl_1_288, NULL_SLOT))[uint2(_1076, _1074)] = _1069;
     }
     bool _1102 = !_925;
     float _1103 = asfloat(_856);
@@ -1555,7 +1555,7 @@ void comp_main()
     uint _5377 = ((_1102 ? ((3u < _5369) ? 3u : _5369) : _5349) << 6u) | (_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? asuint(sqrt(asfloat(_5349))) : _5303), 0.5f)) : _5303)) : _5303);
     if (_1102)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = float4(asfloat(_1102 ? _5377 : _5303), asfloat(_1102 ? _5377 : _1079), asfloat(_1102 ? _5377 : _1078), asfloat(_1102 ? _5377 : _1077));
+        heap_RWTexture2D_uint(min(tl_1_288, NULL_SLOT))[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = _1102 ? _5377 : _5303;
     }
 }
 

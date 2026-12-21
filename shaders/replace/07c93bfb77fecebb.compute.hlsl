@@ -106,16 +106,16 @@ void comp_main(uint groupIndex)
         uint _254 = min((((_116 + 672u) >> 5u) << 2u), 2147483584u);
         uint _274 = uint(int(_242 + (uint(int(_242) >> int(31u)) >> 29u)) >> int(3u)) + _221;
         uint _275 = uint(int(_249 + (uint(int(_249) >> int(31u)) >> 29u)) >> int(3u)) + _217;
-        float4 _276 = heap_rwtex2d_float(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)].xxxx;
+        uint _276 = heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)];
         float _302 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min(_219, 2147483584u) >> 2u) * 4 + 0)));
         float _308 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min((_219 + 4u), 2147483584u) >> 2u) * 4 + 0)));
         float _314 = asfloat(heap_srv_raw(_186).Load<uint>(shifted(_186, (min((_219 + 8u), 2147483584u) >> 2u) * 4 + 0)));
-        if (_113 == 0) tileFlags = asuint(_276.x);
+        if (_113 == 0) tileFlags = _276;
         GroupMemoryBarrierWithGroupSync();
         uint _315 = tileFlags;
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        if (_113 == 0) heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0.0f.xxxx;
+        if (_113 == 0) heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0u;
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;
@@ -3501,7 +3501,7 @@ void comp_main(uint groupIndex)
         _13684 = (anyHit[0] | anyHit[1]) != 0;
         uint _13721 = (asuint(asfloat(heap_srv_raw(_13690).Load<uint>(shifted(_13690, (min((_219 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
         if (_113 == 0)
-            heap_rwtex2d_float(_13697)[uint2(_274, _275)] = asfloat((_13684 ? 2u : 0u) | (_315 & 16u));
+            heap_rwtex2d_uint(_13697)[uint2(_274, _275)] = (_13684 ? 2u : 0u) | (_315 & 16u);
         uint _13733 = _13684 ? 0u : 1065353216u;
         uint _13737 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _13741 = WaveGetLaneIndex() & 4294967292u;
@@ -3959,7 +3959,7 @@ void comp_main(uint groupIndex)
         float _14882 = asfloat(_14881);
         float _14883 = min(_14882, 0.0f);
         uint _14893 = WaveReadLaneFirst(uint(((_14881 & 2147483647u) > 2139095040u) ? min(_14883, 64.0f) : max(_14883, min(max(_14882, 0.0f), 64.0f))));
-        if (_113 == 0) heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_14893).xxxx;
+        if (_113 == 0) heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = _14893;
         GroupMemoryBarrierWithGroupSync();
         if (0u == ((_115 << 3u) + _110))
         {
@@ -3971,7 +3971,8 @@ void comp_main(uint groupIndex)
             uint _14933;
             if (_14818)
             {
-                _14933 = asuint(heap_rwbuf_float(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT))[min(3u, 134217727u)].xxxx.x);
+                uint _thSlot = min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT);
+                _14933 = heap_uav_raw(_thSlot).Load<uint>(shifted(_thSlot, 12u));
             }
             else
             {
@@ -4041,12 +4042,12 @@ void comp_main(uint groupIndex)
 
                         uint _15067 = min(asuint(asfloat(_54.Load<uint>((min((((_116 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                         uint _15073 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);
-                        float4 _15085 = heap_rwtex2d_float(_15073)[uint2(_274, _275)].xxxx;
+                        uint _15085 = heap_rwtex2d_uint(_15073)[uint2(_274, _275)];
                         uint _15094 = min((WaveReadLaneFirst(_15053) + WavePrefixCountBits(true)) * 12u, 2147483584u) >> 2u;
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, _15094 * 4 + 0), (_14948 | _14949) | _14947);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 1u) * 4 + 0), _14941);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 2u) * 4 + 0), 0u);
-                        heap_rwtex2d_float(_15073)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(_15085.x)) | 1u).x;
+                        heap_rwtex2d_uint(_15073)[uint2(_274, _275)] = WaveReadLaneFirst(_15085) | 1u;
                     }
                     _15965 = _15012;
                 }
@@ -4060,9 +4061,9 @@ void comp_main(uint groupIndex)
             uint _15144 = 256u + _15104;
             uint _15146 = _15143 ? _15144 : _14790;
             tileAllocation = _15146;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_15146).xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_15143 ? _15144 : _14767).xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = asfloat(_235).xxxx;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = _15146;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = _15143 ? _15144 : _14767;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = _235;
         }
         GroupMemoryBarrierWithGroupSync();
         float _15157 = float(_14790);
@@ -4086,9 +4087,9 @@ void comp_main(uint groupIndex)
             uint _15235 = (_15199 <= WaveReadLaneFirst(_15227 ? (_15226 - _15199) : _15226)) ? (_15231 + 1u) : _15231;
             uint _15252 = (_15235 << 3u) + _200;
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
-            float _15255 = asfloat((((3u < _15166) ? 3u : _15166) << 6u) | uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
+            uint _15255 = (((3u < _15166) ? 3u : _15166) << 6u) | uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f));
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255;
         }
     }
 }

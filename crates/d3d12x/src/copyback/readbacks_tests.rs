@@ -338,8 +338,6 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
     let rb = Arc::new(Readback {
         start: buf.as_ptr() as usize,
         len: buf.len(),
-        #[cfg(feature = "diagnostics")]
-        coherent: true,
         alive: Mutex::new(true),
         buffers: Mutex::default(),
         in_air: Mutex::default(),
@@ -347,12 +345,6 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
-        #[cfg(feature = "diagnostics")]
-        landings: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        reads: [const { AtomicU64::new(0) }; FOUND],
-        #[cfg(feature = "diagnostics")]
-        cpu_writes: AtomicU64::new(0),
     });
     rb
 }

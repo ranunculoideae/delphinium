@@ -50,12 +50,16 @@ const TBL_COUNTERS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
+    Cpu,
     Timings,
     Full,
 }
 
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    if value.and_then(|s| s.to_str()).is_some_and(|s| s.trim().eq_ignore_ascii_case("timings")) {
+    let trimmed = value.and_then(|s| s.to_str()).map(str::trim);
+    if trimmed.is_some_and(|s| s.eq_ignore_ascii_case("cpu")) {
+        Mode::Cpu
+    } else if trimmed.is_some_and(|s| s.eq_ignore_ascii_case("timings")) {
         Mode::Timings
     } else if crate::switch::value_on("DELPHINIUM_PROFILE", value) {
         Mode::Full
@@ -73,7 +77,13 @@ fn mode() -> Mode {
 #[test]
 fn timing_mode_preserves_profile_switch_words() {
     assert_eq!(parse_mode(None), Mode::Off);
-    for (word, expected) in [("0 ", Mode::Off), ("on", Mode::Full), ("1", Mode::Full), (" Timings ", Mode::Timings)] {
+    for (word, expected) in [
+        ("0 ", Mode::Off),
+        ("on", Mode::Full),
+        ("1", Mode::Full),
+        (" Timings ", Mode::Timings),
+        (" cpu ", Mode::Cpu),
+    ] {
         assert_eq!(parse_mode(Some(word.as_ref())), expected);
     }
 }
@@ -101,6 +111,11 @@ pub(crate) fn card_clock_add(us: [u64; 6]) {
 #[inline]
 pub(crate) fn on() -> bool {
     mode() != Mode::Off
+}
+
+#[inline]
+pub(crate) fn gpu_timings() -> bool {
+    matches!(mode(), Mode::Timings | Mode::Full)
 }
 
 #[inline]

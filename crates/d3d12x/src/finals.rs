@@ -44,8 +44,6 @@ pub(crate) enum Class {
     WcHeap = 1,
 }
 
-#[cfg(feature = "diagnostics")]
-pub(crate) const CLASSES: usize = 2;
 
 /// A final range: title addresses `[start, end)` (for a streamed chunk the
 /// address the GPU is given).
@@ -442,23 +440,13 @@ pub(crate) fn in_class(class: Class, at: usize) -> bool {
     FINALS.in_class(class, at)
 }
 
-/// The final ranges sharing a byte with `[from, to)`, in address order
-/// (diagnostics: the write-combined heap's refreshes are classified by
-/// them).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn meeting(from: usize, to: usize) -> Vec<Arc<Final>> {
-    if !touches(from, to) {
-        return Vec::new();
-    }
-    overlapping(&finals().map, from, to)
-}
 
 /// Why final ranges stopped being final.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum Ended {
     /// An event of the title's over them (counted only).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     Replaced,
     /// `xmem_stream_free_single_chunk_q`.
     Released,
@@ -479,20 +467,9 @@ pub(crate) enum Ended {
     Allocated,
 }
 
-#[cfg(feature = "diagnostics")]
-pub(crate) const ENDS: usize = 8;
 
 /// Diagnostics: `gone` stopped being final for `why`.
 fn gone_for(gone: &[Arc<Final>], why: Ended) {
-    #[cfg(feature = "diagnostics")]
-    for f in gone {
-        counts::gone(f.class, f.end - f.start);
-        counts::ended(f.class, why);
-        if f.class == Class::WcHeap && matches!(why, Ended::CopiedBack | Ended::Written) {
-            crate::wcheap::ended_by_us(f);
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (gone, why);
 }
 
@@ -531,8 +508,6 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize) -> u64
     });
     let gone = FINALS.insert_replacing(entry);
     gone_for(&gone, Ended::Replaced);
-    #[cfg(feature = "diagnostics")]
-    counts::made(class, end - start);
     generation
 }
 
@@ -560,13 +535,6 @@ pub(crate) fn written(at: usize, len: usize, copy_back: bool) {
 /// nothing final changes. Counted where it meets a final range (the
 /// premise is that no new bytes come of it; the check would see them).
 pub(crate) fn remapped(at: usize, len: usize) {
-    #[cfg(feature = "diagnostics")]
-    if touches(at, at.saturating_add(len)) {
-        for f in overlapping(&finals().map, at, at.saturating_add(len)) {
-            counts::add(f.class, counts::REMAPS, 1);
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (at, len);
 }
 
@@ -593,18 +561,6 @@ impl Held {
         merge_interval(&mut entry.1, a, b);
     }
 
-    /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
-    /// `f`'s generation.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn holds(&self, f: &Final, a: usize, b: usize) -> usize {
-        let held = self.lock();
-        match held.get(&f.start) {
-            Some((generation, parts)) if *generation == f.generation => {
-                (b - a) - missing(parts, a, b).iter().map(|r| r.1 - r.0).sum::<usize>()
-            }
-            _ => 0,
-        }
-    }
 }
 
 /// Inserts `[a, b)` into a sorted, disjoint interval list and coalesces any
@@ -700,8 +656,6 @@ pub(crate) fn refresh(
     }
     let mut plain = Vec::new();
     let mut upload: Vec<(usize, usize, &Arc<Final>)> = Vec::new();
-    #[cfg(feature = "diagnostics")]
-    let mut skipped = [0usize; CLASSES];
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
@@ -720,13 +674,6 @@ pub(crate) fn refresh(
                 *entry = (f.generation, Vec::new());
             }
             let wanted = missing(&entry.1, a, b);
-            #[cfg(feature = "diagnostics")]
-            {
-                let taking: usize = wanted.iter().map(|r| r.1 - r.0).sum();
-                if taking < b - a {
-                    skipped[f.class as usize] += b - a - taking;
-                }
-            }
             upload.extend(wanted.into_iter().map(|(x, y)| (x, y, f)));
             at = b;
         }
@@ -738,191 +685,18 @@ pub(crate) fn refresh(
     for &(a, b, f) in &upload {
         copied += copy(a, b);
         held.mark(f, a, b);
-        #[cfg(feature = "diagnostics")]
-        {
-            counts::uploaded(f.class, path, b - a);
-        }
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        let nothing_else = upload.is_empty() && plain.is_empty();
-        let mut met = [false; CLASSES];
-        for f in &finals {
-            met[f.class as usize] = true;
-        }
-        for class in [Class::Streamed, Class::WcHeap] {
-            if met[class as usize] {
-                counts::skipped(class, path, skipped[class as usize], nothing_else);
-            }
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = path;
     Some((plain, copied))
 }
 
-/// Diagnostics: a root view bound with the engine's size, `[at, at +
-/// len)`: counted as lying in one streamed chunk's final range, partly in
-/// such ranges, or in none.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn view_bound(at: usize, len: usize) {
-    let end = at.saturating_add(len.max(1));
-    let over: Vec<Arc<Final>> = if touches(at, end) {
-        overlapping(&finals().map, at, end).into_iter().filter(|f| f.class == Class::Streamed).collect()
-    } else {
-        Vec::new()
-    };
-    let which = match over.as_slice() {
-        [] => counts::VIEWS_OUTSIDE,
-        [f] if f.start <= at && end <= f.end => counts::VIEWS_INSIDE,
-        _ => counts::VIEWS_PARTLY,
-    };
-    counts::add(Class::Streamed, which, 1);
-}
 
-/// Diagnostics: who reads title memory, as the reader says just before the
-/// read ([`reading`]); the reads inside final ranges are counted by it
-/// ([`read`]).
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Reader {
-    /// Nothing said: fills of list memory, descriptors, compares and
-    /// checks of ours.
-    Other = 0,
-    /// A buffer's refresh as before (pages never copied, said written, not
-    /// watched).
-    Refresh,
-    /// A root view taken by the engine's size.
-    BySize,
-    /// A final range's one copy.
-    Once,
-}
 
-#[cfg(feature = "diagnostics")]
-pub(crate) const READERS: usize = 4;
 
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    static READING: std::cell::Cell<Reader> = const { std::cell::Cell::new(Reader::Other) };
-}
 
-/// Diagnostics: the next read of title memory on this thread is made by
-/// `reader`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn reading(reader: Reader) {
-    READING.set(reader);
-}
 
-/// Diagnostics: title memory `[from, from + len)` was read (the regions'
-/// `read_any`, which every read goes through): the bytes of it inside
-/// final ranges are counted by the reader, per class.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn read(from: usize, len: usize) {
-    let reader = READING.replace(Reader::Other);
-    let to = from.saturating_add(len);
-    if !touches(from, to) {
-        return;
-    }
-    for f in overlapping(&finals().map, from, to) {
-        counts::add(f.class, counts::READ_INSIDE + reader as usize, (f.end.min(to) - f.start.max(from)) as u64);
-    }
-}
 
-/// The counts per class, taken by the classes' reports.
-#[cfg(feature = "diagnostics")]
-pub(crate) mod counts {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    use super::{CLASSES, Class, ENDS, Ended, Path, READERS};
-
-    /// Final ranges now and their bytes.
-    static NOW: [[AtomicU64; 2]; CLASSES] = [const { [const { AtomicU64::new(0) }; 2] }; CLASSES];
-
-    /// Ranges made final, and their bytes.
-    pub(crate) const MADE: usize = 0;
-    pub(crate) const MADE_BYTES: usize = 1;
-    /// By [`Ended`] ([`ENDS`]).
-    pub(crate) const ENDED: usize = 2;
-    pub(crate) const REMAPS: usize = ENDED + ENDS;
-    /// By [`Path`] (two): pieces passed over, their bytes, refreshes
-    /// passed over whole (nothing asked, nothing copied); uploads and
-    /// their bytes.
-    pub(crate) const SKIPS: usize = REMAPS + 1;
-    pub(crate) const SKIP_BYTES: usize = SKIPS + 2;
-    pub(crate) const SKIPPED_WHOLE: usize = SKIP_BYTES + 2;
-    pub(crate) const UPLOADS: usize = SKIPPED_WHOLE + 2;
-    pub(crate) const UPLOAD_BYTES: usize = UPLOADS + 2;
-    pub(crate) const VIEWS_INSIDE: usize = UPLOAD_BYTES + 2;
-    pub(crate) const VIEWS_PARTLY: usize = VIEWS_INSIDE + 1;
-    pub(crate) const VIEWS_OUTSIDE: usize = VIEWS_PARTLY + 1;
-    /// Bytes read inside final ranges, by `Reader` ([`READERS`]).
-    pub(crate) const READ_INSIDE: usize = VIEWS_OUTSIDE + 1;
-    pub(crate) const N: usize = READ_INSIDE + READERS;
-
-    /// Per frame (taken at each report).
-    static FRAME: [[AtomicU64; N]; CLASSES] = [const { [const { AtomicU64::new(0) }; N] }; CLASSES];
-    static COPIED_BACK: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
-
-    pub(crate) fn add(class: Class, what: usize, n: u64) {
-        FRAME[class as usize][what].fetch_add(n, Relaxed);
-    }
-
-    /// The counts since the last take.
-    pub(crate) fn take(class: Class) -> [u64; N] {
-        std::array::from_fn(|i| FRAME[class as usize][i].swap(0, Relaxed))
-    }
-
-    /// Final ranges now and their bytes.
-    pub(crate) fn now(class: Class) -> (u64, u64) {
-        (NOW[class as usize][0].load(Relaxed), NOW[class as usize][1].load(Relaxed))
-    }
-
-    pub(crate) fn copied_back(class: Class) -> u64 {
-        COPIED_BACK[class as usize].load(Relaxed)
-    }
-
-    pub(super) fn made(class: Class, size: usize) {
-        add(class, MADE, 1);
-        add(class, MADE_BYTES, size as u64);
-        NOW[class as usize][0].fetch_add(1, Relaxed);
-        NOW[class as usize][1].fetch_add(size as u64, Relaxed);
-    }
-
-    pub(super) fn gone(class: Class, size: usize) {
-        NOW[class as usize][0].fetch_sub(1, Relaxed);
-        NOW[class as usize][1].fetch_sub(size as u64, Relaxed);
-    }
-
-    pub(super) fn ended(class: Class, why: Ended) {
-        add(class, ENDED + why as usize, 1);
-        if matches!(why, Ended::CopiedBack) {
-            COPIED_BACK[class as usize].fetch_add(1, Relaxed);
-        }
-    }
-
-    pub(super) fn skipped(class: Class, path: Path, bytes: usize, whole: bool) {
-        if bytes > 0 {
-            add(class, SKIPS + path as usize, 1);
-            add(class, SKIP_BYTES + path as usize, bytes as u64);
-        }
-        if whole {
-            add(class, SKIPPED_WHOLE + path as usize, 1);
-        }
-    }
-
-    pub(super) fn uploaded(class: Class, path: Path, bytes: usize) {
-        add(class, UPLOADS + path as usize, 1);
-        add(class, UPLOAD_BYTES + path as usize, bytes as u64);
-    }
-}
-
-/// The frame lines of each class, with the regions' (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    crate::streamed::report(frames);
-    crate::wcheap::report(frames);
-}
 
 #[cfg(test)]
 mod tests {

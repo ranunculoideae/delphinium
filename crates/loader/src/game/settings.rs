@@ -214,6 +214,23 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
+/// Graphics dial differences for the PS5 Pro (`0xCAFEBABE`) profile relative to
+/// Xbox Series X (`0xBEEFBABE`). Base PS5 shares Series X's graphics dials
+/// (1440p internal render, TAA upscaling, RTGI medium, RT reflections, shadow maps).
+pub const PS5_PRO_BASE_DIALS: &[(&str, f64)] = &[
+    ("bvh_quality", 3.0),                 // ultra
+    ("global_illumination_quality", 2.0), // high
+    ("shadow_alpha_shadow_quality", 2.0), // high / full
+    ("rt_directional_shadows", 1.0),      // on
+    ("rt_local_shadows", 1.0),            // on
+    ("directional_shadow_quality", 1.0),  // 1280 fallback with RT sun shadows
+    ("local_shadow_quality", 0.0),        // low fallback with RT local shadows
+];
+
+/// PS5 Pro default `motion_blur_scale`, applied only when neither `motion_blur`
+/// nor `motion_blur_scale` is explicitly overridden by the user.
+pub const PS5_PRO_MOTION_BLUR_SCALE: f64 = 1.5;
+
 /// Keys of options renamed so that the file's key spells the menu's label
 /// (old key, current key). A settings file with an old key still loads: the
 /// line is read, and saved again, under the current key.
@@ -269,7 +286,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the render size to the output, the display's own size. auto: as the console does, the title's own TAA on Series X, and on Series S DLSS where the card has it, else FSR. taa: the title's own TAA, at its render ratio nearest the resolution. dlss: NVIDIA DLSS. fsr: AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1).",
+        about: "What upscales the render size to the output, the display's own size. auto: as the console does, the title's own TAA on Series X and PS5, and on Series S / PS5 Pro DLSS where the card has it, else FSR. taa: the title's own TAA, at its render ratio nearest the resolution. dlss: NVIDIA DLSS. fsr: AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1).",
         target: Target::Upscaler,
         choices: &[c("auto", 0.0), c("taa", 3.0), c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Reset,
@@ -560,5 +577,29 @@ mod size_tests {
         assert_eq!(nearest_mode(1440, 2160), 2);
         assert_eq!(nearest_mode(1400, 1440), 10);
         assert_eq!(nearest_mode(300, 1440), 1);
+    }
+
+    #[test]
+    fn ps5_pro_base_dials_match_settings_table() {
+        use super::{Kind, PS5_PRO_BASE_DIALS, PS5_PRO_MOTION_BLUR_SCALE, SETTINGS, Target};
+        let expected = [
+            ("bvh_quality", 0x4F8, 3.0),
+            ("global_illumination_quality", 0x4A8, 2.0),
+            ("shadow_alpha_shadow_quality", 0x59C, 2.0),
+            ("rt_directional_shadows", 0x588, 1.0),
+            ("rt_local_shadows", 0x58C, 1.0),
+            ("directional_shadow_quality", 0x4A0, 1.0),
+            ("local_shadow_quality", 0x4B8, 0.0),
+        ];
+        assert_eq!(PS5_PRO_BASE_DIALS.len(), expected.len());
+        for (key, at, val) in expected {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(s.target, Target::Field { at, kind: Kind::I32 });
+            assert!(s.choices.iter().any(|c| (c.value - val).abs() < 1e-4), "{key} missing {val}");
+            assert!(PS5_PRO_BASE_DIALS.contains(&(key, val)), "{key}");
+        }
+        let mb = SETTINGS.iter().find(|s| s.key == "motion_blur_scale").unwrap();
+        assert_eq!(mb.target, Target::Field { at: 0x574, kind: Kind::F32 });
+        assert!(mb.choices.iter().any(|c| (c.value - PS5_PRO_MOTION_BLUR_SCALE).abs() < 1e-4));
     }
 }

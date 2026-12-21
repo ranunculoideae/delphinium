@@ -89,11 +89,7 @@ fn ask_ranges(ranges: &[(usize, usize)], keep: bool) {
     // `writes`, which guards them. Checked once outside `JOURNAL`.
     if !pieces.is_empty() {
         let g = guards();
-        let before = pieces.len();
         pieces.retain(|p| !known_view(&g, p.0));
-        for _ in pieces.len()..before {
-            crate::vmcalls::spared();
-        }
     }
     if pieces.len() < if keep { 1 } else { 2 } {
         if keep {
@@ -110,16 +106,10 @@ fn ask_ranges(ranges: &[(usize, usize)], keep: bool) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
-    #[cfg(feature = "diagnostics")]
-    let mut asked = Vec::new();
     let Journal { ahead, found, written, ahead_asked, .. } = j;
     let now = *ahead_asked;
     let mut ask = |first: usize, last: usize| -> bool {
         let ok = ask_kernel(found, written, now, first, last);
-        #[cfg(feature = "diagnostics")]
-        if ok {
-            asked.push((first, last));
-        }
         ok
     };
     let mut i = 0;
@@ -136,10 +126,6 @@ fn ask_ranges(ranges: &[(usize, usize)], keep: bool) {
         }
         ask_run(ahead, &pieces[i..k], keep, &mut ask);
         i = k;
-    }
-    #[cfg(feature = "diagnostics")]
-    if !asked.is_empty() {
-        calls::covering(&asked, ranges);
     }
     if keep {
         j.kept = !j.ahead.is_empty();
@@ -172,30 +158,8 @@ fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
     i > 0 && first <= last && last <= ahead[i - 1].1
 }
 
-/// Since the last frame line: the kernel askings that took a millisecond
-/// or more, their microseconds, and the longest asking's. An asking walks
-/// page tables, some ten microseconds for most ranges; in one run the 2,644
-/// askings of a frame took 219 ms in the lines where the pass over the
-/// heap's views ran long, 25-50 ms in the others. These numbers say
-/// whether a few askings wait for something or all of them are slow.
-#[cfg(feature = "diagnostics")]
-static SLOW: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-#[cfg(feature = "diagnostics")]
-fn slow(us: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if us >= 1000 {
-        SLOW[0].fetch_add(1, Relaxed);
-        SLOW[1].fetch_add(us, Relaxed);
-    }
-    SLOW[2].fetch_max(us, Relaxed);
-}
 
-/// [`SLOW`], taken.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn slow_asks() -> [u64; 3] {
-    [0, 1, 2].map(|i| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed))
-}
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
@@ -290,33 +254,19 @@ fn ask_kernel(found: &mut Vec<usize>, written: &mut BTreeMap<usize, u64>, now: u
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     found.resize(count.max(found.len()), 0);
     let mut granularity = 0;
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = crate::vmcalls::timed(
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
-    #[cfg(feature = "diagnostics")]
-    calls::note(0, first, last, failed);
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
     if failed {
         return false;
-    }
-    #[cfg(feature = "diagnostics")]
-    {
-        use crate::copystat::{C, add};
-        add(C::Watches, 1);
-        add(C::WatchUs, started.elapsed().as_micros() as u64);
-        slow(started.elapsed().as_micros() as u64);
     }
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
@@ -339,6 +289,89 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     let j = journal_read();
     ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+/// Drains fresh 4 KiB write-watch hits for `[start, end)` directly from the
+/// kernel (bypassing the `ahead` cache) while recording every hit into the
+/// 64 KiB journal so mirrored buffers never lose a dirty bit. Also includes
+/// any 64 KiB pages already drained into the journal with `asking > since`.
+/// Returns `(now, merged_clamped_runs)`, or `None` if not write-watched.
+pub(crate) fn dirty_4k_since(start: usize, end: usize, since: u64) -> Option<(u64, Vec<(usize, usize)>)> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if start >= end {
+        return Some((since, Vec::new()));
+    }
+    let first64 = start / PAGE;
+    let last64 = end.div_ceil(PAGE);
+    if known_view(&guards(), first64) {
+        return None;
+    }
+    let k_start = start & !(KERNEL_PAGE - 1);
+    let k_end = end.div_ceil(KERNEL_PAGE) * KERNEL_PAGE;
+    let mut count = (k_end - k_start) / KERNEL_PAGE;
+    let mut j = journal_write();
+    let j = &mut *j;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    // SAFETY: `j.found` holds at least `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            k_start as *const _,
+            k_end - k_start,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    if failed {
+        return None;
+    }
+    j.asked += 1;
+    let now = j.asked;
+
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    if since != 0 {
+        for (&p, &w) in j.written.range(first64..last64) {
+            if w > since {
+                let s = (p * PAGE).max(start);
+                let e = ((p + 1) * PAGE).min(end);
+                if s < e {
+                    intervals.push((s, e));
+                }
+            }
+        }
+    }
+    let step = (granularity as usize).max(KERNEL_PAGE);
+    let mut last_page64 = usize::MAX;
+    for &at in &j.found[..count] {
+        let p64 = at / PAGE;
+        if p64 != last_page64 {
+            last_page64 = p64;
+            j.written.insert(p64, now);
+        }
+        let s = at.max(start);
+        let e = at.saturating_add(step).min(end);
+        if s < e {
+            intervals.push((s, e));
+        }
+    }
+    if intervals.len() > 1 {
+        intervals.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+        for (s, e) in intervals {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+                continue;
+            }
+            merged.push((s, e));
+        }
+        intervals = merged;
+    }
+    Some((now, intervals))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -379,50 +412,25 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
     // A known view: the asking would fail.
     let view = known_view(&guards(), first);
-    if view {
-        crate::vmcalls::spared();
-    }
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = view || crate::vmcalls::timed(
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
-    #[cfg(feature = "diagnostics")]
-    if !view {
-        calls::note(1, first, last, failed);
-        calls::covered(first, last, start, end);
-    }
+    let failed = view || unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
     let guarded = if failed {
         count = 0;
-        #[cfg(feature = "diagnostics")]
-        let guarding = std::time::Instant::now();
-        let written = guard(first * PAGE, last * PAGE);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
-        written?
+        guard(first * PAGE, last * PAGE)?
     } else {
         Vec::new()
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        use crate::copystat::{C, add};
-        add(C::Watches, 1);
-        add(C::WatchUs, started.elapsed().as_micros() as u64);
-        slow(started.elapsed().as_micros() as u64);
-    }
     j.asked += 1;
     let now = j.asked;
     let Journal { found, written, .. } = j;
@@ -800,10 +808,7 @@ fn is_view(start: usize, end: usize) -> bool {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        let n = crate::vmcalls::timed(
-            || unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) },
-            |_| crate::vmcalls::Vm::Query,
-        );
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
             return false;
         }
@@ -831,12 +836,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     let set = |from: usize, to: usize| {
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
-        crate::vmcalls::timed(
-            || unsafe {
-                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old)
-            },
-            |_| crate::vmcalls::Vm::Protect,
-        ) != 0
+        unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 }
     };
     let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
@@ -933,10 +933,7 @@ fn set_block(block: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
-    crate::vmcalls::timed(
-        || unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) },
-        |_| crate::vmcalls::Vm::Protect,
-    ) != 0
+    unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) != 0 }
 }
 
 /// Makes the other addresses of the guarded blocks among `[from, to)`
@@ -996,10 +993,7 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = crate::vmcalls::timed(
-        || unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) },
-        |_| crate::vmcalls::Vm::Query,
-    );
+    let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
@@ -1140,10 +1134,7 @@ fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
-    crate::vmcalls::timed(
-        || unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) },
-        |_| crate::vmcalls::Vm::Protect,
-    ) != 0
+    unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) != 0 }
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -1561,8 +1552,6 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::finals::remapped(at, len);
-    #[cfg(feature = "diagnostics")]
-    let _counted = crate::vmcalls::remapped(len);
     unguarded(at, len);
 }
 
@@ -1602,9 +1591,7 @@ fn unguarded(at: usize, len: usize) {
         }
         if g.protected.remove(&first) {
             g.clean.remove(&first);
-            let _opened = release_aliases(&mut g, first);
-            #[cfg(feature = "diagnostics")]
-            crate::vmcalls::aliases_released(_opened);
+            let _ = release_aliases(&mut g, first);
         }
         if !g.alias.is_empty()
             && let Some(shown) = g.alias.remove(&first)
@@ -1648,9 +1635,7 @@ fn unguarded(at: usize, len: usize) {
             g.protected.remove(&block);
             g.clean.remove(&block);
             // Its aliases elsewhere still show the old pages, read-only by us.
-            let _opened = release_aliases(&mut g, block);
-            #[cfg(feature = "diagnostics")]
-            crate::vmcalls::aliases_released(_opened);
+            let _ = release_aliases(&mut g, block);
         }
     }
     // Aliases mapped anew here are read-write and show other bytes now.
@@ -1701,12 +1686,6 @@ fn install() {
             // The writer log takes the locks of the title's events: not
             // under the guards'.
             drop(g);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-            #[cfg(feature = "diagnostics")]
-            {
-                *FAULTED.lock().unwrap_or_else(|e| e.into_inner()).entry(at / BLOCK).or_insert(0) += 1;
-            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
@@ -1723,9 +1702,6 @@ fn install() {
     });
 }
 
-/// Diagnostics: guard faults taken per block since the start.
-#[cfg(feature = "diagnostics")]
-static FAULTED: Mutex<std::collections::BTreeMap<usize, u64>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Whether `at` is committed memory that can be read now, or written with
 /// `write` (read-only memory is another handler's: a guard's).
@@ -1758,97 +1734,6 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
-/// Diagnostics: every call of the kernel's write watch by the page range it
-/// asked about, so the calls a report counts are named: each range by the
-/// host copies' spans asked in it and the creation each lies in.
-#[cfg(feature = "diagnostics")]
-pub(crate) mod calls {
-    use std::collections::{BTreeSet, HashMap};
-    use std::sync::Mutex;
-
-    use super::PAGE;
-
-    /// (site, first page, last page, failed) -> calls since the last report.
-    static CALLS: Mutex<Option<HashMap<(u8, usize, usize, bool), u64>>> = Mutex::new(None);
-
-    /// (first page, last page) -> the spans `(start, end)` of the host
-    /// copies asked about in that range since the last report (at most
-    /// [`SPANS`]), and whether others were left out.
-    type Covered = HashMap<(usize, usize), (BTreeSet<(usize, usize)>, bool)>;
-    static COVERED: Mutex<Option<Covered>> = Mutex::new(None);
-
-    /// The spans kept per range.
-    const SPANS: usize = 4;
-
-    pub(super) fn note(site: u8, first: usize, last: usize, failed: bool) {
-        let mut map = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(HashMap::new).entry((site, first, last, failed)).or_insert(0) += 1;
-    }
-
-    /// A host copy's span `[start, end)` was asked about in the kernel call
-    /// over pages `[first, last)`.
-    pub(super) fn covered(first: usize, last: usize, start: usize, end: usize) {
-        let mut map = COVERED.lock().unwrap_or_else(|e| e.into_inner());
-        let (spans, more) = map.get_or_insert_with(HashMap::new).entry((first, last)).or_default();
-        if spans.len() < SPANS || spans.contains(&(start, end)) {
-            spans.insert((start, end));
-        } else {
-            *more = true;
-        }
-    }
-
-    /// The spans `ranges` of an asking ahead, each under the page range of
-    /// `ahead` (the kernel calls that asking made) that holds it.
-    pub(super) fn covering(ahead: &[(usize, usize)], ranges: &[(usize, usize)]) {
-        for &(start, end) in ranges {
-            if start >= end {
-                continue;
-            }
-            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-            if let Some(&(a, b)) = ahead.iter().find(|&&(a, b)| a <= first && last <= b) {
-                covered(a, b, start, end);
-            }
-        }
-    }
-
-    /// The ranges asked most since the last report, with where they lie and
-    /// the copies asked about in them.
-    pub(crate) fn report(frames: f64) {
-        let Some(map) = CALLS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let covered = COVERED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let total: u64 = map.values().sum();
-        let mut rows: Vec<_> = map.into_iter().collect();
-        rows.sort_by_key(|&(k, n)| (std::cmp::Reverse(n), k));
-        let distinct = rows.len();
-        let words: Vec<String> = rows
-            .iter()
-            .take(16)
-            .map(|&((site, first, last, failed), n)| {
-                let (start, len) = (first * PAGE, (last - first) * PAGE);
-                let copies = match covered.get(&(first, last)) {
-                    Some((spans, more)) if !spans.is_empty() => format!(
-                        "copies {}{}",
-                        spans.iter().map(|&(a, b)| format!("{a:#x}+{:#x}", b - a)).collect::<Vec<_>>().join(" | "),
-                        if *more { " | and others" } else { "" },
-                    ),
-                    _ => "no copy named".to_owned(),
-                };
-                format!(
-                    "{:.2} a frame {start:#x}+{len:#x} {} ({}{}; {copies})",
-                    n as f64 / frames,
-                    if site == 0 { "in the submission's one asking" } else { "by a refresh alone" },
-                    crate::regions::describe(crate::regions::base_of(start)),
-                    if failed { ", refused by the kernel" } else { "" },
-                )
-            })
-            .collect();
-        tracing::debug!(
-            "  write watch calls by the range asked, per frame {:.1} over {distinct} distinct ranges; the most asked: {}",
-            total as f64 / frames,
-            words.join("; "),
-        );
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -2196,5 +2081,65 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn dirty_4k_since_tracks_4k_runs_and_updates_64k_journal() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        const LEN: usize = 3 * PAGE; // 192 KiB (3 x 64 KiB = 48 x 4 KiB pages)
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+
+        // Baseline drain: nothing written yet.
+        let (t0, runs0) = dirty_4k_since(base, base + LEN, 0).expect("write-watched allocation");
+        assert!(runs0.is_empty(), "expected clean allocation, got {runs0:?}");
+
+        // Touch two adjacent 4 KiB pages in 64 KiB block 0 (pages 1 and 2)
+        // and one isolated 4 KiB page in 64 KiB block 1 (page 17 = 64 KiB + 4 KiB).
+        unsafe {
+            ptr.add(KERNEL_PAGE + 17).write_volatile(0x11);
+            ptr.add(2 * KERNEL_PAGE + 3).write_volatile(0x22);
+            ptr.add(PAGE + KERNEL_PAGE + 9).write_volatile(0x33);
+        }
+
+        let (t1, runs1) = dirty_4k_since(base, base + LEN, t0).expect("dirty_4k_since");
+        assert!(t1 > t0);
+        assert_eq!(
+            runs1,
+            vec![
+                (base + KERNEL_PAGE, base + 3 * KERNEL_PAGE),
+                (base + PAGE + KERNEL_PAGE, base + PAGE + 2 * KERNEL_PAGE),
+            ]
+        );
+
+        // Immediately re-querying with `since = t1` sees no dirty pages.
+        let (t2, runs2) = dirty_4k_since(base, base + LEN, t1).expect("second drain");
+        assert!(runs2.is_empty(), "expected no dirty pages after reset, got {runs2:?}");
+
+        // A second observer with older `since = t0` still sees the 64 KiB pages recorded in the journal.
+        let (_t3, runs_old) = dirty_4k_since(base, base + LEN, t0).expect("older observer");
+        assert_eq!(runs_old, vec![(base, base + 2 * PAGE)]);
+
+        // Unaligned subrange clamping works cleanly.
+        unsafe {
+            ptr.add(2 * PAGE + 100).write_volatile(0x44);
+        }
+        let sub_start = base + 2 * PAGE + 64;
+        let sub_end = base + 2 * PAGE + 256;
+        let (_t4, runs_clamped) = dirty_4k_since(sub_start, sub_end, t2).expect("clamped subrange");
+        assert_eq!(runs_clamped, vec![(sub_start, sub_end)]);
+
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
     }
 }

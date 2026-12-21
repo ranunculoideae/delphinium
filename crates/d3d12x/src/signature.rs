@@ -111,8 +111,6 @@ fn cached(slot: &OnceLock<ID3D12CommandSignature>, kind: u32, stride: u32) -> Op
         return None;
     }
     let signature = signature?;
-    #[cfg(feature = "diagnostics")]
-    crate::passes::signature(&signature, kind);
     made.push(((kind, stride), signature.clone()));
     Some(slot.get_or_init(|| signature))
 }

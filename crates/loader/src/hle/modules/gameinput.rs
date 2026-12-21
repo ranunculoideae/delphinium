@@ -33,7 +33,6 @@ mod playstation;
 mod ps5_trigger;
 mod script;
 mod sdl;
-mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -308,18 +307,7 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
 }
-/// Per host slot: the times the host's state for it changed (its packet
-/// number), since the last report.
-static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
-/// Per host slot: by how much its packet number rose, since the last
-/// report (above [`HOST_PACKETS`]: the host's state changed more than once
-/// between two polls).
-static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
-/// What a read of a host slot with a pad feeds besides its state, for
-/// either host source: the counts of its packet number ([`HOST_PACKETS`],
-/// [`HOST_PACKET_STEPS`]), a debug line per press and release, and
-/// [`HOST_PAD_USED`].
 #[derive(Default)]
 struct Packets {
     /// The packet number last seen per slot.
@@ -336,7 +324,6 @@ impl Packets {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            stats::host_packet(slot, steps);
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -442,23 +429,8 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Ctrl+F7 captures the next frame and Ctrl+F8 toggles pass recording.
-#[cfg(feature = "diagnostics")]
-fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    use std::sync::atomic::AtomicU8;
 
-    static HELD: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
-    let pressed = capture_shortcuts(&mut keys, &HELD);
-    if pressed & 1 != 0 {
-        d3d12x::capture::key();
-    }
-    if pressed & 2 != 0 {
-        d3d12x::passrec::key();
-    }
-    keys
-}
-
-#[cfg(any(test, feature = "diagnostics"))]
+#[cfg(test)]
 fn capture_shortcuts(keys: &mut Vec<KeyState>, held: &[std::sync::atomic::AtomicU8; 2]) -> u8 {
     let control = keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xa2 | 0xa3));
     let mut pressed = 0;
@@ -853,6 +825,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    had_pad: bool,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -909,6 +882,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                had_pad: false,
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -930,8 +904,6 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        d3d12x::on_every_report(stats::report);
-        d3d12x::queue::on_present(stats::presented);
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -965,11 +937,8 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        stats::poll_begins();
         let (pads, keys) = {
-            let asked = Instant::now();
             let mut source = lock(&self.source);
-            let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             // `DELPHINIUM_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
@@ -979,19 +948,14 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
-            let typed = Instant::now();
             let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
-        #[cfg(feature = "diagnostics")]
-        let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay owns input.
         let blocked = menu_input(&pads, &keys);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
-        stats::polled();
         self.deliver(events);
     }
 
@@ -1057,6 +1021,44 @@ impl State {
             crate::hle::native_actions::update(false, 0);
             PadState::default()
         };
+        let prev_pad = self.had_pad;
+        self.had_pad = any_pad;
+        let pad_device = || {
+            if playstation_pad_present() {
+                crate::game::prompts::ActiveDevice::PlayStation
+            } else {
+                crate::game::prompts::ActiveDevice::Xbox
+            }
+        };
+        let pad_active = pads.iter().flatten().any(|p| {
+            p.buttons != 0
+                || p.left_trigger > 0.1
+                || p.right_trigger > 0.1
+                || p.left_x.abs() > 0.25
+                || p.left_y.abs() > 0.25
+                || p.right_x.abs() > 0.25
+                || p.right_y.abs() > 0.25
+        });
+        let kbm_active = mapped
+            && (!keys.is_empty()
+                || typed.buttons != 0
+                || typed.left_trigger > 0.1
+                || typed.right_trigger > 0.1
+                || typed.left_x.abs() > 0.1
+                || typed.left_y.abs() > 0.1
+                || typed.right_x.abs() > 0.1
+                || typed.right_y.abs() > 0.1);
+        if any_pad != prev_pad {
+            crate::game::prompts::set_active_device(if any_pad {
+                pad_device()
+            } else {
+                crate::game::prompts::ActiveDevice::Kbm
+            });
+        } else if pad_active {
+            crate::game::prompts::set_active_device(pad_device());
+        } else if kbm_active {
+            crate::game::prompts::set_active_device(crate::game::prompts::ActiveDevice::Kbm);
+        }
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1090,9 +1092,6 @@ impl State {
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
             slot.sequence += 1;
-            if let Value::Pad(pad) = &value {
-                stats::changed(index, slot.sequence, now, pad);
-            }
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();
             }
@@ -1193,7 +1192,6 @@ extern "system" fn add_ref(_: *const c_void) -> u32 {
 }
 
 extern "system" fn timestamp(_: This) -> u64 {
-    stats::timestamp();
     now()
 }
 
@@ -1204,7 +1202,6 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1230,7 +1227,6 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "input: current reading"
     );
-    counted(&state, hub.index(device), found, true);
     let seen = found.and_then(|r| match r.value {
         Value::Pad(p) => Some((hub.index(r.device)?, p)),
         _ => None,
@@ -1238,20 +1234,6 @@ extern "system" fn current_reading(
     let result = hand(out, found);
     if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
     result
-}
-
-/// Counts what a reading call on `device` answers (`stats`).
-fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: bool) {
-    match found {
-        Some(r) if matches!(r.value, Value::Pad(_)) => {
-            // SAFETY: our readings name one of the hub's devices.
-            let index = unsafe { (*r.device).index };
-            let newest = state.slots[index].sequence;
-            stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
-        }
-        Some(_) => {}
-        None => stats::failed(device, false),
-    }
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1269,12 +1251,6 @@ fn relative(
     let hub = hub(this);
     // SAFETY: a reading we handed out and the title still holds.
     let reference = unsafe { &*reference };
-    let call = if forward {
-        stats::Call::Next
-    } else {
-        stats::Call::Previous
-    };
-    stats::call(call, hub.index(reference.device));
     // shortcut: with no device given only the reference's device is walked,
     // not every device's readings in time order; the title walks
     // only keyboard readings (one device) and the current pad's previous one.
@@ -1290,7 +1266,6 @@ fn relative(
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
-        stats::failed(Some(index), true);
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -1306,7 +1281,6 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
-    counted(&state, Some(index), found, false);
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -1335,14 +1309,12 @@ extern "system" fn temporal_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Temporal, hub.index(device));
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
     let state = hub.state();
     let history = &state.slots[index].history;
     let found = history.iter().rev().find(|r| r.timestamp <= time);
-    counted(&state, Some(index), found, false);
     hand(out, found)
 }
 
@@ -1575,10 +1547,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
-    let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
     device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
-    stats::rumble(asked.elapsed());
 }
 
 const RUMBLE_SET: u64 = 1 << 32;
@@ -1724,7 +1694,7 @@ pub(crate) fn module() -> HleModule {
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -1760,10 +1730,8 @@ mod host {
                 continue;
             }
             let mut state = XINPUT_STATE::default();
-            let asked = Instant::now();
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
-            stats::get_state(asked.elapsed(), false);
             connected.store(found, Ordering::Relaxed);
         }
     }
@@ -1842,10 +1810,8 @@ mod host {
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
                 // SAFETY: room for the state.
                 let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
                 if !failed {
                     ps_slot(slot, u64::MAX);
                     let down = u32::from(state.Gamepad.wButtons)
@@ -1886,10 +1852,8 @@ mod host {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
                 };
-                let asked = Instant::now();
                 // SAFETY: a valid vibration; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &speeds) };
-                stats::set_state(asked.elapsed());
             })
         }
     }

@@ -65,9 +65,6 @@ impl Drop for MappedBuffer {
 pub(crate) struct Readback {
     pub(crate) start: usize,
     pub(crate) len: usize,
-    /// In the coherent heap (else the write-combined heap).
-    #[cfg(feature = "diagnostics")]
-    coherent: bool,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
     /// Read-back buffers with the submission that last used each.
@@ -84,19 +81,8 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
-    #[cfg(feature = "diagnostics")]
-    landings: AtomicU64,
-    /// Read locks by what they found ([`Found`]).
-    #[cfg(feature = "diagnostics")]
-    reads: [AtomicU64; FOUND],
-    /// CPU writes found at a lock's close.
-    #[cfg(feature = "diagnostics")]
-    cpu_writes: AtomicU64,
 }
 
-/// What a read lock found.
-#[cfg(feature = "diagnostics")]
-const FOUND: usize = 4;
 
 impl Readback {
     fn lock_alive(&self) -> std::sync::MutexGuard<'_, bool> {
@@ -188,11 +174,11 @@ enum Compared {
     /// Sample differed from `self.hash` (or `self.hash` was `None`) at an
     /// uncontested even `seq`.
     Different {
-        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        #[allow(dead_code)]
         now: [u8; 32],
-        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        #[allow(dead_code)]
         seq: u64,
-        #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+        #[allow(dead_code)]
         had_hash: bool,
     },
 }
@@ -265,8 +251,6 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     let rb = Arc::new(Readback {
         start,
         len,
-        #[cfg(feature = "diagnostics")]
-        coherent,
         alive: Mutex::new(true),
         buffers: Mutex::default(),
         in_air: Mutex::default(),
@@ -274,12 +258,6 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
-        #[cfg(feature = "diagnostics")]
-        landings: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        reads: [const { AtomicU64::new(0) }; FOUND],
-        #[cfg(feature = "diagnostics")]
-        cpu_writes: AtomicU64::new(0),
     });
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
@@ -528,8 +506,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         // A later lock close compares title memory with this whole-object baseline.
         rb.finish_land(title_hash(rb));
         rb.landed_sent.store(back.frame + 1, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
         add(LANDED_BYTES, c.bytes());
     }
@@ -581,11 +557,6 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
             0
         }
     };
-    #[cfg(feature = "diagnostics")]
-    {
-        rb.reads[found].fetch_add(1, Relaxed);
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = found;
 }
 
@@ -607,8 +578,6 @@ pub(crate) fn closing(rb: &Readback) {
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);
-    #[cfg(feature = "diagnostics")]
-    rb.cpu_writes.fetch_add(1, Relaxed);
     if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         add(CPU_WRITES_IN_AIR, 1);
     }
@@ -619,124 +588,3 @@ pub(crate) fn closing(rb: &Readback) {
 
 // ----- The report -----
 
-/// The frame lines (diagnostics; `super::report`).
-#[cfg(feature = "diagnostics")]
-pub(super) fn report(frames: f64) {
-    static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
-    let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
-    let d: [u64; N] = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let d = std::array::from_fn(|i| ever[i] - last[i]);
-        *last = ever;
-        d
-    };
-    let per = |i: usize| d[i] as f64 / frames;
-    let mb = |i: usize| d[i] as f64 / 1e6 / frames;
-    // Now, by heap and size: objects, and since their making copies sent,
-    // landed, read locks by what they found, CPU writes found.
-    #[derive(Default)]
-    struct Group {
-        n: u64,
-        sent: u64,
-        landed: u64,
-        reads: [u64; FOUND],
-        cpu: u64,
-    }
-    let mut groups: BTreeMap<(bool, usize), Group> = BTreeMap::new();
-    let mut now = [(0u64, 0u64); 2];
-    for rb in objects().values() {
-        let g = groups.entry((rb.coherent, rb.len)).or_default();
-        g.n += 1;
-        g.sent += rb.sent.load(Relaxed);
-        g.landed += rb.landings.load(Relaxed);
-        for (i, r) in rb.reads.iter().enumerate() {
-            g.reads[i] += r.load(Relaxed);
-        }
-        g.cpu += rb.cpu_writes.load(Relaxed);
-        let h = &mut now[usize::from(rb.coherent)];
-        h.0 += 1;
-        h.1 += rb.len as u64;
-    }
-    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
-    tracing::debug!(
-        "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
-         write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
-         heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
-         {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
-         buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
-         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
-        now[1].0,
-        now[1].1 as f64 / 1e6,
-        now[0].0,
-        now[0].1 as f64 / 1e6,
-        ever[MADE + 1],
-        ever[MADE],
-        ever[MADE_BYTES + 1] as f64 / 1e6,
-        ever[MADE_BYTES] as f64 / 1e6,
-        ever[RELEASED],
-        ever[OVER],
-        per(WRITER_SUBMISSIONS),
-        per(COPIES),
-        mb(COPY_BYTES),
-        per(NO_BUFFER),
-        per(NO_LIST),
-        per(BUFFERS),
-        mb(BUFFER_BYTES),
-        per(LANDED),
-        mb(LANDED_BYTES),
-        if landed > 0 { d[LATENCY_FRAMES] as f64 / landed as f64 } else { 0.0 },
-        ever[LATENCY_MOST],
-        per(GONE),
-        per(NOT_MAPPED),
-    );
-    tracing::debug!(
-        "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \
-         handed back) {:.2}, a newer copy in the air (the last landed handed back, its copy sent up to 1 frame before \
-         {:.2}, 2 {:.2}, 3 or more {:.2}), a copy in the air and none landed {:.2}, no copy ever sent (the GPU never \
-         wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
-         layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
-         air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
-         start {} read locks, {} with a copy in the air, {} CPU writes found",
-        per(READ_CURRENT)
-            + per(READ_IN_AIR)
-            + per(READ_IN_AIR + 1)
-            + per(READ_IN_AIR + 2)
-            + per(READ_NOTHING)
-            + per(READ_NEVER),
-        per(READ_CURRENT),
-        per(READ_IN_AIR),
-        per(READ_IN_AIR + 1),
-        per(READ_IN_AIR + 2),
-        per(READ_NOTHING),
-        per(READ_NEVER),
-        per(WRITE_LOCKS),
-        ever[WRITE_LOCKS],
-        per(CLOSES),
-        per(CLOSE_UNCHANGED),
-        per(CPU_WRITES),
-        mb(CPU_WRITE_BYTES),
-        per(CPU_WRITES_IN_AIR),
-        per(CPU_WRITES_NO_COPY),
-        per(CLOSE_NOT_JUDGED),
-        (READ_CURRENT..=READ_NEVER).map(|i| ever[i]).sum::<u64>(),
-        (READ_IN_AIR..=READ_NOTHING).map(|i| ever[i]).sum::<u64>(),
-        ever[CPU_WRITES],
-    );
-    for ((coherent, len), g) in &groups {
-        tracing::debug!(
-            "  readback objects of {len} B in the {} heap: {} now; since their making copies sent {}, landed {}; read \
-             locks {} (every copy landed {}, a newer copy in the air {}, a copy in the air and none landed {}, never \
-             written {}); CPU writes found at a lock's close {}",
-            if *coherent { "coherent" } else { "write-combined" },
-            g.n,
-            g.sent,
-            g.landed,
-            g.reads.iter().sum::<u64>(),
-            g.reads[0],
-            g.reads[1],
-            g.reads[2],
-            g.reads[3],
-            g.cpu,
-        );
-    }
-}

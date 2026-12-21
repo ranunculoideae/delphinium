@@ -155,8 +155,6 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     waiters.push((value, event as usize));
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::fence_asked(event as usize);
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -168,8 +166,6 @@ pub(crate) fn set(this: This, value: u64) {
         let reached = wanted <= value;
         if reached {
             set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
         }
         !reached
     });

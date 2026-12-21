@@ -51,7 +51,7 @@ float4 table_cbv(uint e, uint row)
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWTexture2D<uint> heap_rwtex2d_uint(uint i) { RWTexture2D<uint> r = ResourceDescriptorHeap[i]; return r; }
 // The host top levels of structure views 0 and 1 (17829ac71aab4e8d.compute.views: table slot 1
 // +0x60, site 1; table slot 1 +0x20, site 2).
 RaytracingAccelerationStructure scene0 : register(t248, space1);
@@ -474,7 +474,8 @@ void comp_main()
                         {
                             uint rq1_count = 0u;
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
-                            RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
+                            precise float3 rq1_shifted = mad(rq1_direction, _1082, rq1_origin);
+                            RayDesc rq1_ray = { rq1_shifted, 0.0f, rq1_direction, _1167 - _1082 };
                             rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq1_ray);
                             while (rq1.Proceed())
                             {
@@ -498,7 +499,7 @@ void comp_main()
                                 // (its t range and its cull flag with the instance's flags); at
                                 // exactly t min or t max the two may differ, for
                                 // opaque triangles as well.
-                                float _3666 = rq1.CandidateTriangleRayT();
+                                float _3666 = _1082 + rq1.CandidateTriangleRayT();
                                 uint _3727 = rq1.CandidateInstanceContributionToHitGroupIndex(); // instance +52
                                 uint _3830 = rq1.CandidateGeometryIndex(); // triangle +48 >> 8
                                 bool _3669 = true;
@@ -673,7 +674,8 @@ void comp_main()
                                 {
                                     uint rq2_count = 0u;
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-                                    RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
+                                    precise float3 rq2_shifted = mad(rq2_direction, _1153, rq2_origin);
+                                    RayDesc rq2_ray = { rq2_shifted, 0.0f, rq2_direction, _4636 - _1153 };
                                     rq2.TraceRayInline(scene1, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                     while (rq2.Proceed())
                                     {
@@ -689,7 +691,7 @@ void comp_main()
                                         // triangle v32, instance s81 with its node offset s[12:13]; its reads
                                         // instance +52 (0x2534), +60 (0x256C, a base), triangle +48 >> 8
                                         // (0x259C), instance +48 (0x2634), as at site 1.
-                                        float _7147 = rq2.CandidateTriangleRayT();
+                                        float _7147 = _1153 + rq2.CandidateTriangleRayT();
                                         uint _7207 = rq2.CandidateInstanceContributionToHitGroupIndex(); // instance +52
                                         uint _7309 = rq2.CandidateGeometryIndex(); // triangle +48 >> 8
                                         bool _7150 = true;
@@ -743,7 +745,7 @@ void comp_main()
                                         }
                                     }
                                     rq2_hit = rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                    rq2_t = rq2.CommittedRayT();
+                                    rq2_t = _1153 + rq2.CommittedRayT();
                                 }
                                 _7816 = rq2_hit ? asuint(rq2_t) : _4637;
                                 _7817 = rq2_hit ? 1u : 0u;
@@ -1285,7 +1287,7 @@ void comp_main()
                 uint _8928 = min((((_89 + 320u) >> 5u) << 2u), 2147483584u);
                 uint _8938 = uint(_8924);
                 uint _8944 = (((15u < _8938) ? 15u : _8938) << 8u) | uint(mad(255.0f, sqrt(asfloat(_8918)), 0.5f));
-                heap_rwtex2d(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_388, _394)] = asfloat(_8944).xxxx;
+                heap_rwtex2d_uint(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_388, _394)] = _8944;
                 uint _8953 = min(asuint(asfloat(_39.Load<uint>((_303 >> 2u) * 4 + 0))), NULL_SLOT);
                 uint _8956 = 2u | _240;
                 uint _8957 = 3u | _240;
@@ -1642,7 +1644,7 @@ void comp_main()
                 uint _9792 = uint(_9783);
                 uint _9798 = (((15u < _9792) ? 15u : _9792) << 8u) | uint(mad(255.0f, sqrt(asfloat(_9779)), 0.5f));
                 uint _9799 = 1u | _388;
-                heap_rwtex2d(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_9799, _394)] = asfloat(_9798).xxxx;
+                heap_rwtex2d_uint(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_9799, _394)] = _9798;
                 uint _9808 = min(asuint(asfloat(_39.Load<uint>((_303 >> 2u) * 4 + 0))), NULL_SLOT);
                 uint _9811 = 2u | _242;
                 uint _9812 = 3u | _242;
@@ -1985,7 +1987,7 @@ void comp_main()
                 uint _10640 = 1u | _394;
                 uint _10641 = uint(_10631);
                 uint _10644 = (15u < _10641) ? 15u : _10641;
-                heap_rwtex2d(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_388, _10640)] = asfloat((_10644 << 8u) | uint(mad(255.0f, sqrt(asfloat(_10627)), 0.5f))).xxxx;
+                heap_rwtex2d_uint(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_388, _10640)] = (_10644 << 8u) | uint(mad(255.0f, sqrt(asfloat(_10627)), 0.5f));
                 uint _10656 = min(asuint(asfloat(_39.Load<uint>((_303 >> 2u) * 4 + 0))), NULL_SLOT);
                 float4 _10659 = heap_tex2d(_10656).Load(int3(uint2(_8956, _9811), 0u));
                 float _10661 = _10659.x;
@@ -2319,7 +2321,7 @@ void comp_main()
                 }
                 precise float _11472 = 0.5f + asfloat(_11467);
                 uint _11481 = uint(_11472);
-                heap_rwtex2d(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_9799, _10640)] = asfloat((((15u < _11481) ? 15u : _11481) << 8u) | uint(mad(255.0f, sqrt(asfloat(_11468)), 0.5f))).xxxx;
+                heap_rwtex2d_uint(min(asuint(asfloat(_39.Load<uint>((_8928 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_9799, _10640)] = (((15u < _11481) ? 15u : _11481) << 8u) | uint(mad(255.0f, sqrt(asfloat(_11468)), 0.5f));
             }
         }
     }

@@ -235,7 +235,9 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         }
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
-        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::Console if !menu::console_fixed() => {
+            Some((d3d12x::console::Console::ALL.len(), menu::chosen_console_in(s).index()))
+        }
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         _ => None,
     }
@@ -269,8 +271,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
         Item::Console => {
-            if (to == 1) != menu::series_s(s) {
-                menu::switch_console(s);
+            if let Some(&to) = d3d12x::console::Console::ALL.get(to)
+                && to != menu::chosen_console_in(s)
+            {
+                menu::set_console(s, to);
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
@@ -417,8 +421,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 s.menu.note = Some("Fixed by --console on the command line: the menu's choice is not used.".to_owned());
             }
             Some(Item::Console) => {
-                if act & RESET == 0 || menu::series_s(s) {
-                    menu::switch_console(s);
+                let all = d3d12x::console::Console::ALL;
+                let now = menu::chosen_console_in(s).index();
+                let to = if act & RESET != 0 {
+                    d3d12x::console::Console::SeriesX
+                } else {
+                    all[if back { (now + all.len() - 1) % all.len() } else { (now + 1) % all.len() }]
+                };
+                if to != menu::chosen_console_in(s) {
+                    menu::set_console(s, to);
                 }
             }
             Some(Item::KeyboardDriving) => {
@@ -518,17 +529,16 @@ fn heap_name(mb: Option<u32>) -> String {
     }
 }
 
-fn console_name(series_s: bool) -> &'static str {
-    if series_s { "Xbox Series S" } else { "Xbox Series X" }
-}
-
 fn view(s: &State) -> View {
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
     let style_words = ["new".to_owned(), "classic".to_owned()];
-    let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
+    let console_words: Vec<String> = d3d12x::console::Console::ALL
+        .iter()
+        .map(|c| c.name().to_owned())
+        .collect();
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
@@ -633,14 +643,14 @@ fn view(s: &State) -> View {
                     pending: false,
                 },
                 Item::Console => {
-                    let chosen = menu::series_s(s);
-                    let running = d3d12x::console::current() == d3d12x::console::Console::SeriesS;
+                    let chosen = menu::chosen_console_in(s);
+                    let running = d3d12x::console::current();
                     let pending = !menu::console_fixed() && chosen != running;
                     pending_any |= pending;
                     Line::Row {
                         label: "Console".to_owned(),
-                        value: console_words[usize::from(chosen)].clone(),
-                        values: console_words.to_vec(),
+                        value: chosen.name().to_owned(),
+                        values: console_words.clone(),
                         control: Control::Choice,
                         dim: menu::console_fixed(),
                         pending,
@@ -771,17 +781,20 @@ fn view(s: &State) -> View {
             Vec::new(),
         ),
         Some(Item::Console) => {
-            let chosen = menu::series_s(s);
-            let running = d3d12x::console::current() == d3d12x::console::Console::SeriesS;
+            let chosen = menu::chosen_console_in(s);
+            let running = d3d12x::console::current();
             let mut notes = vec!["Takes effect at the next start.".to_owned()];
             if menu::console_fixed() {
                 notes.push("Fixed by --console on the command line: the menu's choice is not used.".to_owned());
             }
-            notes.push(format!("\t{}", format!("This run: {}.", console_name(running))));
+            notes.push(format!("\t{}", format!("This run: {}.", running.name())));
             (
                 "Console".to_owned(),
-                "The console the title sees (its device type and memory): it picks its settings by it. Taken at the next start; --console on the command line goes first.".to_owned(),
-                vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
+                "The console profile to run as (Series X, Series S, PS5, or PS5 Pro with ray-traced shadows and upgraded RTGI/BVH). Taken at the next start; --console on the command line goes first.".to_owned(),
+                d3d12x::console::Console::ALL
+                    .iter()
+                    .map(|&c| (c.name().to_owned(), c == chosen))
+                    .collect(),
                 notes,
             )
         }

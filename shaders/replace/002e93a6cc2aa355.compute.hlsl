@@ -100,12 +100,12 @@ void comp_main()
         float _288 = asfloat(heap_srv_raw(_171).Load<uint>(shifted(_171, (min(_215, 2147483584u) >> 2u) * 4 + 0)));
         float _294 = asfloat(heap_srv_raw(_171).Load<uint>(shifted(_171, (min((_215 + 4u), 2147483584u) >> 2u) * 4 + 0)));
         float _300 = asfloat(heap_srv_raw(_171).Load<uint>(shifted(_171, (min((_215 + 8u), 2147483584u) >> 2u) * 4 + 0)));
-        float4 _301 = heap_rwtex2d_float(min(asuint(asfloat(_54.Load<uint>((_176 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)].xxxx;
-        uint _306 = WaveReadLaneFirst(asuint(_301.x));
+        uint _301 = heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_176 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)];
+        uint _306 = WaveReadLaneFirst(_301);
         uint _312 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_119 >> 2u) * 4 + 0))), 12u)).y)));
         uint _314 = (((_106 << 1u) & 2u) | (1u & _103)) + (2147483646u & _186);
         uint _316 = ((_306 & 2u) == 0u) ? _312 : 0u;
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_176 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = 0.0f.xxxx;
+        heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_176 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = 0u;
         uint _333 = min((((_112 + 4384u) >> 5u) << 2u), 2147483584u);
         uint _343 = 63u & _196;
         uint _347 = _314 << 1u;
@@ -3450,10 +3450,9 @@ void comp_main()
         bool _15428 = _15426 != 0u;
         uint _15434 = min(asuint(asfloat(_54.Load<uint>((_176 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _15444 = min(asuint(asfloat(_54.Load<uint>((_165 >> 2u) * 4 + 0))), NULL_SLOT);
-        heap_rwtex2d_float(_15434)[uint2(_270, _271)] = asfloat(_15428 ? 2u : 0u).x;
         uint _15460 = (asuint(asfloat(heap_srv_raw(_15444).Load<uint>(shifted(_15444, (min((_215 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
         bool _15465 = ((_15376 >> 21u) & 1u) != 0u;
-        heap_rwtex2d_float(_15434)[uint2(_270, _271)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_15434)[uint2(_270, _271)].xxxx.x)) | (_306 & 16u)).x;
+        heap_rwtex2d_uint(_15434)[uint2(_270, _271)] = (_15428 ? 2u : 0u) | (_306 & 16u);
         uint _15469 = _15428 ? 0u : 1065353216u;
         uint _15472 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _15476 = WaveGetLaneIndex() & 4294967292u;
@@ -4299,7 +4298,7 @@ void comp_main()
         float _17606 = asfloat(_17605);
         float _17607 = min(_17606, 0.0f);
         uint _17616 = uint(((_17605 & 2147483647u) > 2139095040u) ? min(_17607, 64.0f) : max(_17607, min(max(_17606, 0.0f), 64.0f)));
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_17616).xxxx;
+        heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 512u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = _17616;
         if (0u == ((_106 << 2u) + _103))
         {
             uint _17633 = min((((_108 + 384u) >> 5u) << 2u), 2147483584u);
@@ -4311,7 +4310,8 @@ void comp_main()
             uint _17657;
             if (_17638)
             {
-                _17657 = asuint(heap_rwbuf_float(min(asuint(asfloat(_54.Load<uint>((_17633 >> 2u) * 4 + 0))), NULL_SLOT))[min(3u, 134217727u)].xxxx.x);
+                uint _thSlot = min(asuint(asfloat(_54.Load<uint>((_17633 >> 2u) * 4 + 0))), NULL_SLOT);
+                _17657 = heap_uav_raw(_thSlot).Load<uint>(shifted(_thSlot, 12u));
             }
             else
             {
@@ -4426,7 +4426,7 @@ void comp_main()
                             heap_uav_raw(_17780).Store<uint>(shifted(_17780, (_17796 + 1u) * 4 + 0), _17666);
                             heap_uav_raw(_17780).Store<uint>(shifted(_17780, (_17796 + 2u) * 4 + 0), 0u);
                             uint _17807 = min(asuint(asfloat(_54.Load<uint>((_176 >> 2u) * 4 + 0))), NULL_SLOT);
-                            heap_rwtex2d_float(_17807)[uint2(_270, _271)] = asfloat(WaveReadLaneFirst(asuint(heap_rwtex2d_float(_17807)[uint2(_270, _271)].xxxx.x)) | 1u).x;
+                            heap_rwtex2d_uint(_17807)[uint2(_270, _271)] = WaveReadLaneFirst(heap_rwtex2d_uint(_17807)[uint2(_270, _271)]) | 1u;
                         }
                     }
                     _18923 = _17718;
@@ -4437,9 +4437,9 @@ void comp_main()
             uint _17859 = 256u + _17819;
             uint _17861 = _17858 ? _17859 : _17485;
             _79[512u] = _17861;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_17861).xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_17858 ? _17859 : _17483).xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_240).xxxx;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = _17861;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = _17858 ? _17859 : _17483;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = _240;
         }
         float _17872 = float(_17485);
         uint _17877 = min((((_108 + 576u) >> 5u) << 2u), 2147483584u);
@@ -4463,9 +4463,9 @@ void comp_main()
             uint _17948 = (_17912 <= WaveReadLaneFirst(_17940 ? (_17939 - _17912) : _17939)) ? (_17942 + 1u) : _17942;
             uint _17951 = (_17948 << 3u) + _196;
             uint _17954 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_17948 * _17912))) + _347;
-            float _17955 = asfloat((((3u < _17890) ? 3u : _17890) << 6u) | uint(mad(63.0f, sqrt((_17872 == 0.0f) ? 0.0f : _17880), 0.5f)));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955.xxxx;
+            uint _17955 = (((3u < _17890) ? 3u : _17890) << 6u) | uint(mad(63.0f, sqrt((_17872 == 0.0f) ? 0.0f : _17880), 0.5f));
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_17954, _17951)] = _17955;
         }
         float _17976 = float(_17487);
         precise float _17978 = 0.0039215688593685626983642578125f * _17976;
@@ -4485,9 +4485,9 @@ void comp_main()
             uint _18037 = (_18000 <= WaveReadLaneFirst(_18029 ? (_18028 - _18000) : _18028)) ? (_18031 + 1u) : _18031;
             uint _18040 = (_18037 << 3u) + _196;
             uint _18043 = (((4u & (~(_134 << 2u))) + 4u) * (_17895 - (_18037 * _18000))) + (1u | _347);
-            float _18044 = asfloat((((3u < _17983) ? 3u : _17983) << 6u) | uint(mad(63.0f, sqrt((_17976 == 0.0f) ? 0.0f : _17978), 0.5f)));
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044.xxxx;
+            uint _18044 = (((3u < _17983) ? 3u : _17983) << 6u) | uint(mad(63.0f, sqrt((_17976 == 0.0f) ? 0.0f : _17978), 0.5f));
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_17877 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044;
+            heap_rwtex2d_uint(min(asuint(asfloat(_54.Load<uint>((_17887 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_18043, _18040)] = _18044;
         }
     }
 }

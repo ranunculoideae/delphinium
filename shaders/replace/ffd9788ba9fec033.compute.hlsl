@@ -176,9 +176,7 @@ uint spvPackHalf2x16(float2 value)
 }
 
 #include "shadow_alpha_test.hlsli"
-#define SHADOW_NEAR_REBASE
 #include "shadow_near.hlsli"
-#undef SHADOW_NEAR_REBASE
 
 // A quad permutation with FI set sees the register an inactive lane
 // last wrote. Never issue WaveReadLaneAt with an inactive source.
@@ -3014,7 +3012,7 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_3967) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                    float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                     rq.TraceRayInline(scene1, _11333, 0xA0u, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -3026,7 +3024,7 @@ void comp_main()
                                                         }
                                                         rq_count = rq_count + 1u;
                                                         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
@@ -3036,7 +3034,7 @@ void comp_main()
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
-                                                        rq_t = rq.CommittedRayT();
+                                                        rq_t = rq_bias + rq.CommittedRayT();
                                                         rq_bary = rq.CommittedTriangleBarycentrics();
                                                         rq_front = rq.CommittedTriangleFrontFace();
                                                         rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -4754,7 +4752,7 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_16444) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                            float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                             rq.TraceRayInline(scene1, _23696, 0xA0u, rq_ray);
                                                             while (rq.Proceed())
                                                             {
@@ -4766,7 +4764,7 @@ void comp_main()
                                                                 }
                                                                 rq_count = rq_count + 1u;
                                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
                                                                     rq.CommitNonOpaqueTriangleHit();
@@ -4776,7 +4774,7 @@ void comp_main()
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
-                                                                rq_t = rq.CommittedRayT();
+                                                                rq_t = rq_bias + rq.CommittedRayT();
                                                                 rq_bary = rq.CommittedTriangleBarycentrics();
                                                                 rq_front = rq.CommittedTriangleFrontFace();
                                                                 rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -8040,7 +8038,7 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_31093) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                                float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                                 rq.TraceRayInline(scene1, _38452, 0xA0u, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -8052,7 +8050,7 @@ void comp_main()
                                                                     }
                                                                     rq_count = rq_count + 1u;
                                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
@@ -8062,7 +8060,7 @@ void comp_main()
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
-                                                                    rq_t = rq.CommittedRayT();
+                                                                    rq_t = rq_bias + rq.CommittedRayT();
                                                                     rq_bary = rq.CommittedTriangleBarycentrics();
                                                                     rq_front = rq.CommittedTriangleFrontFace();
                                                                     rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -9909,7 +9907,7 @@ void comp_main()
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_43598) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
                                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                                        float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                                         rq.TraceRayInline(scene1, _50775, 0xA0u, rq_ray);
                                                                         while (rq.Proceed())
                                                                         {
@@ -9921,7 +9919,7 @@ void comp_main()
                                                                             }
                                                                             rq_count = rq_count + 1u;
                                                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                             {
                                                                                 rq.CommitNonOpaqueTriangleHit();
@@ -9931,7 +9929,7 @@ void comp_main()
                                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
-                                                                            rq_t = rq.CommittedRayT();
+                                                                            rq_t = rq_bias + rq.CommittedRayT();
                                                                             rq_bary = rq.CommittedTriangleBarycentrics();
                                                                             rq_front = rq.CommittedTriangleFrontFace();
                                                                             rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -14305,7 +14303,7 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_60800) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                    float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                     rq.TraceRayInline(scene1, _68108, 0xA0u, rq_ray);
                                                     while (rq.Proceed())
                                                     {
@@ -14317,7 +14315,7 @@ void comp_main()
                                                         }
                                                         rq_count = rq_count + 1u;
                                                         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
@@ -14327,7 +14325,7 @@ void comp_main()
                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                     {
                                                         rq_hit = true;
-                                                        rq_t = rq.CommittedRayT();
+                                                        rq_t = rq_bias + rq.CommittedRayT();
                                                         rq_bary = rq.CommittedTriangleBarycentrics();
                                                         rq_front = rq.CommittedTriangleFrontFace();
                                                         rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -15995,7 +15993,7 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_73195) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                            float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                             rq.TraceRayInline(scene1, _80445, 0xA0u, rq_ray);
                                                             while (rq.Proceed())
                                                             {
@@ -16007,7 +16005,7 @@ void comp_main()
                                                                 }
                                                                 rq_count = rq_count + 1u;
                                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
                                                                     rq.CommitNonOpaqueTriangleHit();
@@ -16017,7 +16015,7 @@ void comp_main()
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
-                                                                rq_t = rq.CommittedRayT();
+                                                                rq_t = rq_bias + rq.CommittedRayT();
                                                                 rq_bary = rq.CommittedTriangleBarycentrics();
                                                                 rq_front = rq.CommittedTriangleFrontFace();
                                                                 rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -19224,7 +19222,7 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_87817) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                                float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                                 rq.TraceRayInline(scene1, _95131, 0xA0u, rq_ray);
                                                                 while (rq.Proceed())
                                                                 {
@@ -19236,7 +19234,7 @@ void comp_main()
                                                                     }
                                                                     rq_count = rq_count + 1u;
                                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
@@ -19246,7 +19244,7 @@ void comp_main()
                                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                 {
                                                                     rq_hit = true;
-                                                                    rq_t = rq.CommittedRayT();
+                                                                    rq_t = rq_bias + rq.CommittedRayT();
                                                                     rq_bary = rq.CommittedTriangleBarycentrics();
                                                                     rq_front = rq.CommittedTriangleFrontFace();
                                                                     rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -21043,7 +21041,7 @@ void comp_main()
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_100229) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
                                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                                        float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                                         rq.TraceRayInline(scene1, _107364, 0xA0u, rq_ray);
                                                                         while (rq.Proceed())
                                                                         {
@@ -21055,7 +21053,7 @@ void comp_main()
                                                                             }
                                                                             rq_count = rq_count + 1u;
                                                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                             {
                                                                                 rq.CommitNonOpaqueTriangleHit();
@@ -21065,7 +21063,7 @@ void comp_main()
                                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                         {
                                                                             rq_hit = true;
-                                                                            rq_t = rq.CommittedRayT();
+                                                                            rq_t = rq_bias + rq.CommittedRayT();
                                                                             rq_bary = rq.CommittedTriangleBarycentrics();
                                                                             rq_front = rq.CommittedTriangleFrontFace();
                                                                             rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -25173,7 +25171,7 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !isnan(_117287) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                 rq.TraceRayInline(scene1, _124585, 0xA0u, rq_ray);
                                                 while (rq.Proceed())
                                                 {
@@ -25185,7 +25183,7 @@ void comp_main()
                                                     }
                                                     rq_count = rq_count + 1u;
                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
@@ -25195,7 +25193,7 @@ void comp_main()
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq_hit = true;
-                                                    rq_t = rq.CommittedRayT();
+                                                    rq_t = rq_bias + rq.CommittedRayT();
                                                     rq_bary = rq.CommittedTriangleBarycentrics();
                                                     rq_front = rq.CommittedTriangleFrontFace();
                                                     rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -26828,7 +26826,7 @@ void comp_main()
                                                     if ((rq_tmin < rq_tmax) && !isnan(_129671) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
                                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                        RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                        float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                         rq.TraceRayInline(scene1, _136894, 0xA0u, rq_ray);
                                                         while (rq.Proceed())
                                                         {
@@ -26840,7 +26838,7 @@ void comp_main()
                                                             }
                                                             rq_count = rq_count + 1u;
                                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                             {
                                                                 rq.CommitNonOpaqueTriangleHit();
@@ -26850,7 +26848,7 @@ void comp_main()
                                                         if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                         {
                                                             rq_hit = true;
-                                                            rq_t = rq.CommittedRayT();
+                                                            rq_t = rq_bias + rq.CommittedRayT();
                                                             rq_bary = rq.CommittedTriangleBarycentrics();
                                                             rq_front = rq.CommittedTriangleFrontFace();
                                                             rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -29944,7 +29942,7 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_144236) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                            RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                            float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                             rq.TraceRayInline(scene1, _151330, 0xA0u, rq_ray);
                                                             while (rq.Proceed())
                                                             {
@@ -29956,7 +29954,7 @@ void comp_main()
                                                                 }
                                                                 rq_count = rq_count + 1u;
                                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                 {
                                                                     rq.CommitNonOpaqueTriangleHit();
@@ -29966,7 +29964,7 @@ void comp_main()
                                                             if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                             {
                                                                 rq_hit = true;
-                                                                rq_t = rq.CommittedRayT();
+                                                                rq_t = rq_bias + rq.CommittedRayT();
                                                                 rq_bary = rq.CommittedTriangleBarycentrics();
                                                                 rq_front = rq.CommittedTriangleFrontFace();
                                                                 rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();
@@ -31691,7 +31689,7 @@ void comp_main()
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_156412) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
                                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                    RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
+                                                                    float rq_bias = max(rq_tmin, 0.0f); precise float3 rq_shifted = mad(rq_direction, rq_bias, rq_origin); RayDesc rq_ray = { rq_shifted, 0.0f, rq_direction, rq_tmax - rq_bias };
                                                                     rq.TraceRayInline(scene1, _163384, 0xA0u, rq_ray);
                                                                     while (rq.Proceed())
                                                                     {
@@ -31703,7 +31701,7 @@ void comp_main()
                                                                         }
                                                                         rq_count = rq_count + 1u;
                                                                         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-                                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq.CandidateTriangleRayT(),
+                                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && shadow_alpha_commits(casters, rq_bias + rq.CandidateTriangleRayT(),
                                                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq_origin, rq_direction, _68))
                                                                         {
                                                                             rq.CommitNonOpaqueTriangleHit();
@@ -31713,7 +31711,7 @@ void comp_main()
                                                                     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                                     {
                                                                         rq_hit = true;
-                                                                        rq_t = rq.CommittedRayT();
+                                                                        rq_t = rq_bias + rq.CommittedRayT();
                                                                         rq_bary = rq.CommittedTriangleBarycentrics();
                                                                         rq_front = rq.CommittedTriangleFrontFace();
                                                                         rt_contribution = rq.CommittedInstanceContributionToHitGroupIndex();

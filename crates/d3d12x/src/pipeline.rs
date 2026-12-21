@@ -113,7 +113,7 @@ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn kept() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -229,22 +229,6 @@ impl Shader {
                 }
                 if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
-                    #[cfg(feature = "diagnostics")]
-                    if let [made, left] = t.host.lds_meetings
-                        && made + left > 0
-                    {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
-                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
-                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
-                        tracing::debug!(
-                            hash = %self.hash,
-                            made,
-                            left,
-                            "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
-                             since they met"
-                        );
-                    }
                     let bytes = t.stash_dxil() as u64;
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -271,26 +255,6 @@ impl Shader {
                         "killed lanes: leave at the kill in this program, which does not translate with them going on \
                          with their quad"
                     );
-                }
-                #[cfg(feature = "diagnostics")]
-                if done.is_ok() && self.stage == "pixel" {
-                    let kills = shaders::emit::live_quad_kills(&self.container);
-                    if kills > 0 {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        LIVE_QUADS[0].fetch_add(1, Relaxed);
-                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
-                        tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
-                    }
-                }
-                #[cfg(feature = "diagnostics")]
-                if done.is_ok() {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in shaders::emit::lane_reads(&self.container).into_iter().enumerate() {
-                        if n > 0 {
-                            LANE_READS[2 * k].fetch_add(1, Relaxed);
-                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
-                        }
-                    }
                 }
                 done.ok()
             },
@@ -329,8 +293,6 @@ impl Shader {
                             stores,
                             "quad mask variant: translated"
                         );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
                         t.stash_dxil();
                         Some(t)
                     }
@@ -679,47 +641,9 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
-/// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(feature = "diagnostics")]
-static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        let why = make::missing(&p.host);
-        if why.as_deref() == Some("being made") {
-            make::note_dropped(&p.host);
-        }
-        why
-    };
-    if let Some(why) = why {
-        note_why(why);
-    }
-}
 
-/// Count a dropped draw or dispatch by reason.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_why(why: String) {
-    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
-}
 
-/// The drops counted since the last call, most first (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn take_drops() -> Vec<(String, u64)> {
-    let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
-    // Frame reports only show the first 40 reasons. Keep ties ordered so
-    // a HashMap iteration order change cannot change which reasons appear.
-    drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    drops
-}
 
 /// The stage's container, if it has one.
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
@@ -1009,74 +933,12 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
-/// The diagnostics report's line of the pipeline blobs (`blobs::report`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn blobs_report() {
-    blobs::report();
-}
 
-/// Pixel programs translated (or taken from the cache) whose killed lanes go on with their
-/// quad, and their kills (`shaders::emit::live_quad_kills`).
-#[cfg(feature = "diagnostics")]
-static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Compute programs translated (or taken from the cache), not replaced, whose console waves run
-/// as two host waves that meet around their LDS accesses, with their meetings made and left out
-/// (`shaders::emit::HostShader::lds_meetings`).
-#[cfg(feature = "diagnostics")]
-static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The diagnostics report's line of [`LDS_MEETINGS`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn lds_meetings_report() {
-    use std::sync::atomic::Ordering::Relaxed;
-    tracing::debug!(
-        "compute programs whose console waves are two host waves meeting around their LDS accesses: {} \
-         translated since the start, {} meetings made in them and {} left out where no LDS write lies since \
-         they met (each named in a line \"console waves in two host waves\")",
-        LDS_MEETINGS[0].load(Relaxed),
-        LDS_MEETINGS[1].load(Relaxed),
-        LDS_MEETINGS[2].load(Relaxed)
-    );
-}
 
-/// Programs translated (or taken from the cache) that read other lanes as the console's lanes, and
-/// those instructions, by kind (`shaders::emit::lane_reads`): pixel reads within a quad,
-/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64.
-#[cfg(feature = "diagnostics")]
-static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// The diagnostics report's line of [`LANE_READS`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn lane_reads_report() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let n = |k: usize| LANE_READS[k].load(Relaxed);
-    tracing::debug!(
-        "cross-lane reads as the console's, translated since the start: pixel programs reading within their \
-         quads through quad operations (helper lanes included) {} ({} reads); compute programs sampling by \
-         gradients from their quads {} ({} samples); compute programs permuting within each half of a wave of \
-         64 {} ({} permutes)",
-        n(0),
-        n(1),
-        n(2),
-        n(3),
-        n(4),
-        n(5)
-    );
-}
 
-/// The diagnostics report's line of [`LIVE_QUADS`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn live_quads_report() {
-    use std::sync::atomic::Ordering::Relaxed;
-    tracing::debug!(
-        "pixel programs whose killed lanes go on with their quad (structure::live_quad_sources): {} \
-         translated since the start, {} kills in them (each named in a line \"killed lanes go on \
-         with their quad\")",
-        LIVE_QUADS[0].load(Relaxed),
-        LIVE_QUADS[1].load(Relaxed)
-    );
-}
 
 #[cfg(test)]
 mod stream_tests {

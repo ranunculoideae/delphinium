@@ -211,7 +211,7 @@ pub(crate) fn identity() -> [u8; 32] {
 }
 
 fn rt_profile() -> bool {
-    cfg!(feature = "diagnostics") || crate::host::prof::on()
+    false || crate::host::prof::on()
 }
 
 /// The folder's path and its files and those of its variant folders
@@ -1265,21 +1265,6 @@ pub fn counts() -> [u64; 3] {
     [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
 }
 
-/// The diagnostics report's line.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    let [replaced, refused, untranslated] = counts();
-    let without_translation = WITHOUT.load(Relaxed);
-    tracing::debug!(
-        replaced,
-        without_translation,
-        refused,
-        untranslated,
-        "shader replacements since the start: programs replaced, of which without a translation (an interface \
-         from the layout), files refused (when the folder was read or at the program's first use), files for \
-         programs that do not translate"
-    );
-}
 
 #[cfg(test)]
 mod tests {
@@ -1295,7 +1280,7 @@ mod tests {
         let slot_word = RootType::Other(shaders::emit::USER_VIEW_SLOT);
         let host_slot = RootType::Other(shaders::emit::USER_VIEW_HOST_SLOT);
         let at = RootType::Other(shaders::emit::USER_VIEW_AT);
-        let mut data = vec![
+        let data = vec![
             word(5, 1, RootType::Table, 0),
             word(8, 0, slot_word, 64),
             word(9, 1, slot_word, 0),

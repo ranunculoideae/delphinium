@@ -110,8 +110,6 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
-    #[cfg(feature = "diagnostics")]
-    crate::tls_watch::install();
 }
 
 /// What the vectored handler reports as it happens.
@@ -596,8 +594,6 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
                 let words: Vec<String> =
                     (0x180..0x1D0).step_by(8).map(|at| format!("{:#x}", unsafe { ((block + at) as *const u64).read() })).collect();
                 line(format!("  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}", words.join(" ")));
-                #[cfg(feature = "diagnostics")]
-                line(crate::tls_watch::at_assertion(block));
             }
         }
     }

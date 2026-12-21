@@ -9,8 +9,6 @@
 //! the host's answer the view has a texture of its own, copied into from
 //! the written one (`crate::texture::alias`).
 
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
@@ -91,16 +89,8 @@ pub(crate) enum N {
     Copies,
     /// Recorded refreshes suppressed at submission.
     Skipped,
-    /// Per frame: commands that write a texture and read it through a cast
-    /// view.
-    #[cfg(feature = "diagnostics")]
-    Both,
     /// Views refused as of another family (`crate::descriptor::host` `fits`).
     OtherFamily,
-    /// Same-family views given the texture's own format, past the first
-    /// 16 pairs.
-    #[cfg(feature = "diagnostics")]
-    SameFamilyOther,
     /// The title's committed resources (device 0x3f8) with a castable list.
     TitleLists,
 }
@@ -115,86 +105,10 @@ pub(crate) fn sub(n: N, by: u64) {
     COUNT[n as usize].fetch_sub(by, Relaxed);
 }
 
-/// The programs of [`N::Both`] commands, the first 16, with their counts.
-#[cfg(feature = "diagnostics")]
-static BOTH: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
-/// Same-family views given the texture's own format, by (texture format,
-/// view format), the first 16 pairs, with their counts.
-#[cfg(feature = "diagnostics")]
-static SAME: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
 
-/// A command (program `name`) writes a texture and reads it through a cast
-/// view ([`N::Both`]).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn both_ways(name: &str) {
-    add(N::Both, 1);
-    let mut both = BOTH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = both.iter_mut().find(|e| e.0 == name) {
-        e.1 += 1;
-    } else if both.len() < 16 {
-        both.push((name.to_owned(), 1));
-    }
-}
 
-/// A view of a texture of format `own` in `view`, another format of its
-/// family, was given the texture's format (`fits`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn same_family(own: u32, view: u32) {
-    let mut same = SAME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = same.iter_mut().find(|e| e.0 == (own, view)) {
-        e.1 += 1;
-    } else if same.len() < 16 {
-        same.push(((own, view), 1));
-    } else {
-        add(N::SameFamilyOther, 1);
-    }
-}
 
-/// The diagnostics report's line.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
-    let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let (copies, both) = (per_frame(N::Copies), per_frame(N::Both));
-    let programs: Vec<String> = BOTH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(name, n)| format!("{name} ({n})"))
-        .collect();
-    let same: Vec<String> = SAME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|((own, view), n)| format!("{own}->{view} ({n})"))
-        .collect();
-    let at = |n: N| c[n as usize];
-    tracing::debug!(
-        "  format views: castable host textures made {}, alive {} ({:.1} MB), alive with a cast view {}; made \
-         not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
-         castable {}; per frame: alias copies recorded {:.1}, skipped at submission {:.1}, commands writing a texture and reading its cast view \
-         {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
-         texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
-        at(N::Made),
-        at(N::Alive),
-        at(N::AliveBytes) as f64 / 1e6,
-        at(N::AliveViewed),
-        at(N::NoCap),
-        at(N::Failed),
-        at(N::Views),
-        at(N::LeftShape),
-        at(N::LeftNotCastable),
-        copies,
-        per_frame(N::Skipped),
-        both,
-        if programs.is_empty() { "none".into() } else { programs.join(", ") },
-        at(N::OtherFamily),
-        if same.is_empty() { "none".into() } else { same.join(", ") },
-        at(N::SameFamilyOther),
-        at(N::TitleLists),
-    );
-}
 
 #[cfg(test)]
 pub(crate) fn alias_copies() -> u64 {

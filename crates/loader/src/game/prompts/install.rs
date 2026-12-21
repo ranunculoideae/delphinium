@@ -43,5 +43,11 @@ pub unsafe fn install(
         .ok_or(Refused::AlreadyPlaced)?;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook) }?;
+    if let Some(live_offsets) = offsets.live {
+        // SAFETY: `image` is mapped and bound with no title threads running yet.
+        if let Err(why) = unsafe { super::live::install(image, live_offsets) } {
+            tracing::warn!(%why, "prompts(live): verification failed, keeping boot-time movie redirect");
+        }
+    }
     Ok(())
 }

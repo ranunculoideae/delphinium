@@ -10,8 +10,6 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::core::Interface;
 
-#[cfg(feature = "diagnostics")]
-use super::ON_REPORT;
 use super::{
     BUDGET_SPENT, CARD_PASSES, CLAMP_NOTES, COPY_BACK, DIRECT_UPLOAD_BYTES, FINISHED,
     HEAP_UPLOAD_BYTES, Host, HostList, MESH_GROUPS, ON_EVERY_REPORT, PREPARING, SCRATCH_ON_CARD,
@@ -276,13 +274,9 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
-        #[cfg(feature = "diagnostics")]
-        tracing::trace!(target: "d3d12x::frame", token = crate::frame::current(), "present: counted");
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::presented();
         self.frames += 1;
         self.line_frames += 1;
-        crate::mip_sim::frame(now);
+        crate::resource::survey::set_active(crate::overlay::perf::size() == crate::overlay::perf::Size::Medium);
         crate::overlay::perf::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -367,22 +361,6 @@ impl Meter {
             );
         }
         late_line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::queues::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::safecopy::steps_line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::fillclose::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::descriptor::host::drawstat::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::descriptor::stage::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::list::dispatch_x_line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::skinstat::line(frames);
-        #[cfg(feature = "diagnostics")]
-        crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         self.headline.add(
             elapsed.as_secs_f64(),
@@ -406,8 +384,6 @@ impl Meter {
             }
         }
         {
-            #[cfg(feature = "diagnostics")]
-            crate::texture::unfed_line(frames);
             let [changes, waiting, under_way] = [0, 1, 2].map(|i| {
                 crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e3, 1e3][i] / frames
             });
@@ -429,10 +405,6 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
-            #[cfg(feature = "diagnostics")]
-            crate::shows::line();
-            #[cfg(feature = "diagnostics")]
-            crate::tableslots::line(frames);
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -447,26 +419,13 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
-        #[cfg(feature = "diagnostics")]
-        let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
-        let drops = crate::pipeline::take_drops();
         if now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5) {
             self.logged = now;
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::makings_line();
-            #[cfg(feature = "diagnostics")]
-            tracing::debug!(
-                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
-                slow[2] as f64 / 1e3
-            );
             {
                 use crate::shadow::SMALL;
                 let taken: [f64; 2] = std::array::from_fn(|i| {
@@ -508,7 +467,6 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(line_frames);
             crate::allocators::log(line_frames);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| {
@@ -519,17 +477,6 @@ impl Meter {
                         / line_frames
                 });
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
-                #[cfg(feature = "diagnostics")]
-                let sweep = {
-                    let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
-                    format!(
-                        "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
-                         whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
-                         with another copy, {} reading another range of the same copy",
-                        why[4], found[0], found[1], found[2], found[3], found[4],
-                    )
-                };
-                #[cfg(not(feature = "diagnostics"))]
                 let sweep = "no sweep in this build";
                 tracing::debug!(
                     "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
@@ -591,20 +538,6 @@ impl Meter {
             super::work::report(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::log(line_frames);
-                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                for report in reports {
-                    report();
-                }
-                for (why, n) in drops.iter().take(40) {
-                    tracing::debug!(
-                        "draws dropped without a host pipeline: {:.1} a frame, {why}",
-                        *n as f64 / frames
-                    );
-                }
             }
         }
     }
@@ -935,15 +868,11 @@ mod present_back_transitions_tests {
         compute_writes_shown.textures.insert(0x1000, TexUse { write: true, bracket: false });
         let shared = meet(&present, &compute_writes_shown);
         assert!(shared.order);
-        #[cfg(feature = "diagnostics")]
-        assert!(shared.textures);
 
         let mut compute_writes_other = Touch::default();
         compute_writes_other.textures.insert(0x3000, TexUse { write: true, bracket: false });
         let disjoint = meet(&present, &compute_writes_other);
         assert!(!disjoint.order);
-        #[cfg(feature = "diagnostics")]
-        assert!(!disjoint.textures);
     }
 }
 

@@ -248,12 +248,6 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            let label = match kind {
-                COPY => "copy command allocator",
-                COMPUTE => "compute command allocator",
-                _ => "command allocator",
-            };
-            crate::made::at(label, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
@@ -305,29 +299,13 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): untouched host lists skipped without
-/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
-/// clear, texture state, barrier, or bottom-of-pipe write).
-#[cfg(feature = "diagnostics")]
-static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// An untouched host list with no work was skipped without submission (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn skipped_untouched() {
-    UNTOUCHED.fetch_add(1, Relaxed);
-}
 
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
-    #[cfg(feature = "diagnostics")]
-    let untouched = format!(
-        "; host lists skipped as untouched (no work or barriers) {:.1}",
-        UNTOUCHED.swap(0, Relaxed) as f64 / frames
-    );
-    #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \

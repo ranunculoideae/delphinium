@@ -59,15 +59,23 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// Console-profile base default (e.g. PS5 Pro's upgraded graphics dials),
+    /// used when neither the environment nor the user overrides this option.
+    profile_base: Option<f64>,
 }
 
 impl Opt {
-    /// The number this run writes, if any.
-    fn written(&self) -> Option<f64> {
+    /// Explicit override from environment or running user pick (excludes `profile_base`).
+    fn explicit_written(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    /// The number this run writes, if any.
+    fn written(&self) -> Option<f64> {
+        self.explicit_written().or(self.profile_base)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -95,6 +103,7 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(v) = self.profile_base => format!("profile ({})", self.number(v)),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -107,6 +116,7 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(v) = self.profile_base => format!("title ({})", self.number(v)),
             None => {
                 let title_word = "title";
                 match self.title {
@@ -574,13 +584,30 @@ mod layer_tests {
     }
 }
 
-/// The console chosen in the settings menu for the next start: true for
-/// Series S, false for Series X, none if not chosen.
-pub fn chosen_console(settings: &Path) -> Option<bool> {
-    match menu_value(settings, "console")?.as_str() {
-        "series-s" => Some(true),
-        "series-x" => Some(false),
-        _ => None,
+/// The console chosen in the settings menu for the next start, or `None` if not chosen.
+pub fn chosen_console(settings: &Path) -> Option<d3d12x::console::Console> {
+    d3d12x::console::Console::parse(&menu_value(settings, "console")?)
+}
+
+/// Applies console-profile base defaults (currently PS5 Pro's upgraded graphics
+/// dials) to `opts` based on the currently running console.
+fn update_profile_defaults(opts: &mut [Opt], console: d3d12x::console::Console) {
+    use crate::game::settings::{PS5_PRO_BASE_DIALS, PS5_PRO_MOTION_BLUR_SCALE};
+    let blur_override = opts.iter().any(|o| {
+        matches!(o.def.key, "motion_blur" | "motion_blur_scale")
+            && o.explicit_written().is_some()
+    });
+    for o in opts {
+        o.profile_base = if console != d3d12x::console::Console::Ps5Pro {
+            None
+        } else if o.def.key == "motion_blur_scale" {
+            (!blur_override).then_some(PS5_PRO_MOTION_BLUR_SCALE)
+        } else {
+            PS5_PRO_BASE_DIALS
+                .iter()
+                .find(|(key, _)| *key == o.def.key)
+                .map(|(_, val)| *val)
+        };
     }
 }
 
@@ -666,6 +693,7 @@ pub fn load(path: PathBuf) {
             queued: None,
             title: None,
             env: env(def),
+            profile_base: None,
         })
         .collect();
     for line in file.strays() {
@@ -702,6 +730,9 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    update_profile_defaults(&mut opts, d3d12x::console::current());
+    for o in &mut opts {
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
@@ -754,11 +785,6 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
-    }
-    #[cfg(feature = "diagnostics")]
-    if live {
-        let _ = count::TABLE.set(manager);
-        d3d12x::on_report(count::report);
     }
 }
 
@@ -834,88 +860,6 @@ pub fn lod_scale_once() {
     }
 }
 
-/// Diagnostics: what the hooks of the manager's update and of its condition
-/// saw since the last report, so a run's log says whether a change made in
-/// the menu was given, held by a flag of the manager ([`asking`] gives
-/// nothing while either is set), and committed by an update.
-#[cfg(feature = "diagnostics")]
-mod count {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    use crate::game::hooks::SettingsManager;
-
-    /// The manager's offsets, read at every entry without the state's lock.
-    pub(super) static TABLE: OnceLock<&'static SettingsManager> = OnceLock::new();
-    /// Updates entered, and times the update's condition was asked.
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static ASKED: AtomicU64 = AtomicU64::new(0);
-    /// Of them, with the pending flag set and with the restart flag set at
-    /// entry, whether or not a change of ours waited.
-    static PENDING: AtomicU64 = AtomicU64::new(0);
-    static RESTART: AtomicU64 = AtomicU64::new(0);
-    /// Of them, with a change of ours waiting, and of those held by a flag.
-    static WAITING: AtomicU64 = AtomicU64::new(0);
-    static HELD: AtomicU64 = AtomicU64::new(0);
-    /// Sets of ours given, and of those the title took as no change.
-    static GIVEN: AtomicU64 = AtomicU64::new(0);
-    static UNCHANGED: AtomicU64 = AtomicU64::new(0);
-
-    /// At the update's entry.
-    ///
-    /// # Safety
-    /// As [`super::updating`].
-    pub(super) unsafe fn entered(manager: usize) {
-        CALLS.fetch_add(1, Relaxed);
-        let Some(m) = TABLE.get() else { return };
-        // SAFETY: the manager's flag bytes (the caller; offsets of the table).
-        let (pending, restart) = unsafe {
-            (
-                ((manager + m.pending_flag_at) as *const u8).read() != 0,
-                ((manager + m.restart_flag_at) as *const u8).read() != 0,
-            )
-        };
-        PENDING.fetch_add(u64::from(pending), Relaxed);
-        RESTART.fetch_add(u64::from(restart), Relaxed);
-    }
-
-    pub(super) fn asked() {
-        ASKED.fetch_add(1, Relaxed);
-    }
-
-    pub(super) fn waiting() {
-        WAITING.fetch_add(1, Relaxed);
-    }
-
-    pub(super) fn held() {
-        HELD.fetch_add(1, Relaxed);
-    }
-
-    pub(super) fn given(changed: bool) {
-        GIVEN.fetch_add(1, Relaxed);
-        UNCHANGED.fetch_add(u64::from(!changed), Relaxed);
-    }
-
-    /// The report's line: when the update ran or a change of ours waits.
-    pub(super) fn report() {
-        let take = |c: &AtomicU64| c.swap(0, Relaxed);
-        let (calls, asked) = (take(&CALLS), take(&ASKED));
-        let (pending, restart) = (take(&PENDING), take(&RESTART));
-        let (waiting, held) = (take(&WAITING), take(&HELD));
-        let (given, unchanged) = (take(&GIVEN), take(&UNCHANGED));
-        let queued = super::QUEUED.load(Relaxed);
-        if calls == 0 && given == 0 && !queued {
-            return;
-        }
-        tracing::debug!(
-            "settings manager's update since the last report: {calls} calls, at entry the pending flag set in \
-             {pending} and the restart flag in {restart}; its condition asked {asked} times, {waiting} with a \
-             change of ours waiting, {held} of them held by a flag; {given} sets given ({unchanged} taken as no \
-             change); a change of ours waiting now: {}",
-            if queued { "yes" } else { "no" }
-        );
-    }
-}
 
 /// Reads a field of a settings block.
 ///
@@ -1119,16 +1063,6 @@ pub unsafe fn applying(block: *mut u8) {
     }
 }
 
-/// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
-/// build: counted.
-///
-/// # Safety
-/// `manager` must be the title's settings manager.
-#[cfg(feature = "diagnostics")]
-pub unsafe fn updating(manager: usize) {
-    // SAFETY: the caller's.
-    unsafe { count::entered(manager) };
-}
 
 /// At the entry of `frame_settings_mgr_needs_update(manager)`: a change
 /// waiting to take effect in this run goes to the manager's set in a copy
@@ -1156,13 +1090,9 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
-    #[cfg(feature = "diagnostics")]
-    count::asked();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    count::waiting();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let Some(m) = s.manager else { return };
@@ -1172,8 +1102,6 @@ pub unsafe fn asking(manager: usize) {
             || ((manager + m.restart_flag_at) as *const u8).read() != 0
     };
     if busy {
-        #[cfg(feature = "diagnostics")]
-        count::held();
         return;
     }
     // Aligned as the title's own blocks; a copy the title only reads.
@@ -1185,13 +1113,32 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
-    for o in &mut s.opts {
+    let mut blur_changed = false;
+    let mut blur_scale_edited = false;
+    let mut queued_indices = Vec::new();
+    for (idx, o) in s.opts.iter_mut().enumerate() {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        blur_changed |= matches!(o.def.key, "motion_blur" | "motion_blur_scale");
+        blur_scale_edited |= o.def.key == "motion_blur_scale";
+        queued_indices.push((idx, pick));
+    }
+    let console = d3d12x::console::current();
+    if console == d3d12x::console::Console::Ps5Pro && blur_changed {
+        update_profile_defaults(&mut s.opts, console);
+        if !blur_scale_edited
+            && let Some(idx) = s.opts.iter().position(|o| o.def.key == "motion_blur_scale")
+            && s.opts[idx].explicit_written().is_none()
+        {
+            queued_indices.push((idx, None));
+        }
+    }
+    for (idx, pick) in queued_indices {
+        let o = &s.opts[idx];
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.profile_base).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1214,8 +1161,6 @@ pub unsafe fn asking(manager: usize) {
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };
-    #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
@@ -1346,6 +1291,7 @@ mod tests {
                     queued: None,
                     title: None,
                     env: None,
+                    profile_base: None,
                 }],
                 menu: menu::Menu::default(),
                 manager: None,
@@ -1401,6 +1347,7 @@ mod tests {
                         queued: None,
                         title: None,
                         env: None,
+                        profile_base: None,
                     },
                     Opt {
                         def: fps,
@@ -1409,6 +1356,7 @@ mod tests {
                         queued: None,
                         title: None,
                         env: None,
+                        profile_base: None,
                     },
                 ],
                 menu: menu::Menu::default(),

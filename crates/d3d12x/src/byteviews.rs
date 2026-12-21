@@ -116,7 +116,6 @@ pub(crate) fn srv(
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return;
     };
     // SAFETY: the caller's view is a buffer's.
@@ -132,9 +131,6 @@ pub(crate) fn srv(
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
     if made.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

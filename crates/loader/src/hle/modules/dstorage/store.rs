@@ -739,40 +739,6 @@ impl Wanted<'_> {
     }
 }
 
-/// The store's line of the diagnostics report.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    let take = |a: &AtomicU64| a.swap(0, Relaxed);
-    let state = match STATE.load(Acquire) {
-        OFF => "off",
-        LOADING => "being read",
-        READY if FULL.load(Relaxed) => "full",
-        READY if !WRITING.load(Acquire) => "on, not writing",
-        READY => "on",
-        _ => "failed",
-    };
-    let mb = |b: u64| b as f64 / 1e6;
-    tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
-         not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
-         {:.2} GB",
-        take(&HITS),
-        mb(take(&HIT_BYTES)),
-        take(&MISSES),
-        take(&BAD),
-        take(&MEMORY),
-        take(&UNREADY),
-        take(&UNKNOWN_FILE),
-        take(&STORED),
-        mb(take(&STORED_BYTES)),
-        take(&DUPLICATES),
-        take(&DROPPED),
-        take(&OVER_CAP),
-        ENTRIES.load(Relaxed),
-        DATA_END.load(Relaxed) as f64 / 1e9,
-    );
-}
 
 #[cfg(test)]
 mod tests {

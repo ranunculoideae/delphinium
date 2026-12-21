@@ -60,9 +60,7 @@ RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescr
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_tex2darray(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture2D<float> heap_rwtex2d_float(uint i) { RWTexture2D<float> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWBuffer<float> heap_rwbuf_float(uint i) { RWBuffer<float> r = ResourceDescriptorHeap[i]; return r; }
+RWTexture2D<uint> heap_rwtex2d_uint(uint i) { RWTexture2D<uint> r = ResourceDescriptorHeap[i]; return r; }
 
 uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param)
 {
@@ -621,7 +619,10 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
         return h;
     }
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    RayDesc ray = { origin, t0, direction, tmax };
+    // On Windows AMD, nonzero TMin can add an extra TMin to candidate and
+    // committed hit distances. Trace from zero and restore t0 on hit distances.
+    precise float3 shifted = mad(direction, t0, origin);
+    RayDesc ray = { shifted, 0.0f, direction, tmax - t0 };
     q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
     while (q.Proceed())
     {
@@ -635,7 +636,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
         }
         // A non-opaque candidate: the body (C 0x2450 to J 0x4224).
         ShadowRaysCandidate c;
-        c.t = q.CandidateTriangleRayT();
+        c.t = t0 + q.CandidateTriangleRayT();
         float2 b = q.CandidateTriangleBarycentrics();
         c.i = b.x;
         c.j = b.y;
@@ -653,7 +654,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         h.hit = true;
-        h.t = q.CommittedRayT();
+        h.t = t0 + q.CommittedRayT();
         float2 b = q.CommittedTriangleBarycentrics();
         h.i = b.x;
         h.j = b.y;

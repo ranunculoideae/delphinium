@@ -436,11 +436,6 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
-    /// Diagnostics: the first title level from which every level's bytes
-    /// were there at its last read that went into a copy
-    /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
-    #[cfg(feature = "diagnostics")]
-    present: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -500,8 +495,6 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
     }
 
@@ -537,15 +530,6 @@ impl Hosted {
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
         self.ready.store(true, Relaxed);
-    }
-
-    /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
-    /// it found `missing` bytes of them not there: the first level from
-    /// which all were there is noted ([`complete_from`]).
-    #[cfg(feature = "diagnostics")]
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) {
-        let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.store(present, Relaxed);
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -588,9 +572,6 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
-                if self.kind == MIP_HANDLE {
-                    crate::mip_sim::created(&texture, bytes);
-                }
                 Some((texture, bytes))
             })
             .as_ref()
@@ -625,8 +606,6 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
     }
 
@@ -670,9 +649,6 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
         let Some(Some((texture, bytes))) = self.made.take() else { return };
-        if self.kind == MIP_HANDLE {
-            crate::mip_sim::destroyed(&texture);
-        }
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
@@ -697,13 +673,13 @@ struct Entry {
     /// The first level its last event showed.
     first: u32,
     /// Its last event's number ([`SERIAL`]) and kind ([`NEW`] and the others).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     serial: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     kind: usize,
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     frame: u64,
 }
 
@@ -800,7 +776,7 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 struct Pending {
     late: Arc<Late>,
     /// The frame its event came in.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     frame: u64,
 }
 
@@ -864,8 +840,6 @@ fn read_late(late: &Late, by_drain: bool, wait_reading: bool) {
         }
         *state = Bytes::Reading;
     }
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| {
         let mut state = late.state();
@@ -924,8 +898,6 @@ fn read_late(late: &Late, by_drain: bool, wait_reading: bool) {
         add(READ_RELEASED, 1);
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
         return;
@@ -934,19 +906,12 @@ fn read_late(late: &Late, by_drain: bool, wait_reading: bool) {
     if by_drain {
         add(DEFERRED, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
     // (Bytes not there are counted in diagnostics builds only.)
     if _missing > 0 {
         with_registry(|r| {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
             {
-                #[cfg(feature = "diagnostics")]
-                {
-                    let serial = e.serial;
-                    not_there(r, (late.address, serial), &late.shape, _missing, by_drain, crate::frame::current());
-                }
             }
         });
     }
@@ -1217,7 +1182,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+        #[allow(unused_mut)]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -1225,10 +1190,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
-                }
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
                 piece.fill(0);
@@ -1239,120 +1200,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
     })
 }
 
-/// Diagnostics: the levels an entry shows were not all there at its read
-/// (`missing` bytes of them, read as zeros): counted, and followed until a
-/// later event at the address or the entry's release ([`NOT_THERE`]), so
-/// the report says how long such zeros were shown. Called with the
-/// registry's lock held.
-#[cfg(feature = "diagnostics")]
-fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_drain: bool, frame: u64) {
-    if missing == 0 {
-        return;
-    }
-    add(MISSING_READS, 1);
-    add(MISSING_BYTES, missing);
-    let shown = shape.size as u64;
-    let seen = format!(
-        "{missing:#x} of the {shown:#x} bytes of its shown levels not there at its {} read",
-        if at_drain { "drain's" } else { "event's" },
-    );
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    if SAID.fetch_add(1, Relaxed) < 16 {
-        tracing::warn!(
-            entry = %described(r, entry.0, frame),
-            seen = %seen,
-            "texture events: the levels an entry shows were not all there at its read (zeros shown until a later \
-             event at its address or its release; followed)"
-        );
-    }
-    follow(NOT_THERE, entry, None, frame, seen);
-}
-
-/// Diagnostics: the first title level of `shape` from which every level's
-/// bytes at `address` are there now (by 64 KiB block,
-/// `crate::texture::mapped_bytes`), the levels from `l` on being the pieces
-/// [`runs`] gives for `l` (the smaller levels first in each slice). Where
-/// the layout's slices are not the title's (3D, thick), all or nothing.
-/// `crate::texlevels::NONE_THERE`: not even the smallest level.
-#[cfg(feature = "diagnostics")]
-fn complete_from(address: u64, shape: &Shape) -> u32 {
-    let there = |pieces: &[(u64, u64)]| {
-        pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
-    };
-    (shape.held..shape.layout.desc.mips.max(shape.held + 1))
-        .find(|&level| match runs(&shape.layout, level) {
-            Some(pieces) => there(&pieces),
-            None => level == shape.held && there(&[(0, shape.size as u64)]),
-        })
-        .unwrap_or(crate::texlevels::NONE_THERE)
-}
-
-/// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed
-/// view of the registry's): its levels against those its host texture has
-/// bytes of (`crate::texlevels`).
-#[cfg(feature = "diagnostics")]
-fn drawn(view: &View, e: &Entry) {
-    let View::Placed(_, _, desc) = view else { return };
-    let mips = e.shape.layout.desc.mips;
-    let first = crate::resource::first_mip(desc);
-    let end = if desc[5] == u32::MAX { mips } else { first.saturating_add(desc[5]).min(mips) };
-    let held = e.shape.held;
-    let shown = first.max(held);
-    let present = e.hosted.present.load(Relaxed);
-    let kind = if present == crate::texlevels::NEVER_READ {
-        if e.hosted.ready() { crate::texlevels::NEVER } else { crate::texlevels::NOT_DRAINED }
-    } else if present > shown {
-        crate::texlevels::MISSING
-    } else if e.hosted.ready() {
-        crate::texlevels::FULL
-    } else {
-        crate::texlevels::NOT_DRAINED
-    };
-    let tex = || {
-        let (width, height, slices, levels, format) = crate::resource::ResourceDesc::brief_of(&e.key);
-        crate::texlevels::Tex {
-            address: address(desc),
-            bytes: e.shape.len,
-            width,
-            height,
-            slices,
-            mips: levels,
-            format,
-            registry: true,
-        }
-    };
-    crate::texlevels::bound(kind, first < held, tex, (first, end), held, present);
-}
-
-/// Diagnostics, `crate::draw` `readable`: a stage binds a view of the
-/// texture object `resource`: of a host copy the title's events feed,
-/// whether pages were not there at its last fill (`crate::texlevels`). A
-/// use of one no statement fed is counted by `crate::texture::used`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn drawn_object(resource: crate::object::This) {
-    if resource.is_null() || !crate::resource::evented(resource) {
-        return;
-    }
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
-    let missing = with_objects(|o| o.seen.get(&(resource as usize)).map_or(0, |s| s.missing));
-    let kind = match crate::resource::host_copy_fed(resource) {
-        Some(true) if missing > 0 => crate::texlevels::OBJ_MISSING,
-        Some(true) => crate::texlevels::OBJ_FED,
-        _ => return,
-    };
-    let (width, height, slices, mips, format) = desc.brief();
-    let tex = || crate::texlevels::Tex {
-        address: memory as u64,
-        bytes: crate::resource::texture_layout(&desc).and_then(|t| t.planes.first().map(|p| p.layout.size)).unwrap_or(0),
-        width,
-        height,
-        slices,
-        mips,
-        format,
-        registry: false,
-    };
-    crate::texlevels::bound(kind, false, tex, (0, mips), 0, 0);
-}
 
 /// Device method 0x230 wrote `view` (a texture view the registry takes,
 /// [`takes`]): the levels it shows go up, into the host texture made for
@@ -1363,8 +1210,6 @@ pub(crate) fn placed(view: &View) {
     // (Thousands a second while the title streams: the profile's long
     // frames are runs of these.)
     let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
     // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
@@ -1394,27 +1239,6 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
-    #[cfg(feature = "diagnostics")]
-    let (kind, refill, others) = with_registry(|r| {
-        let found = match r.entries.get(&address) {
-            Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
-            Some(e) if e.key == key => (LEVELS, None),
-            Some(_) => (OTHER, None),
-            None => (NEW, None),
-        };
-        // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
-            .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
-            .collect();
-        if !others.is_empty() {
-            add(OVERLAPS, 1);
-        }
-        (found.0, found.1, others)
-    });
-    #[cfg(not(feature = "diagnostics"))]
     let (kind, refill) = with_registry(|r| match r.entries.get(&address) {
         Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
         Some(e) if e.key == key => (LEVELS, None),
@@ -1469,12 +1293,6 @@ pub(crate) fn placed(view: &View) {
         }
         // Each overlap is followed until one of the two entries has a later
         // event or leaves; so are shown levels not there at the read.
-        #[cfg(feature = "diagnostics")]
-        {
-            for &other in &others {
-                follow(OVERLAP, other, Some((address, serial)), frame, String::new());
-            }
-        }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
@@ -1484,8 +1302,6 @@ pub(crate) fn placed(view: &View) {
         });
         send_late(&late);
     });
-    #[cfg(feature = "diagnostics")]
-    add(EVENT_US, began.elapsed().as_micros() as u64);
 }
 
 /// The record of an event, of key `key` (as `crate::descriptor::host`
@@ -1520,20 +1336,6 @@ pub(crate) fn slot_written(handle: u64) {
     });
 }
 
-/// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address (counted).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
-        && resource[0] != BUFFER
-    {
-        match crate::resource::object_at(address(desc)) {
-            Some(crate::resource::ObjectAt::HostWritten) => add(LEFT_HOST_WRITTEN, 1),
-            Some(crate::resource::ObjectAt::Created) => add(LEFT_CREATED, 1),
-            None => {}
-        }
-    }
-}
 
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
@@ -1557,85 +1359,10 @@ pub(crate) enum Miss {
     Creation,
 }
 
-/// Diagnostics, since the last line: copies drained by the frames from
-/// their event (0, 1, 2, 3-4, 5-8, more), of an entry's first copy and of
-/// a later one; the most frames; stage binds' picks of a registry texture
-/// with a copy queued and not drained (its first, a later one), and picks
-/// in all.
-#[cfg(feature = "diagnostics")]
-static WAITS: [[AtomicU64; 6]; 2] = [const { [const { AtomicU64::new(0) }; 6] }; 2];
-#[cfg(feature = "diagnostics")]
-static WAIT_MOST: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static PICKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Diagnostics: a copy drained `frames` after its event; `later`: the
-/// entry had had a drain before (a refill).
-#[cfg(feature = "diagnostics")]
-fn waited(frames: u64, later: bool) {
-    let bucket = match frames {
-        0..=2 => frames as usize,
-        3..=4 => 3,
-        5..=8 => 4,
-        _ => 5,
-    };
-    WAITS[usize::from(later)][bucket].fetch_add(1, Relaxed);
-    WAIT_MOST.fetch_max(frames, Relaxed);
-}
 
-/// Diagnostics: a stage bind reads `view` (`crate::draw` `readable`): if
-/// it is a registry texture with a copy queued and not drained, counted
-/// (the copy goes ahead of the submission the bind's list is in, so the
-/// draw reads it; what the count shows is how often a draw is recorded
-/// between an event and its drain).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn picked(view: &View) {
-    let View::Placed(false, resource, desc) = view else { return };
-    if resource[0] == BUFFER {
-        return;
-    }
-    let key = crate::resource::placed_desc_key(resource);
-    let Some((ready, queued)) = with_registry(|r| {
-        r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| {
-            drawn(view, e);
-            (e.hosted.ready(), e.hosted.queued.load(Relaxed))
-        })
-    }) else {
-        return;
-    };
-    PICKS[2].fetch_add(1, Relaxed);
-    if queued > 0 {
-        PICKS[usize::from(ready)].fetch_add(1, Relaxed);
-    }
-}
 
-#[cfg(feature = "diagnostics")]
-fn waits_report(frames: f64) {
-    let w = WAITS.each_ref().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
-    let most = WAIT_MOST.swap(0, Relaxed);
-    let picks = PICKS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
-    let row = |k: &[f64; 6]| format!("{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}", k[0], k[1], k[2], k[3], k[4], k[5]);
-    tracing::debug!(
-        "  texture events' copies per frame by frames from the event to the drain (0/1/2/3-4/5-8/more): an entry's \
-         first {}, a later one {}; the most {most} frames; stage binds' picks of a registry texture {:.1}, of them \
-         with a copy queued and not drained: its first {:.1}, a later one {:.1}",
-        row(&w[0]),
-        row(&w[1]),
-        picks[2],
-        picks[0],
-        picks[1],
-    );
-}
 
-/// Diagnostics: whether the registry's entry for `view` (at its address,
-/// of its description) has had its first copy drained; `None`: no such
-/// entry. Counts nothing, unlike [`lookup`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn peek_ready(view: &View) -> Option<bool> {
-    let View::Placed(false, resource, desc) = view else { return None };
-    let key = crate::resource::placed_desc_key(resource);
-    with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
-}
 
 /// The host texture and view description for a record of the registry's
 /// (`View::Placed`): the entry's at the view's address if it has the
@@ -1676,21 +1403,6 @@ impl Found {
 }
 
 /// Observe a direct streamed SRV without creating a resource or counting a lookup.
-pub(crate) fn observe_mip(view: &View) {
-    let View::Placed(false, resource, desc) = view else { return };
-    let at = address(desc);
-    if resource[0] != BUFFER && crate::mips::is_handle(at) {
-        with_registry(|r| {
-            if let Some(e) = r.entries.get(&at)
-                && e.key == crate::resource::placed_desc_key(resource)
-                && let Some(texture) = e.hosted.made()
-            {
-                crate::mip_sim::bound(texture);
-            }
-        });
-    }
-}
-
 /// [`lookup`], in the registry as it stands under its lock.
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
@@ -1795,8 +1507,6 @@ const SHOWED_COPIED: usize = 2;
 const SHOWED_OTHER: usize = 3;
 const SHOWED_IN_PLACE: usize = 4;
 const SHOWED_MOVED: usize = 5;
-#[cfg(feature = "diagnostics")]
-const SHOWED: usize = 6;
 
 /// Why a hold ended without its flip: the slot shows nothing of the
 /// registry now (made null since; made from its record at once); its record is copied or of
@@ -1820,9 +1530,9 @@ struct Held {
     key: u64,
     hosted: Arc<Hosted>,
     /// Submissions started and the frame when the hold began.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     started: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     frame: u64,
     /// The drain is making it now ([`due`]).
     due: bool,
@@ -1835,15 +1545,6 @@ impl Held {
     /// Counted as a flip.
     fn flipped(&self) {
         add(FLIPS, 1);
-        #[cfg(feature = "diagnostics")]
-        {
-            let subs = crate::host::started().saturating_sub(self.started);
-            let frames = crate::frame::current().saturating_sub(self.frame);
-            add(HELD_SUBMISSIONS, subs);
-            add(HELD_FRAMES, frames);
-            HELD_MOST[0].fetch_max(subs, Relaxed);
-            HELD_MOST[1].fetch_max(frames, Relaxed);
-        }
     }
 
     fn given_up(&self, why: usize) {
@@ -1854,10 +1555,6 @@ impl Held {
 static HELD: LazyLock<Mutex<FastMap<u64, Held>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
 /// How many [`HELD`] has: with none, a making does not take its lock.
 static HOLDING: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics, since the last line: the most submissions and frames a
-/// slot was held for.
-#[cfg(feature = "diagnostics")]
-static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn held() -> std::sync::MutexGuard<'static, FastMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
@@ -1882,30 +1579,6 @@ pub(crate) enum Hold {
 pub(crate) struct Making {
     class: usize,
     early: Option<bool>,
-    /// Diagnostics (`crate::texlevels::exposed`): the slot's handle; the
-    /// first submission whose lists the new texture's copy goes ahead of;
-    /// for "another texture", whether the slot's old view is the new one
-    /// but for its address, and its old texture still in the registry; for
-    /// "nothing", what the slot was made from before; the new view's
-    /// address, first level and description, and the address the slot
-    /// showed.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    diag: MakingSeen,
-}
-
-#[cfg(not(feature = "diagnostics"))]
-type MakingSeen = ();
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy)]
-struct MakingSeen {
-    handle: u64,
-    before_sub: u64,
-    moved: Option<bool>,
-    before: u8,
-    address: u64,
-    first: u32,
-    key: [u32; 14],
-    old_address: Option<u64>,
 }
 
 /// Whether a write that shows `new` in a slot now comes before every list
@@ -1931,31 +1604,6 @@ fn exposed(class: usize, early: Option<bool>) {
 pub(crate) fn slot_made(m: Making) {
     add(SLOT_MADE + m.class, 1);
     exposed(m.class, m.early);
-    #[cfg(feature = "diagnostics")]
-    if m.early == Some(false) && m.class != SHOWED_SAME {
-        let d = m.diag;
-        let in_flight = crate::texlevels::in_flight(d.handle, d.before_sub);
-        let name = || {
-            let (width, height, slices, mips, format) = crate::resource::ResourceDesc::brief_of(&d.key);
-            format!(
-                "{:#x} first level {} of {width}x{height}x{slices} format {format} levels {mips}; the slot showed {}",
-                d.address,
-                d.first,
-                d.old_address.map_or("nothing of the registry".to_owned(), |a| format!("a texture at {a:#x}")),
-            )
-        };
-        crate::texlevels::exposed(m.class, false, d.moved, d.before, in_flight, name);
-    }
-}
-
-/// Diagnostics: the first submission whose lists `new`'s copy goes ahead
-/// of: its drain's, or the next one if it has not been drained.
-#[cfg(feature = "diagnostics")]
-fn copy_before(new: &Hosted) -> u64 {
-    match new.sent.load(Relaxed) {
-        0 => crate::host::started() + 1,
-        sent => sent,
-    }
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -2109,45 +1757,20 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
         // Judged on the entry's texture while a newer one of the handle
         // waits for the drain that sends it ([`handle_shows`]).
-        #[cfg(feature = "diagnostics")]
-        if !r.waiting.is_empty() && r.waiting.contains_key(&address) {
-            add(HANDLE_MADE_WAITING, 1);
-        }
         // The same texture at two residencies, a volume's ([`same_texture`]).
         if desc[1] == 8 && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED) {
             add(VOLUME_SAME, 1);
         }
-        #[cfg(feature = "diagnostics")]
-        let diag = {
-            let shown = showing.map(|(s, _)| s);
-            let moved = matches!(class, SHOWED_OTHER | SHOWED_MOVED).then_some(shown).flatten().and_then(|s| {
-                (s.address != address && same_but_place(&s.key, &s.view, &new_key, desc)).then(|| {
-                    r.entries.get(&s.address).is_some_and(|e| showing.is_some_and(|(_, o)| Arc::ptr_eq(o, &e.hosted)))
-                })
-            });
-            MakingSeen {
-                handle,
-                before_sub: copy_before(&new),
-                moved,
-                before: if own { crate::texlevels::BEFORE_OWN } else { crate::texlevels::BEFORE_COPIED },
-                address,
-                first: crate::resource::first_mip(desc),
-                key: new_key,
-                old_address: shown.map(|s| s.address),
-            }
-        };
-        #[cfg(not(feature = "diagnostics"))]
-        let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
+        (texture, Ok((new, class, early, keep)))
     });
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
-    let (new, class, early, keep, diag) = match found {
+    let (new, class, early, keep) = match found {
         Ok(found) => found,
         Err(released) => {
             // No texture to show: the making reads null (and counts why),
@@ -2190,11 +1813,6 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
                 );
                 HOLDING.fetch_add(1, Relaxed);
                 exposed(class, early);
-                #[cfg(feature = "diagnostics")]
-                if early == Some(false) {
-                    let in_flight = crate::texlevels::in_flight(handle, diag.before_sub);
-                    crate::texlevels::exposed(class, true, diag.moved, 0, in_flight, String::new);
-                }
             }
         }
         if for_draw {
@@ -2213,7 +1831,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
-    Hold::Make(Some(Making { class, early, diag }), texture)
+    Hold::Make(Some(Making { class, early }), texture)
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -2514,15 +2132,6 @@ pub(crate) fn slot_returning(handle: u64) -> Option<Freed> {
     let f = freed().remove(&handle)?;
     FREED_COUNT.fetch_sub(1, Relaxed);
     add(FREED_ENDED, 1);
-    #[cfg(feature = "diagnostics")]
-    {
-        let subs = crate::host::started().saturating_sub(f.began);
-        let frames = crate::frame::current().saturating_sub(f.frame);
-        add(FREED_SUBMISSIONS, subs);
-        add(FREED_FRAMES, frames);
-        FREED_MOST[0].fetch_max(subs, Relaxed);
-        FREED_MOST[1].fetch_max(frames, Relaxed);
-    }
     Some(f)
 }
 
@@ -2532,9 +2141,9 @@ pub(crate) fn slot_returning(handle: u64) -> Option<Freed> {
 /// the title's pool ([`slot_returning`]).
 pub(crate) struct Freed {
     /// Submissions started and the frame at the free.
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     began: u64,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     frame: u64,
     /// The texture the slot shows, kept alive while it does.
     #[allow(dead_code)]
@@ -2546,10 +2155,6 @@ pub(crate) struct Freed {
 static FREED: LazyLock<Mutex<FastMap<u64, Freed>>> = LazyLock::new(|| Mutex::new(FastMap::default()));
 /// How many [`FREED`] has: with none, a making does not take its lock.
 static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics, since the last line: the most submissions and frames a
-/// freed slot was held for.
-#[cfg(feature = "diagnostics")]
-static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn freed() -> std::sync::MutexGuard<'static, FastMap<u64, Freed>> {
     FREED.lock().unwrap_or_else(|e| e.into_inner())
@@ -2912,10 +2517,6 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
-        #[cfg(feature = "diagnostics")]
-        if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
-            add(OVERLAP_LEFT, 1);
-        }
         let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
         let mut unbind = Vec::new();
         for a in addresses {
@@ -2970,14 +2571,6 @@ pub(crate) fn ours(at: usize, len: usize) {
                     let Some(e) = r.entries.get(&a) else { continue };
                     add(OWN_WRITES, 1);
                     // Followed until the entry has a later event or leaves.
-                    #[cfg(feature = "diagnostics")]
-                    follow(
-                        OWN_WRITE,
-                        (a, e.serial),
-                        None,
-                        crate::frame::current(),
-                        format!("write {start:#x}+{:#x}", end - start),
-                    );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
@@ -3047,7 +2640,7 @@ unsafe impl Send for ObjectUpload {}
 
 /// What last filled the host copies of the textures at an address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 enum Fill {
     /// A host copy was made, filled from what the memory holds (what the
     /// texture's last event left there).
@@ -3062,7 +2655,7 @@ enum Fill {
 /// The texture memory at an address, by its window-B address: what its last
 /// event read.
 #[derive(Default)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 struct Filled {
     fill: Fill,
     /// Whether an event of the title's (an Unmap after a write, a video
@@ -3120,9 +2713,6 @@ struct Objects {
     open: crate::host::FastMap<usize, Open>,
     /// Each video player's set at its last write-back.
     last_set: crate::host::FastMap<usize, u32>,
-    /// With diagnostics: what is known of each title texture, by resource.
-    #[cfg(feature = "diagnostics")]
-    seen: crate::host::FastMap<usize, Seen>,
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -3155,46 +2745,7 @@ pub fn unlocking(mode: Option<u8>) {
     UNLOCKING.set(mode.unwrap_or(0));
 }
 
-/// What is known of a title texture (diagnostics: `crate::resource::describe_at`,
-/// the check's names).
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Seen {
-    creation: Option<crate::resource::Creation>,
-    /// The title's return chain at its creation.
-    chain: [u64; crate::writers::DEPTH],
-    maps: u64,
-    /// Unmaps of a read lock, of a lock that may write, with no mode.
-    unmaps: [u64; 3],
-    /// Uploads at its events (its making included), and the frame of the
-    /// last.
-    fills: u64,
-    filled: u64,
-    /// The bytes of its last fill's read that were not there.
-    missing: u64,
-}
 
-/// Diagnostics: a title texture as [`Seen`] has it.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn seen(resource: crate::object::This) -> String {
-    let frame = crate::frame::current();
-    with_objects(|o| match o.seen.get(&(resource as usize)) {
-        None => "nothing seen of it".into(),
-        Some(s) => format!(
-            "created {} (the title's return chain {}), maps {} ({} open), unmaps of a read lock {}, of a lock that \
-             may write {}, with no lock mode {}, uploads at its events {} (the last {} frames ago)",
-            s.creation.map_or("before the texture events", |c| c.name()),
-            crate::writers::chain_text(&s.chain),
-            s.maps,
-            o.open.get(&(resource as usize)).map_or(0, |e| e.maps.len()),
-            s.unmaps[0],
-            s.unmaps[1],
-            s.unmaps[2],
-            s.fills,
-            if s.fills > 0 { frame.saturating_sub(s.filled) } else { 0 },
-        ),
-    })
-}
 
 /// A title texture was created (`kind`); counted if the title fills it.
 pub(crate) fn object_created(resource: crate::object::This, kind: crate::resource::Creation) {
@@ -3212,13 +2763,6 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
             });
         }
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        let chain = crate::writers::title_chain();
-        with_objects(|o| {
-            o.seen.insert(resource as usize, Seen { creation: Some(kind), chain, ..Seen::default() });
-        });
-    }
 }
 
 /// The title released texture `resource`: what was kept for it goes.
@@ -3227,8 +2771,6 @@ pub(crate) fn object_released(resource: crate::object::This) {
         let key = resource as usize;
         o.fed.remove(&key);
         o.open.remove(&key);
-        #[cfg(feature = "diagnostics")]
-        o.seen.remove(&key);
     });
 }
 
@@ -3237,10 +2779,6 @@ pub(crate) fn object_mapped(resource: crate::object::This) {
     let frame = crate::frame::current();
     with_objects(|o| {
         o.open.entry(resource as usize).or_default().maps.push(frame);
-        #[cfg(feature = "diagnostics")]
-        if let Some(s) = o.seen.get_mut(&(resource as usize)) {
-            s.maps += 1;
-        }
     });
 }
 
@@ -3271,14 +2809,6 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let stated = mode != 0 && mode != READ_LOCK;
     let frame = crate::frame::current();
     let last = with_objects(|o| {
-        #[cfg(feature = "diagnostics")]
-        if let Some(s) = o.seen.get_mut(&(resource as usize)) {
-            s.unmaps[match mode {
-                READ_LOCK => 0,
-                0 => 2,
-                _ => 1,
-            }] += 1;
-        }
         let key = resource as usize;
         match o.open.get_mut(&key) {
             // An Unmap with no Map seen: the last.
@@ -3390,16 +2920,10 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     if wrote {
         add(LOCK_OF_HOST_WROTE, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    let list_wrote = host.as_ref().is_some_and(|h| h.take_list_write());
-    #[cfg(not(feature = "diagnostics"))]
     let list_wrote = false;
     if first {
         static NAMED: AtomicU64 = AtomicU64::new(0);
         if NAMED.fetch_add(1, Relaxed) < 64 {
-            #[cfg(feature = "diagnostics")]
-            let seen = seen(resource);
-            #[cfg(not(feature = "diagnostics"))]
             let seen = "(its creation chain: diagnostics builds)";
             tracing::debug!(
                 resource = ?resource,
@@ -3517,8 +3041,6 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
     let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
     for resource in unmade {
         if crate::resource::host_copy_stated(resource) {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::MAKINGS[crate::descriptor::COPY_AT_STATEMENT].fetch_add(1, Relaxed);
         }
     }
     uploaded
@@ -3674,17 +3196,6 @@ fn feed_made(
         if !host.feed() {
             ANY_FED.store(true, Relaxed);
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            let frame = crate::frame::current();
-            with_objects(|o| {
-                if let Some(s) = o.seen.get_mut(&(_resource as usize)) {
-                    s.fills += 1;
-                    s.filled = frame;
-                    s.missing = _missing;
-                }
-            });
-        }
     }
     let frame = crate::frame::current();
     with_objects(|o| {
@@ -3737,8 +3248,6 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// views of its memory show); the copies go ahead of the next submission's
 /// lists ([`take_objects`]). Unchanged read-only planes can reuse their upload.
 pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
     if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
         add(VIDEO_SAME_SET, 1);
@@ -3747,8 +3256,6 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
         let address = windows.bound(at) as u64;
         video_plane(address, at, plane, set);
     }
-    #[cfg(feature = "diagnostics")]
-    add(VIDEO_US, began.elapsed().as_micros() as u64);
 }
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
@@ -3774,18 +3281,6 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
     }
 }
 
-/// Whether `resource`'s host copy gets its contents at the title's events
-/// (it is fed: [`feed`]), asked at a use (`crate::texture::used`).
-/// Counted, and with the check its memory is compared, once a frame, with
-/// its hash at the address's last event.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn serves(resource: crate::object::This) -> bool {
-    if !ANY_FED.load(Relaxed) || !crate::resource::host_copy_made(resource).is_some_and(|h| h.fed()) {
-        return false;
-    }
-    add(SERVED, 1);
-    true
-}
 
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
@@ -3878,20 +3373,9 @@ pub(crate) struct Drained {
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
-    #[cfg(feature = "diagnostics")]
-    {
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Relaxed) != frame {
-            settle(frame);
-            mips::frame();
-        }
-    }
     if !HAS_WORK.load(Ordering::Acquire) {
         return None;
     }
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
@@ -3929,13 +3413,9 @@ pub(crate) fn take() -> Option<Drained> {
     };
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
-    #[cfg(feature = "diagnostics")]
-    let now = crate::frame::current();
     for p in pending {
         let late = p.late;
         late.hosted.queued.fetch_sub(1, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
@@ -3947,8 +3427,6 @@ pub(crate) fn take() -> Option<Drained> {
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
-    #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
     Some(Drained { unbind, uploads, mirrors })
 }
 
@@ -3957,192 +3435,19 @@ pub(crate) fn shader_read() -> D3D12_RESOURCE_STATES {
     SHADER_READ
 }
 
-#[cfg(feature = "diagnostics")]
-const OVERLAP: usize = 0;
-#[cfg(feature = "diagnostics")]
-const OWN_WRITE: usize = 1;
-#[cfg(feature = "diagnostics")]
-const NOT_THERE: usize = 2;
-#[cfg(feature = "diagnostics")]
-const DOUBTS: usize = 3;
 
-/// Frames a doubt is followed before it is said to stand: no later event
-/// came at the entry's address (or, for an overlap, at either entry's).
-#[cfg(feature = "diagnostics")]
-const WAIT: u64 = 120;
 
-/// A doubt about an entry (address, the number of its event), and for an
-/// overlap the other entry; the frame it was found in and what was seen.
-#[cfg(feature = "diagnostics")]
-struct Doubt {
-    kind: usize,
-    entry: (u64, u64),
-    other: Option<(u64, u64)>,
-    found: u64,
-    seen: String,
-}
 
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Doubts {
-    open: Vec<Doubt>,
-    /// The open ones and those found standing: a doubt is followed once.
-    known: std::collections::HashSet<(usize, (u64, u64), Option<(u64, u64)>)>,
-}
 
-#[cfg(feature = "diagnostics")]
-static DOUBTED: Mutex<Option<Doubts>> = Mutex::new(None);
 
-/// Since the start, per kind of doubt: found, settled by a later event at
-/// the address, settled by the entry leaving (a release), standing after
-/// [`WAIT`] frames, not followed (over the bound); the most frames a
-/// settled one took.
-#[cfg(feature = "diagnostics")]
-static FOLLOWED: [[AtomicU64; 7]; DOUBTS] = [const { [const { AtomicU64::new(0) }; 7] }; DOUBTS];
-#[cfg(feature = "diagnostics")]
-const FOUND: usize = 0;
-#[cfg(feature = "diagnostics")]
-const SUPERSEDED: usize = 1;
-#[cfg(feature = "diagnostics")]
-const LEFT: usize = 2;
-#[cfg(feature = "diagnostics")]
-const STANDING: usize = 3;
-#[cfg(feature = "diagnostics")]
-const UNFOLLOWED: usize = 4;
-#[cfg(feature = "diagnostics")]
-const LONGEST: usize = 5;
-/// The frames the settled ones took, summed.
-#[cfg(feature = "diagnostics")]
-const TOOK: usize = 6;
 
-/// Doubts followed at once, at most.
-#[cfg(feature = "diagnostics")]
-const OPEN_BOUND: usize = 1 << 16;
 
-/// Follows a doubt about `entry` (and `other`) found in `frame`. Called
-/// with the registry's lock held.
-#[cfg(feature = "diagnostics")]
-fn follow(kind: usize, entry: (u64, u64), other: Option<(u64, u64)>, found: u64, seen: String) {
-    let mut d = DOUBTED.lock().unwrap_or_else(|e| e.into_inner());
-    let d = d.get_or_insert_with(Doubts::default);
-    if !d.known.insert((kind, entry, other)) {
-        return;
-    }
-    FOLLOWED[kind][FOUND].fetch_add(1, Relaxed);
-    if d.open.len() >= OPEN_BOUND {
-        d.known.remove(&(kind, entry, other));
-        FOLLOWED[kind][UNFOLLOWED].fetch_add(1, Relaxed);
-        return;
-    }
-    d.open.push(Doubt { kind, entry, other, found, seen });
-}
 
-/// How an entry stands against a doubt about its event `serial`: still
-/// that event's (`None`), or settled: by a later event at its address
-/// (true), by leaving the registry (false).
-#[cfg(feature = "diagnostics")]
-fn settled(r: &Registry, (address, serial): (u64, u64)) -> Option<bool> {
-    match r.entries.get(&address) {
-        Some(e) if e.serial == serial => None,
-        Some(_) => Some(true),
-        None => Some(false),
-    }
-}
 
-/// An entry as a log line says it.
-#[cfg(feature = "diagnostics")]
-fn described(r: &Registry, address: u64, frame: u64) -> String {
-    const KINDS: [&str; 4] = ["new address", "same address other levels", "same address another texture", "same texture again"];
-    match r.entries.get(&address) {
-        Some(e) => format!(
-            "{address:#x}+{:#x} (read {:#x}) first level {} of {}, by a {} event {} frames ago, description {:x?}",
-            e.shape.len,
-            e.shape.size,
-            e.first,
-            e.shape.layout.desc.mips,
-            KINDS[e.kind],
-            frame.saturating_sub(e.frame),
-            e.key,
-        ),
-        None => format!("{address:#x} (no entry)"),
-    }
-}
 
-/// Settles the doubts a later event or a release answered, and says the
-/// first that stood for [`WAIT`] frames.
-#[cfg(feature = "diagnostics")]
-fn settle(frame: u64) {
-    const SAID_BOUND: u64 = 32;
-    static SAID: [AtomicU64; DOUBTS] = [const { AtomicU64::new(0) }; DOUBTS];
-    let open = {
-        let mut d = DOUBTED.lock().unwrap_or_else(|e| e.into_inner());
-        match d.as_mut() {
-            Some(d) if !d.open.is_empty() => std::mem::take(&mut d.open),
-            _ => return,
-        }
-    };
-    with_registry(|r| {
-        let mut kept = Vec::with_capacity(open.len());
-        let mut done = Vec::new();
-        for doubt in open {
-            let answer = match doubt.other {
-                // An overlap stands while both entries are there and their
-                // ranges meet, whatever events came at their addresses (the
-                // same view written again leaves it as it was).
-                Some(other) if doubt.kind == OVERLAP => {
-                    let range = |a: u64| r.entries.get(&a).map(|e| (a, a + e.shape.len.max(1)));
-                    match (range(doubt.entry.0), range(other.0)) {
-                        (Some(a), Some(b)) => (a.1 <= b.0 || b.1 <= a.0).then_some(true),
-                        _ => Some(false),
-                    }
-                }
-                _ => settled(r, doubt.entry),
-            };
-            let took = frame.saturating_sub(doubt.found);
-            let count = &FOLLOWED[doubt.kind];
-            match answer {
-                Some(superseded) => {
-                    count[if superseded { SUPERSEDED } else { LEFT }].fetch_add(1, Relaxed);
-                    count[LONGEST].fetch_max(took, Relaxed);
-                    count[TOOK].fetch_add(took, Relaxed);
-                    done.push((doubt.kind, doubt.entry, doubt.other));
-                }
-                None if took >= WAIT => {
-                    count[STANDING].fetch_add(1, Relaxed);
-                    if SAID[doubt.kind].fetch_add(1, Relaxed) < SAID_BOUND {
-                        let what = [
-                            "an event named memory an entry of another start holds and neither has had a later event \
-                             or left (a release with no event, or shown ranges that overlap)",
-                            "a write of ours landed in an entry's range and it has had no later event (a level shown \
-                             before its bytes, or a release with no event)",
-                            "the levels an entry shows were not all there at its read and it has had no later event \
-                             or release (zeros shown where the bytes were missing)",
-                        ][doubt.kind];
-                        tracing::warn!(
-                            entry = %described(r, doubt.entry.0, frame),
-                            other = %doubt.other.map_or(String::new(), |(a, _)| described(r, a, frame)),
-                            seen = %doubt.seen,
-                            frames_since_found = took,
-                            "texture events: {what}, {WAIT} frames on"
-                        );
-                    }
-                }
-                None => kept.push(doubt),
-            }
-        }
-        let mut d = DOUBTED.lock().unwrap_or_else(|e| e.into_inner());
-        let d = d.get_or_insert_with(Doubts::default);
-        for key in done {
-            d.known.remove(&key);
-        }
-        // (Found during the settling: after the ones kept.)
-        kept.append(&mut d.open);
-        d.open = kept;
-    });
-}
 
 // Per-frame counts (diagnostics builds).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 mod at {
     /// Four, by [`super::NEW`] and the others.
     pub(super) const EVENTS: usize = 0;
@@ -4307,9 +3612,6 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    FRAME[i].fetch_add(n, Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
 }
 
@@ -4318,767 +3620,5 @@ pub(crate) fn nulled() {
     add(NULLED, 1);
 }
 
-/// Diagnostics: a slot showing a released texture is made null at the end
-/// of its linger, its record naming `view` (`crate::descriptor::host`
-/// `HostHeap::unmake_shown`); counted if that is a view of a mip handle the
-/// registry has a texture of its description for. Must be none: a making
-/// notes the slot under the handle's texture as it judges it ([`hold`]), so
-/// the slot lingers only after the handle's release, and a released
-/// handle's index comes back under another generation (`crate::mips`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn nulled_naming(view: Option<&View>) {
-    if let Some(view) = view
-        && let View::Placed(false, _, desc) = view
-        && crate::mips::is_handle(address(desc))
-        && peek_ready(view).is_some()
-    {
-        add(NULLED_NAMING, 1);
-    }
-}
 
-/// The frame lines.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    mips::report(frames);
-    waits_report(frames);
-    crate::texlevels::report(frames);
-    let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
-    let per = |i: usize| c[i] as f64 / frames;
-    let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (entries, slots) = with_registry(|r| (r.entries.len(), r.by_handle.len()));
-    let (waiting, mb_waiting) = with_queue(|q| (q.uploads.len(), q.bytes as f64 / 1e6));
-    tracing::debug!(
-        "  texture events per frame, placed views: new address {:.1}, same address other \
-         levels {:.1}, same address another texture {:.1}, same texture again {:.1}; read and detiled {:.2} MB by the \
-         texture thread in {:.2} ms, {:.2} MB by a drain in {:.2} ms ({:.1} uploads a drain reached first or over \
-         the upload bound), {:.2} reads thrown away (their memory released meanwhile); {:.2} ms in events; left to \
-         the texture object at their address: {:.1} of a texture the host writes, {:.1} of a resource object's memory; no \
-         console layout {:.2}, host texture refused {:.2}, not detiled {:.2}; reads of pieces not all there: an entry's \
-         by the texture thread {:.2}, by a drain {:.2}, a texture object's host copy's {:.2}; entries read \
-         with bytes of their shown levels not there {:.2}, {:.3} MB of them (zeros shown until a later event: \
-         followed, the line \"texture events followed\"); views of no \
-         memory (address 0: a mip slot's texture before its first levels), no entry, their slots null {:.2}",
-        per(EVENTS + NEW),
-        per(EVENTS + LEVELS),
-        per(EVENTS + OTHER),
-        per(EVENTS + AGAIN),
-        mb(BYTES_AT_EVENT),
-        c[LATE_US] as f64 / 1e3 / frames,
-        mb(BYTES_AT_DRAIN),
-        c[DRAIN_READ_US] as f64 / 1e3 / frames,
-        per(DEFERRED),
-        per(READ_RELEASED),
-        c[EVENT_US] as f64 / 1e3 / frames,
-        per(LEFT_HOST_WRITTEN),
-        per(LEFT_CREATED),
-        per(NO_LAYOUT),
-        per(REFUSED),
-        per(NOT_DETILED),
-        per(UNREADABLE),
-        per(UNREADABLE + 1),
-        per(UNREADABLE + 2),
-        per(MISSING_READS),
-        mb(MISSING_BYTES),
-        per(NO_MEMORY),
-    );
-    tracing::debug!(
-        "  texture events per frame: drains {:.2} ({:.1} subresource copies, {:.2} ms); records made with no host \
-         texture: another description {:.1}, no entry {:.1} (expected 0 in a settled frame), a mip handle with no \
-         texture yet (its creation view) {:.1} (null by design, not counted with them); views of another first level, clamped to the levels held \
-         {:.1}; events naming memory an entry of another start holds {:.2}, writes of ours into an entry's range \
-         {:.2} (each followed: the line \"texture events followed\")",
-        per(DRAINS),
-        per(COPIES),
-        c[DRAIN_US] as f64 / 1e3 / frames,
-        per(NO_TEXTURE_OTHER),
-        per(NO_TEXTURE_NONE),
-        per(CREATION_NULL),
-        per(CLAMPED),
-        per(OVERLAPS),
-        per(OWN_WRITES),
-    );
-    let by = |at: usize, n: usize| (0..n).map(|i| format!("{:.1}", per(at + i))).collect::<Vec<_>>().join("/");
-    let flips = c[FLIPS].max(1) as f64;
-    let most = HELD_MOST.each_ref().map(|n| n.swap(0, Relaxed));
-    tracing::debug!(
-        "  texture events per frame, host slots made from a record of the registry (by what the slot showed: the \
-         same texture/nothing/a texture, the record copied into the slot/another texture/the same texture in place, \
-         at other levels or the same (dropped and loaded again)/at another address, at other levels or the same (a \
-         fresh range's swap-in)): {}; of them and of the holds begun, written while a list that may run \
-         before the new texture's copy was unfinished (the copy not sent, or sent behind a submission not finished: \
-         a list could read the texture unfilled; the exposure without holds; the last two are held): {}; written \
-         with the copy not sent and nothing running on the card (no list could read it early; the last two held all \
-         the same): {}; holds begun again for a later texture {:.2}; \
-         flips {:.1}, held for {:.1} submissions (the most {}) and {:.2} frames (the most {}) on average; binds that \
-         found their slot held (the old texture shown, the record naming the new) {:.1}; given up: the slot made \
-         null (its old texture released; made from its record then) {:.2}, its record copied or of another texture \
-         now {:.2}, of a view not the registry's {:.2}, the texture left the registry {:.2}, its record written back \
-         to the view shown {:.2}, nothing made at the drain {:.2} (expected 0); held now {}; {:.3} ms of the drain's \
-         makings of due slots",
-        by(SLOT_MADE, SHOWED),
-        by(EXPOSED, SHOWED),
-        by(IDLE, SHOWED),
-        per(HELD_NEWER),
-        per(FLIPS),
-        c[HELD_SUBMISSIONS] as f64 / flips,
-        most[0],
-        c[HELD_FRAMES] as f64 / flips,
-        most[1],
-        per(HELD_BINDS),
-        per(GIVEN_UP + GAVE_UP_NOTHING),
-        per(GIVEN_UP + GAVE_UP_OTHER),
-        per(GIVEN_UP + GAVE_UP_OTHER_VIEW),
-        per(GIVEN_UP + GAVE_UP_NO_TEXTURE),
-        per(GIVEN_UP + GAVE_UP_REVERTED),
-        per(GIVEN_UP + GAVE_UP_NOT_MADE),
-        HOLDING.load(Relaxed),
-        c[FLIP_US] as f64 / 1e3 / frames,
-    );
-    let handles_waiting = with_registry(|r| r.waiting.values().map(Vec::len).sum::<usize>());
-    tracing::debug!(
-        "  texture events per frame, mip handles' textures exchanged before any drain sent them (waiting behind the \
-         handle's entry, which makings show until the drain that sends them) {:.2}: made the entry by that drain \
-         {:.2}, passed over for a later one {:.2}; makings judged on the entry while one waited {:.2}; waiting now \
-         {handles_waiting}; makings of a volume's view judged the same texture at another residency {:.2}",
-        per(HANDLE_WAITED),
-        per(HANDLE_SENT),
-        per(HANDLE_PASSED),
-        per(HANDLE_MADE_WAITING),
-        per(VOLUME_SAME),
-    );
-    tracing::debug!(
-        "  texture events per frame, slots showing a texture whose memory the title released (the console's slot \
-         names it until the title writes the slot): kept on it at the drain {:.2}; made from a record with a texture \
-         while they showed it: at once (another texture) {:.2}, held on it until the new copy runs first (the same \
-         texture) {:.2}; left on it by a record with no texture yet {:.2}; made null once the lists sent by then \
-         had finished and two frames gone by {:.2}, of them with a record naming a mip handle the registry has a \
-         texture for {:.2} (expected 0); showing one now {}",
-        per(LINGER_BEGUN),
-        per(LINGER_MADE),
-        per(LINGER_MADE + 1),
-        per(LINGER_KEPT),
-        per(NULLED),
-        per(NULLED_NAMING),
-        LINGERING.load(Relaxed),
-    );
-    let ended = c[FREED_ENDED].max(1) as f64;
-    let freed_most = FREED_MOST.each_ref().map(|n| n.swap(0, Relaxed));
-    let freed_held_now = freed().len();
-    tracing::debug!(
-        "  texture events per frame, view slots the title freed while they showed a texture of the registry or a \
-         released one (shown nothing of it from there on: the next record there is another view's) {:.2}; slots \
-         freed while held on their old texture for a record (among the holds given up for a view not the \
-         registry's) {:.2}; freed slots kept on what they showed until the title's pool has them back: begun \
-         {:.2}, freed again while held {:.2} (expected 0), ended made null as the slot went back to the pool {:.2}, \
-         held for {:.1} submissions (the most {}) and {:.2} frames (the most {}) on average; ended by a view \
-         written there while held {:.2} (expected 0); binds that found their slot so held (the old texture shown) \
-         {:.2}; held now {freed_held_now}",
-        per(FREED_SHOWING),
-        per(FREED_HELD),
-        per(FREED_BEGUN),
-        per(FREED_RENEWED),
-        per(FREED_ENDED),
-        c[FREED_SUBMISSIONS] as f64 / ended,
-        freed_most[0],
-        c[FREED_FRAMES] as f64 / ended,
-        freed_most[1],
-        per(FREED_WRITTEN),
-        per(FREED_BINDS),
-    );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
-    let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
-    let by_size = ALIVE_BY
-        .iter()
-        .map(|by| format!("{} ({:.0} MB)", by[0].load(Relaxed), by[1].load(Relaxed) as f64 / 1e6))
-        .collect::<Vec<_>>()
-        .join(", ");
-    tracing::debug!(
-        "  texture events per frame, releases: chunk releases {:.1}, pager unmaps {:.1}, mip handles released {:.1}; \
-         entries removed by all {:.2}, entries meeting a released range from before it left {:.2}, queued uploads \
-         dropped {:.2}, slots made null {:.2}; now {entries} entries (mip handles' among them), {slots} slots \
-         showing entries, {} host textures alive ({:.1} MB; by what each takes of its heap, up to 16/32/64/128/256 \
-         KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
-         the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
-         by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
-         another description than their footprints' {} (expected 0)",
-        per(RELEASES),
-        per(UNMAPS),
-        per(HANDLE_RELEASES),
-        per(REMOVED),
-        per(OVERLAP_LEFT),
-        per(DROPPED),
-        per(NULLED),
-        ALIVE[0].load(Relaxed),
-        ALIVE[1].load(Relaxed) as f64 / 1e6,
-        kinds(&MADE),
-        kinds(&RETIRED),
-        three(&MADE_BY),
-        NOT_MADE.load(Relaxed),
-        MADE_UNLIKE.load(Relaxed),
-    );
-    tracing::debug!(
-        "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
-         same set as the player's last {:.2}; planes uploaded {:.2}, into the textures placed views show {:.2} \
-         ({:.2} MB) and into the title's own objects {:.2} ({:.2} MB), {:.2} ms in the write-backs; planes with no \
-         texture at their address {:.2} (expected 0); textures at a plane not uploaded (no host copy yet, \
-         no console layout, or written by the host): placed views' {:.2}, the title's objects' {:.2}; write-backs \
-         that did nothing: no plane textures of its own (player+408) {:.2}, not playing (player+452) {:.2}, set \
-         index past the sets {:.2}",
-        per(VIDEO_WRITEBACKS),
-        per(VIDEO_SAME_SET),
-        per(VIDEO_PLANES),
-        per(VIDEO_TEXTURES),
-        mb(VIDEO_BYTES),
-        per(VIDEO_TEXTURES + 1),
-        mb(VIDEO_BYTES + 1),
-        c[VIDEO_US] as f64 / 1e3 / frames,
-        per(VIDEO_NO_TEXTURE),
-        per(VIDEO_LEFT),
-        per(VIDEO_LEFT + 1),
-        per(VIDEO_SKIP_NO_TEXTURES),
-        per(VIDEO_SKIP_NOT_PLAYING),
-        per(VIDEO_SKIP_SET),
-    );
-    let four = |i: usize| format!("{:.2}/{:.2}/{:.2}/{:.2}", per(i), per(i + 1), per(i + 2), per(i + 3));
-    tracing::debug!(
-        "  texture events per frame, texture objects the title fills (created at an address/committed/in a \
-         heap/for placed views at an object's memory): created {}; host copies made, filled from memory {} \
-         ({:.2} into the title's objects, {:.2} MB; {:.2} for placed views, {:.2} MB; not filled: \
-         the title's {:.2}, placed views' {:.2}; written by the host {:.2}); unmaps of textures {:.2}: of read \
-         locks {:.2}, with no lock mode (not through tex_unlock) of title-filled textures {:.2} (taken as writes) \
-         and of textures the host writes or wrote {:.2} (expected 0), not the last open map {:.2}; the last after \
-         a lock that may write {:.2} (of them with older maps kept open {:.2}): of a texture the host writes or \
-         wrote {:.2} (uploaded into its own host copy at the lock {:.2}, {:.2} MB; no host copy yet, its making \
-         fills it {:.2}; not uploaded: no console layout or upload memory {:.2}, depth or multisampled {:.2}, no \
-         lock mode stated: the count above; of them of a texture the host wrote by a copy {:.2}, of a texture a \
-         list recorded in a write state since its last such upload {:.2}: a GPU writer's bytes the lock did not \
-         write again are replaced), of one not \
-         following events {:.2}, uploaded {:.2} into the title's objects ({:.2} MB) and {:.2} into the \
-         textures placed views show ({:.2} MB), with no host copy (its making fills it) {:.2}; textures at its \
-         memory not uploaded (no host copy yet: its making fills it; no console layout, written by the host, or \
-         a texture for placed views that does not follow the object's events): the title's {:.2}, placed views' \
-         {:.2}; uses of a texture served by its \
-         events, video planes included {:.1}; events a fed texture missed \
-         (no upload memory, not detiled) {:.2} (expected 0)",
-        four(OBJECT_CREATED),
-        four(OBJECT_MADE),
-        per(MADE_TEXTURES + 1),
-        mb(MADE_BYTES + 1),
-        per(MADE_TEXTURES),
-        mb(MADE_BYTES),
-        per(MADE_LEFT + 1),
-        per(MADE_LEFT),
-        per(MADE_HOST_WROTE),
-        per(UNMAPS_SEEN),
-        per(UNMAP_READ),
-        per(UNMAP_NO_MODE),
-        per(UNMAP_NO_MODE + 1),
-        per(UNMAP_NOT_LAST),
-        per(UNMAPS_WRITTEN) + per(UNMAP_HOST) + per(UNMAP_NOT_EVENTED),
-        per(UNMAP_KEPT_OPEN),
-        per(UNMAP_HOST),
-        per(LOCK_TEXTURES + 1),
-        mb(LOCK_BYTES + 1),
-        per(LOCK_NO_HOST),
-        per(LOCK_LEFT + 1),
-        per(LOCK_EXCLUDED),
-        per(LOCK_OF_HOST_WROTE),
-        per(LOCK_GPU_WROTE),
-        per(UNMAP_NOT_EVENTED),
-        per(UNMAP_TEXTURES + 1),
-        mb(UNMAP_BYTES + 1),
-        per(UNMAP_TEXTURES),
-        mb(UNMAP_BYTES),
-        per(UNMAP_NO_HOST),
-        per(UNMAP_LEFT + 1),
-        per(UNMAP_LEFT),
-        per(SERVED),
-        per(EVENT_LOST),
-    );
-    let f = |k: usize| {
-        let n = |i: usize| FOLLOWED[k][i].load(Relaxed);
-        let settled = n(SUPERSEDED) + n(LEFT);
-        format!(
-            "found {}, settled by a later event at the address {} or by a release {} (the longest after {} frames, \
-             {:.1} on average), standing {} (expected 0), not followed {}",
-            n(FOUND),
-            n(SUPERSEDED),
-            n(LEFT),
-            n(LONGEST),
-            if settled > 0 { n(TOOK) as f64 / settled as f64 } else { 0.0 },
-            n(STANDING),
-            n(UNFOLLOWED)
-        )
-    };
-    let open = DOUBTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |d| d.open.len());
-    tracing::debug!(
-        "  texture events followed since the start (an entry doubted is settled by a later event at its address or \
-         by its release, or stands after {WAIT} frames; the first 32 standing of each kind are logged): events naming memory another entry holds (settled when the two ranges no \
-         longer meet, or one entry left) {}; writes of ours into an entry \
-         {}; shown levels not there at the entry's read (zeros shown until it is settled) {}; {open} followed now",
-        f(OVERLAP),
-        f(OWN_WRITE),
-        f(NOT_THERE),
-    );
-}
 
-/// Diagnostics: mip streaming followed per mip slot, and the title's
-/// stream-memory state, from the detours in `apps/delphinium` `hooks.rs`
-/// (`mip_counts`). A mip slot is named by the title's index (the u16 at
-/// texinfo+6, an index into `g_tex_mip_slots`). Read in the title's code.
-/// A level here is a
-/// level count, as the title keeps them (more is finer; 0 none).
-#[cfg(feature = "diagnostics")]
-pub mod mips {
-    use std::collections::{HashMap, VecDeque};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    /// A load then a drop of a slot, or the reverse, this many frames apart
-    /// or fewer, is a reversal.
-    const REVERSAL: u64 = 120;
-    /// Events of a slot kept for its history.
-    const HISTORY: usize = 12;
-
-    /// The title's addresses (absolute) the counts read.
-    #[derive(Clone, Copy, Debug)]
-    pub struct Globals {
-        /// `g_tex_mip_slots`: a pointer to the 16-byte slots.
-        pub slots: usize,
-        /// `g_tex_mip_class_table`: 56-byte classes.
-        pub classes: usize,
-        /// The three job limits (u32, 4 apart).
-        pub limits: usize,
-        /// `g_mem_stream_starved` (u8), `g_mem_stream_pressure` (u8),
-        /// `g_mem_stream_pressure_reserve` (u64 bytes),
-        /// `g_mem_stream_pool_used` (u64 bytes), `g_mem_stream_pool_budget`
-        /// (u64 bytes), `g_frame_step_ms_q` (u32).
-        pub starved: usize,
-        pub pressure: usize,
-        pub reserve: usize,
-        pub used: usize,
-        pub budget: usize,
-        pub step: usize,
-        /// The streaming tick's viewport (f32 field of view, f32 aspect,
-        /// u32 width); four f32 (the projected scale at 3840x2160, the
-        /// current viewport's, exp2(-mip bias) and its square); the
-        /// samplers' global mip bias (f32).
-        pub view: usize,
-        pub scales: usize,
-        pub mip_bias: usize,
-        /// The streaming motion state (`tex_stream_motion_state_update_q`):
-        /// +0x10 the speed (f32), +0x1D the byte that lets a rising band
-        /// be lowered at speed, +0x30 the speed it is lowered from (f32).
-        pub motion: usize,
-    }
-
-    static AT: std::sync::OnceLock<Globals> = std::sync::OnceLock::new();
-
-    /// The detours are placed; `at` the title's addresses.
-    pub fn hooked(at: Globals) {
-        let _ = AT.set(at);
-    }
-
-    /// # Safety
-    /// `at` is a title address of a live `T`.
-    unsafe fn read<T: Copy>(at: usize) -> T {
-        // SAFETY: as the caller says.
-        unsafe { std::ptr::read_volatile(at as *const T) }
-    }
-
-    /// A slot's (texture, requested +12, last queued +13, resident +14).
-    fn slot(at: &Globals, index: u16) -> Option<(usize, u8, u8, u8)> {
-        // SAFETY: the title's slot array pointer and, when set, its slots
-        // (the index is the title's own).
-        unsafe {
-            let base = read::<usize>(at.slots);
-            if base == 0 {
-                return None;
-            }
-            let s = base + 16 * usize::from(index);
-            Some((read::<usize>(s), read::<u8>(s + 12), read::<u8>(s + 13), read::<u8>(s + 14)))
-        }
-    }
-
-    #[derive(Default)]
-    struct Slot {
-        /// (frame, event): `+n` / `-n` a swap-in to n levels (a load, a
-        /// drop), `=n` one with no change, `?n` asked for n.
-        history: VecDeque<(u64, char, u8)>,
-        /// The last swap-in's level, its direction (1 load, -1 drop) and
-        /// frame.
-        level: Option<u8>,
-        direction: i8,
-        changed: u64,
-        /// Since the last line: swap-ins, reversals; since the start:
-        /// reversals.
-        swaps: u32,
-        reversals: u32,
-        reversals_all: u64,
-        /// The texture's width, height, format (the title's code) and
-        /// levels, from its `rage_tex_desc` at the last swap-in.
-        shape: (u16, u16, u8, u8),
-    }
-
-    impl Slot {
-        fn note(&mut self, frame: u64, what: char, level: u8) {
-            if self.history.len() == HISTORY {
-                self.history.pop_front();
-            }
-            self.history.push_back((frame, what, level));
-        }
-    }
-
-    static SLOTS: Mutex<Option<HashMap<u16, Slot>>> = Mutex::new(None);
-
-    fn with_slot<R>(index: u16, f: impl FnOnce(&mut Slot) -> R) -> R {
-        let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        f(g.get_or_insert_with(HashMap::new).entry(index).or_default())
-    }
-
-    /// Counts since the last line.
-    #[derive(Clone, Copy)]
-    #[repr(usize)]
-    enum N {
-        /// `tex_mip_job_add_entry_q`: asked; added, refused for the job's
-        /// pages, refused for its ring; asks for more levels than the
-        /// slot's last queued, for fewer.
-        Asked,
-        Added,
-        AskPages,
-        AskRing,
-        AskMore,
-        AskFewer,
-        /// `tex_mip_request_eligible_q`: calls; refusals unforced by the
-        /// fresh-load limit, the entry limit, the page limit, one job per
-        /// texture; refusals with force (one job per texture).
-        Eligible,
-        RefusedFresh,
-        RefusedEntries,
-        RefusedPages,
-        RefusedOneJob,
-        RefusedForced,
-        /// Swap-ins: loads, drops, no change.
-        Loads,
-        Drops,
-        Same,
-        /// Reversals of a slot.
-        Reversals,
-        /// `tex_stream_budget_lower_caps`: calls with a shortfall, the
-        /// shortfall's bytes, the bytes the lowered caps save.
-        LowerCalls,
-        LowerShortfall,
-        LowerSaved,
-        /// `tex_stream_handle_release` of a live handle inside
-        /// `tex_stream_records_expire_q` (a record timed out); elsewhere;
-        /// `tex_stream_record_init_q` calls (records made).
-        Expired,
-        ReleasedElsewhere,
-        RecordsMade,
-        /// `tex_stream_owner_set_band` changes: to a finer band, to a
-        /// coarser one (band 4, none, the coarsest).
-        BandFiner,
-        BandCoarser,
-        /// Frames sampled; of them with the starved byte set, with
-        /// pressure.
-        Frames,
-        StarvedFrames,
-        PressureFrames,
-        Count,
-    }
-
-    static C: [AtomicU64; N::Count as usize] = [const { AtomicU64::new(0) }; N::Count as usize];
-    /// The frame step's least and most over the frames sampled.
-    static STEP: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
-    /// Frames sampled in which the title's speed was at or over the one
-    /// it lowers rising bands from, with the byte that lets it set; and
-    /// the greatest speed sampled, in thousandths.
-    static AT_SPEED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-    fn add(n: N, v: u64) {
-        C[n as usize].fetch_add(v, Relaxed);
-    }
-
-    /// `tex_mip_job_add_entry_q(job, texinfo, target, prio)` returned
-    /// `outcome`; `queued` is the slot's +13 byte before the call.
-    pub fn asked(texinfo: usize, target: u8, queued: u8, outcome: u32) {
-        add(N::Asked, 1);
-        add(
-            match outcome {
-                0 => N::Added,
-                1 => N::AskPages,
-                _ => N::AskRing,
-            },
-            1,
-        );
-        if target > queued {
-            add(N::AskMore, 1);
-        } else if target < queued {
-            add(N::AskFewer, 1);
-        }
-        // SAFETY: the title's texinfo, alive through its own call.
-        let index = unsafe { read::<u16>(texinfo + 6) };
-        let frame = crate::frame::current();
-        with_slot(index, |s| s.note(frame, '?', target));
-    }
-
-    /// The slot's +13 byte (last queued), before `tex_mip_job_add_entry_q`.
-    pub fn queued(texinfo: usize) -> u8 {
-        let Some(at) = AT.get() else { return 0 };
-        // SAFETY: the title's texinfo, alive through its own call.
-        let index = unsafe { read::<u16>(texinfo + 6) };
-        slot(at, index).map_or(0, |s| s.2)
-    }
-
-    /// `tex_mip_request_eligible_q(class, slot, job, target, force)`
-    /// returned `passed`.
-    pub fn eligible(class: u32, index: u16, job: usize, target: u8, force: bool, passed: bool) {
-        add(N::Eligible, 1);
-        if passed {
-            return;
-        }
-        if force {
-            add(N::RefusedForced, 1);
-            return;
-        }
-        let Some(at) = AT.get() else { return };
-        // SAFETY: the title's job, classes and limits, as the function
-        // read them (`MipCounts::eligible`).
-        let (fresh_n, entries, pages, limits, n) = unsafe {
-            let job = |o: usize| read::<u32>(job + o);
-            let limits = [read::<u32>(at.limits), read::<u32>(at.limits + 4), read::<u32>(at.limits + 8)];
-            let n = (read::<u32>(at.classes + 56 * (class as usize & 0xFFF) + 4) >> 24) & 7;
-            (job(0x90), job(0x70), job(0x74), limits, n)
-        };
-        let requested = slot(at, index).map_or(0, |s| s.1);
-        let why = if (requested == 0 || n >= u32::from(target)) && fresh_n >= limits[0] {
-            N::RefusedFresh
-        } else if entries >= limits[1] {
-            N::RefusedEntries
-        } else if pages > limits[2] {
-            N::RefusedPages
-        } else {
-            N::RefusedOneJob
-        };
-        add(why, 1);
-    }
-
-    /// `tex_mip_swap_in_levels(texinfo, entry)` returned: the slot's
-    /// texture took `wanted` levels.
-    pub fn swapped(texinfo: usize, wanted: u8) {
-        let Some(at) = AT.get() else { return };
-        // SAFETY: the title's texinfo, alive through its own call.
-        let index = unsafe { read::<u16>(texinfo + 6) };
-        let Some((texture, _, _, _)) = slot(at, index) else { return };
-        // SAFETY: the slot's texture object (checked non-null), whose
-        // `rage_tex_desc` is at +0x38.
-        let shape = (texture != 0).then(|| unsafe {
-            let d = texture + 0x38;
-            (read::<u16>(d), read::<u16>(d + 2), read::<u8>(d + 7), read::<u8>(d + 10))
-        });
-        let frame = crate::frame::current();
-        let reversed = with_slot(index, |s| {
-            if let Some(shape) = shape {
-                s.shape = shape;
-            }
-            s.swaps += 1;
-            let direction: i8 = match s.level {
-                Some(was) if wanted > was => 1,
-                Some(was) if wanted < was => -1,
-                _ => 0,
-            };
-            s.note(frame, ['-', '=', '+'][(direction + 1) as usize], wanted);
-            s.level = Some(wanted);
-            if direction == 0 {
-                add(N::Same, 1);
-                return false;
-            }
-            add(if direction > 0 { N::Loads } else { N::Drops }, 1);
-            let reversed = s.direction == -direction && frame.saturating_sub(s.changed) <= REVERSAL;
-            if reversed {
-                s.reversals += 1;
-                s.reversals_all += 1;
-            }
-            (s.direction, s.changed) = (direction, frame);
-            reversed
-        });
-        if reversed {
-            add(N::Reversals, 1);
-        }
-    }
-
-    /// `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`: `saved`
-    /// moved by `delta` bytes.
-    pub fn lowered(shortfall: i64, delta: i64) {
-        if shortfall == 0 {
-            return;
-        }
-        add(N::LowerCalls, 1);
-        add(N::LowerShortfall, shortfall.unsigned_abs());
-        add(N::LowerSaved, delta.unsigned_abs());
-    }
-
-    thread_local! {
-        static EXPIRING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-
-    /// The calling thread enters (true) or leaves `tex_stream_records_expire_q`.
-    pub fn expiring(entering: bool) {
-        EXPIRING.set(if entering { EXPIRING.get() + 1 } else { EXPIRING.get().saturating_sub(1) });
-    }
-
-    /// `tex_stream_handle_release(handle)` of a live handle.
-    pub fn released() {
-        add(if EXPIRING.get() > 0 { N::Expired } else { N::ReleasedElsewhere }, 1);
-    }
-
-    /// `tex_stream_record_init_q` was called.
-    pub fn record_made() {
-        add(N::RecordsMade, 1);
-    }
-
-    /// `tex_stream_owner_set_band(owner, band)` from band `old` (bands
-    /// 0..3, 3 the finest; 4 none).
-    pub fn band_set(old: u8, new: u8) {
-        let rank = |b: u8| if b >= 4 { -1 } else { i32::from(b) };
-        match rank(new).cmp(&rank(old)) {
-            std::cmp::Ordering::Greater => add(N::BandFiner, 1),
-            std::cmp::Ordering::Less => add(N::BandCoarser, 1),
-            std::cmp::Ordering::Equal => {}
-        }
-    }
-
-    /// Once a frame (the frame's first drain of the texture events): the
-    /// starved and pressure bytes and the frame step, sampled.
-    pub(crate) fn frame() {
-        let Some(at) = AT.get() else { return };
-        // SAFETY: the title's globals.
-        let (starved, pressure, step) = unsafe { (read::<u8>(at.starved), read::<u8>(at.pressure), read::<u32>(at.step)) };
-        add(N::Frames, 1);
-        add(N::StarvedFrames, u64::from(starved != 0));
-        add(N::PressureFrames, u64::from(pressure != 0));
-        STEP[0].fetch_min(u64::from(step), Relaxed);
-        STEP[1].fetch_max(u64::from(step), Relaxed);
-        // SAFETY: the title's globals.
-        let (speed, lets, from) =
-            unsafe { (read::<f32>(at.motion + 0x10), read::<u8>(at.motion + 0x1D), read::<f32>(at.motion + 0x30)) };
-        AT_SPEED[0].fetch_add(u64::from(lets == 1 && speed >= from), Relaxed);
-        AT_SPEED[1].fetch_max((speed.max(0.0) * 1000.0) as u64, Relaxed);
-    }
-
-    /// The lines, at each report.
-    pub(crate) fn report(frames: f64) {
-        let Some(at) = AT.get() else { return };
-        let c: [u64; N::Count as usize] = std::array::from_fn(|i| C[i].swap(0, Relaxed));
-        let per = |n: N| c[n as usize] as f64 / frames;
-        let step = [STEP[0].swap(u64::MAX, Relaxed), STEP[1].swap(0, Relaxed)];
-        // SAFETY: the title's globals.
-        let (starved, pressure, reserve, used, budget, step_now) = unsafe {
-            (
-                read::<u8>(at.starved),
-                read::<u8>(at.pressure),
-                read::<u64>(at.reserve),
-                read::<u64>(at.used),
-                read::<u64>(at.budget),
-                read::<u32>(at.step),
-            )
-        };
-        let mb = |b: u64| b as f64 / (1 << 20) as f64;
-        let (changed, reversing, reversals, mut top) = {
-            let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-            let slots = g.get_or_insert_with(HashMap::new);
-            let changed = slots.values().filter(|s| s.swaps > 0).count();
-            let reversing = slots.values().filter(|s| s.reversals > 0).count();
-            let reversals: u64 = slots.values().map(|s| u64::from(s.reversals)).sum();
-            let mut top: Vec<(u16, u32, u64, (u16, u16, u8, u8), String)> = slots
-                .iter()
-                .filter(|(_, s)| s.reversals > 0)
-                .map(|(&i, s)| {
-                    let history: Vec<String> = s.history.iter().map(|&(f, w, l)| format!("{w}{l}@{f}")).collect();
-                    (i, s.reversals, s.reversals_all, s.shape, history.join(" "))
-                })
-                .collect();
-            for s in slots.values_mut() {
-                s.swaps = 0;
-                s.reversals = 0;
-            }
-            (changed, reversing, reversals, std::mem::take(&mut top))
-        };
-        top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
-        tracing::debug!(
-            "  mip slots: changed {changed} (swap-ins per frame: loads {:.1}, drops {:.1}, no change {:.1}); reversed \
-             within {REVERSAL} frames {reversing} slots, {reversals} times; asks per frame {:.1} (added {:.1}, refused \
-             for the job's pages {:.2}, its ring {:.2}; for more levels than last queued {:.1}, fewer {:.1}); \
-             eligibility per frame {:.1}, refused unforced by the fresh-load limit {:.2}, the entry limit {:.2}, the \
-             page limit {:.2}, one job per texture {:.2}, forced {:.2}",
-            per(N::Loads),
-            per(N::Drops),
-            per(N::Same),
-            per(N::Asked),
-            per(N::Added),
-            per(N::AskPages),
-            per(N::AskRing),
-            per(N::AskMore),
-            per(N::AskFewer),
-            per(N::Eligible),
-            per(N::RefusedFresh),
-            per(N::RefusedEntries),
-            per(N::RefusedPages),
-            per(N::RefusedOneJob),
-            per(N::RefusedForced),
-        );
-        // SAFETY: the title's globals.
-        let (view, scales, bias) = unsafe {
-            (read::<[f32; 2]>(at.view), read::<[f32; 4]>(at.scales), read::<f32>(at.mip_bias))
-        };
-        // SAFETY: the same.
-        let width = unsafe { read::<u32>(at.view + 8) };
-        tracing::debug!(
-            "  mip stream scales, as the title holds them now: viewport {width} wide, aspect {:.3}, field of view \
-             {:.2}; projected scale {:.4} against {:.4} at 3840x2160 (the scan's distance scale {:.3}); the \
-             samplers' global mip bias {bias:.3}, so the bands' scale {:.3}; the title's speed at or over the \
-             one it lowers rising bands from ({:.2}) in {} of {} frames, the greatest {:.2}",
-            view[1],
-            view[0],
-            scales[1],
-            scales[0],
-            if scales[0] != 0.0 { scales[1] / scales[0] } else { 0.0 },
-            scales[3],
-            // SAFETY: the title's global.
-            unsafe { read::<f32>(at.motion + 0x30) },
-            AT_SPEED[0].swap(0, Relaxed),
-            c[N::Frames as usize],
-            AT_SPEED[1].swap(0, Relaxed) as f64 / 1000.0,
-        );
-        tracing::debug!(
-            "  mip stream memory: starved now {starved}, in {} of {} frames; pressure now {pressure}, in {} frames; \
-             reserve {:.1} MB; pool used {:.1} MB of a budget of {:.1} MB; frame step {step_now} ms (least {}, most \
-             {}); budget lowering per frame {:.2} calls, shortfall {:.2} MB, saved {:.2} MB; records timed out per \
-             frame {:.1}, other handle releases {:.1}, records made {:.1}; owner band changes per frame finer {:.1}, \
-             coarser {:.1}",
-            c[N::StarvedFrames as usize],
-            c[N::Frames as usize],
-            c[N::PressureFrames as usize],
-            mb(reserve),
-            mb(used),
-            mb(budget),
-            if step[0] == u64::MAX { 0 } else { step[0] },
-            step[1],
-            per(N::LowerCalls),
-            mb(c[N::LowerShortfall as usize]) / frames,
-            mb(c[N::LowerSaved as usize]) / frames,
-            per(N::Expired),
-            per(N::ReleasedElsewhere),
-            per(N::RecordsMade),
-            per(N::BandFiner),
-            per(N::BandCoarser),
-        );
-        for (index, reversals, all, (w, h, format, levels), history) in top.iter().take(16) {
-            tracing::debug!(
-                "  mip slot {index} reversed {reversals} times ({all} since the start): {w}x{h} format {format} {levels} \
-                 levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
-            );
-        }
-    }
-}

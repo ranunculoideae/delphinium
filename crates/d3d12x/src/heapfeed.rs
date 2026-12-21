@@ -301,7 +301,6 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len)` without introducing any gap.
 #[inline]
-#[cfg(test)]
 fn can_coalesce_span(
     prev_arena: Option<usize>,
     prev_offset: u64,
@@ -327,6 +326,14 @@ impl FeedState {
     fn push_queued(&mut self, slot_flag: &AtomicBool, piece: Piece, at: u64, len: u64) {
         let Piece { buffer, offset, arena, .. } = piece;
         let seq = next_seq();
+        if let Some(last) = self.queued.last_mut()
+            && let Some(merged_len) =
+                can_coalesce_span(last.arena, last.offset, last.at, last.len, arena, offset, at, len)
+        {
+            last.len = merged_len;
+            last.seq = seq;
+            return;
+        }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { buffer, offset, arena, at, len, seq });
         if was_empty {
@@ -536,7 +543,7 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> impl Iterator<Ite
 fn written_local(start: usize, from: usize, to: usize, event: Event, report: bool) {
     // Copies larger than this release `slot.feed` across the WC `memcpy` (`take`)
     // so `delphinium-submit` (`take_for_send`) never stalls behind large title writes.
-    const UNLOCK_FROM: usize = 512;
+    const UNLOCK_FROM: usize = 8192;
     with_thread_slot(|slot| {
         let mut at = from;
         let mut made: Option<Made> = None;

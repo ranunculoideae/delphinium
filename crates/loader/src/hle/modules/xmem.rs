@@ -953,8 +953,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
-    #[cfg(feature = "diagnostics")]
-    count_change(n, !pages.is_null());
     let mut physical = physical();
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
@@ -1048,33 +1046,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
-    static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
-/// Diagnostics: an `XMemMapPhysicalPages` call of `n` pages, mapping them
-/// (`map`) or clearing them, counted by who called: the scattered mapping,
-/// or the title from where it returns to (taken from the stack; first frame
-/// skipped is this function, the second `XMemMapPhysicalPages`).
-#[cfg(feature = "diagnostics")]
-#[inline(never)]
-fn count_change(n: usize, map: bool) {
-    let origin = if IN_SCATTER.get() {
-        d3d12x::MappingOrigin::Scatter
-    } else {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame.
-        let found = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1;
-        d3d12x::MappingOrigin::Title {
-            at: if found { frame as usize } else { 0 },
-            image: crate::hle::runtime::main_image().unwrap_or(0),
-        }
-    };
-    d3d12x::mapping_change(origin, map, n as u64);
-}
 
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`d3d12x::regions::duplicate_pool_tile_bytes`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
@@ -1192,32 +1164,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     // away whole and maps the rest again; a title thread touching the rest
     // in that moment faults, waits and goes on
     // (`d3d12x::title_memory_remapping`'s handler).
-    #[cfg(feature = "diagnostics")]
-    {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (addresses, pages) = unsafe {
-            (std::slice::from_raw_parts(addresses, n), (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)))
-        };
-        let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
-        let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
-            .count();
-        d3d12x::mapping_note(0, 1);
-        d3d12x::mapping_note(1, n as u64);
-        d3d12x::mapping_note(2, runs as u64);
-    }
     // The runs' calls below are counted as the scattered mapping's.
-    #[cfg(feature = "diagnostics")]
-    let _scattering = {
-        struct Scattering;
-        impl Drop for Scattering {
-            fn drop(&mut self) {
-                IN_SCATTER.set(false);
-            }
-        }
-        IN_SCATTER.set(true);
-        Scattering
-    };
     // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
     let address = |i: usize| unsafe { *addresses.add(i) };
     // SAFETY: as above.

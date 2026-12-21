@@ -259,10 +259,6 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // That state is put back as the thread started.
     let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
     // Ahead of the title's notices, which may write the watched words.
-    #[cfg(feature = "diagnostics")]
-    if reason == DLL_THREAD_ATTACH {
-        crate::tls_watch::arm_this_thread();
-    }
     // Starts in load order, ends in reverse, as the Windows loader does.
     let notify_one = |(image, dll_main): &(Arc<LoadedImage>, bool)| {
         // SAFETY: attached images have their imports bound.

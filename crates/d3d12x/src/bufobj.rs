@@ -87,15 +87,6 @@ pub(crate) enum Out {
 
 const OUTS: usize = 6;
 
-#[cfg(feature = "diagnostics")]
-const OUT_WORDS: [&str; OUTS] = [
-    "a GPU-write bind",
-    "the readback mark",
-    "memory partly outside the two heaps",
-    "over memory another registered buffer holds",
-    "an API resource made for it",
-    "a readback object (the GPU's, copied back behind its writers)",
-];
 
 /// Why an object left the class.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,21 +106,14 @@ pub(crate) enum Leave {
 
 const LEAVES: usize = 4;
 
-#[cfg(feature = "diagnostics")]
-const LEAVE_WORDS: [&str; LEAVES] = [
-    "a read lock",
-    "shader writes declared",
-    "a copy's destination",
-    "a write of the layer's",
-];
 
 /// A buffer object of the class (or one that left it).
 pub(crate) struct Object {
     pub(crate) start: usize,
     pub(crate) len: usize,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     bind: u16,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     mem_flags: u16,
     heap: Heap,
     /// 0 while in the class, else the [`Leave`] it left by.
@@ -153,9 +137,6 @@ pub(crate) struct Object {
     copy_kind: AtomicU8,
     /// Cached weak handle to this object's current shadow entry.
     shadow: std::sync::Mutex<Option<std::sync::Weak<crate::shadow::Shadow>>>,
-    /// The title's frames above the creation.
-    #[cfg(feature = "diagnostics")]
-    chain: [u64; crate::writers::DEPTH],
 }
 
 /// Only dedicated objects of the existing lock-written class own the
@@ -199,8 +180,6 @@ impl Object {
             borrowed,
             copy_kind: AtomicU8::new(0),
             shadow: std::sync::Mutex::new(None),
-            #[cfg(feature = "diagnostics")]
-            chain: crate::writers::title_chain(),
         })
     }
 
@@ -303,39 +282,6 @@ impl Object {
         self.relinquish();
         add(LEFT + why as usize - 1, 1);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
-        #[cfg(feature = "diagnostics")]
-        {
-            static SAID: std::sync::Mutex<Vec<(u8, [u64; crate::writers::DEPTH])>> = std::sync::Mutex::new(Vec::new());
-            let first = {
-                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                let key = (why as u8, self.chain);
-                let first = !said.contains(&key);
-                if first {
-                    said.push(key);
-                }
-                first
-            };
-            if first {
-                tracing::warn!(
-                    address = format_args!("{:#x}", self.start),
-                    size = self.len,
-                    bind = format_args!("{:#x}", self.bind),
-                    mem_flags = format_args!("{:#x}", self.mem_flags),
-                    heap = ?self.heap,
-                    used = self.copy_kind.load(Relaxed) != 0,
-                    created_by = crate::writers::chain_text(&self.chain),
-                    "buffer objects: an object left the class ({}), mirrored from now on (said once per reason and \
-                     creation chain; counted)",
-                    LEAVE_WORDS[why as usize - 1]
-                );
-            }
-        }
-    }
-
-    /// Diagnostics: the title's frames above its creation.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn chain(&self) -> [u64; crate::writers::DEPTH] {
-        self.chain
     }
 
     /// Its copy is made: the first use.
@@ -816,10 +762,6 @@ static OBJECTS: ObjectIndex = ObjectIndex::new();
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature = "diagnostics")]
-fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
-    OBJECTS.read()
-}
 
 /// Whether any object was registered.
 #[inline]
@@ -1152,7 +1094,7 @@ fn add(what: usize, n: u64) {
 // ----- The miss count -----
 
 /// What an address the miss count found is.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum Miss {
@@ -1164,257 +1106,17 @@ pub(crate) enum Miss {
 
 const MISSES: usize = 2;
 
-#[cfg(feature = "diagnostics")]
-const MISS_WORDS: [&str; MISSES] = ["begun inside a registered buffer and ending beyond it", "nothing known"];
 
-/// The misses since the start by who asked and what the address was.
-#[cfg(feature = "diagnostics")]
-static MISSED: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, [u64; MISSES])>> =
-    std::sync::Mutex::new(Vec::new());
 
-/// Whether `[address, address + len)` is an ask the miss count takes: the
-/// address in one of the two heaps.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn counts_miss(address: usize) -> bool {
-    crate::regions::in_wc_heap(address, 0) || crate::regions::in_coherent(address, 0)
-}
 
-/// An ask for `[address, address + len)` made at `who` found no registered
-/// object; `what` the address is. Counted; the first of each pair said
-/// with its address.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn missed(address: usize, len: usize, who: &'static std::panic::Location<'static>, what: Miss) {
-    add(MISS + what as usize, 1);
-    let first = {
-        let mut by = MISSED.lock().unwrap_or_else(|e| e.into_inner());
-        match by.iter_mut().find(|e| std::ptr::eq(e.0, who)) {
-            Some(e) => {
-                e.1[what as usize] += 1;
-                e.1[what as usize] == 1
-            }
-            None => {
-                let mut n = [0; MISSES];
-                n[what as usize] = 1;
-                by.push((who, n));
-                true
-            }
-        }
-    };
-    if first {
-        tracing::debug!(
-            address = format_args!("{address:#x}"),
-            len,
-            asked_at = %who,
-            reservation = crate::regions::describe(crate::regions::base_of(address)),
-            "buffer objects: an ask in the two heaps found no registered object ({}; said once per asker and kind; \
-             counted)",
-            MISS_WORDS[what as usize]
-        );
-    }
-}
 
 // ----- The open-lock count -----
 
-/// The objects used under an open lock, by start: (bytes, bind, lists that
-/// used it recorded while a write lock on it was open, of them submitted
-/// with it still open, its creation chain).
-#[cfg(feature = "diagnostics")]
-static OPEN_USES: std::sync::Mutex<BTreeMap<usize, (usize, u16, u64, u64, [u64; crate::writers::DEPTH])>> =
-    std::sync::Mutex::new(BTreeMap::new());
 
-/// A list used `object` while a write lock on it was open (once per list
-/// and object: `crate::host::HostList::note_open_use`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn used_open(object: &Object) {
-    add(USES_OPEN, 1);
-    let mut map = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map.entry(object.start).or_insert((object.len, object.bind, 0, 0, object.chain));
-    e.2 += 1;
-}
 
-/// A list that used `objects` under open locks is being submitted: those
-/// whose lock is open still are counted (must be 0).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn submitting(objects: Vec<Arc<Object>>) {
-    for o in objects.iter().filter(|o| o.lock_open() && o.in_class()) {
-        add(SUBMITTED_OPEN, 1);
-        let first = {
-            let mut map = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
-            let e = map.entry(o.start).or_insert((o.len, o.bind, 0, 0, o.chain));
-            e.3 += 1;
-            e.3 == 1
-        };
-        if first {
-            tracing::debug!(
-                address = format_args!("{:#x}", o.start),
-                size = o.len,
-                bind = format_args!("{:#x}", o.bind),
-                created_by = crate::writers::chain_text(&o.chain),
-                "buffer objects: a list that uses an object was submitted while a write lock on it was open (said once \
-                 per object; counted)"
-            );
-        }
-    }
-}
 
 // ----- The report -----
 
-/// The frame lines (diagnostics; `crate::wcheap::report`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    use std::sync::Mutex;
-    static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
-    let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
-    let d: [u64; N] = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let d = std::array::from_fn(|i| ever[i] - last[i]);
-        *last = ever;
-        d
-    };
-    let per = |i: usize| d[i] as f64 / frames;
-    let mb = |i: usize| d[i] as f64 / 1e6 / frames;
-    let (alive, alive_bytes, left, left_bytes, used) = {
-        let table = objects();
-        let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for o in table.map.values() {
-            if o.in_class() {
-                v.0 += 1;
-                v.1 += o.len as u64;
-                v.4 += u64::from(o.copy_kind.load(Relaxed) != 0);
-            } else {
-                v.2 += 1;
-                v.3 += o.len as u64;
-            }
-        }
-        v
-    };
-    let [copies, copy_bytes] = crate::shadow::uploaded_copies();
-    tracing::debug!(
-        "  buffer objects: now {alive} in the class ({:.1} MB), {used} of them used, {copies} \
-         copies holding {:.1} MB of the card's memory (each on 64 KiB); {left} registered that left the class ({:.1} \
-         MB); per frame created in the write-combined heap {:.1} ({:.2} MB), in the coherent heap {:.1} ({:.2} MB); \
-         registered by the API's creation {:.1}, at the creation's return {:.1}; candidates left out: a GPU-write bind \
-         {:.1}, the readback mark {:.1}, memory elsewhere {:.1}, readback objects (the GPU's) {:.1}; released {:.1}; since \
-         the start {} objects let go at a creation over them (release not seen; expected 0), {} other buffers registered over an object (expected 0)",
-        alive_bytes as f64 / 1e6,
-        copy_bytes as f64 / 1e6,
-        left_bytes as f64 / 1e6,
-        per(CREATED + Heap::WcHeap as usize),
-        mb(CREATED_BYTES + Heap::WcHeap as usize),
-        per(CREATED + Heap::Coherent as usize),
-        mb(CREATED_BYTES + Heap::Coherent as usize),
-        per(BY_API),
-        per(AT_RETURN),
-        per(OUT + Out::GpuWrite as usize),
-        per(OUT + Out::Readback as usize),
-        per(OUT + Out::Elsewhere as usize),
-        per(OUT + Out::ReadbackObject as usize),
-        per(RELEASED),
-        ever[STALE],
-        ever[OVERLAID],
-    );
-    let (borrowed, borrowed_bytes) = {
-        let table = objects();
-        table.map.values().filter(|o| o.borrowed).fold((0u64, 0u64), |(n, b), o| (n + 1, b + o.len as u64))
-    };
-    let outs: Vec<String> = (0..OUTS)
-        .map(|i| format!("{} {:.2} ({} since the start)", OUT_WORDS[i], per(BORROWED_OUT + i), ever[BORROWED_OUT + i]))
-        .collect();
-    tracing::debug!(
-        "  buffer objects on borrowed memory (a creation's memory field set by its caller, in the two heaps): now \
-         {borrowed} registered ({:.3} MB); per frame in the class in the write-combined heap {:.2} ({:.3} MB), in the \
-         coherent heap {:.2} ({:.3} MB), since the start {}; left out: {}; released {:.2} ({} since the start)",
-        borrowed_bytes as f64 / 1e6,
-        per(BORROWED_IN + Heap::WcHeap as usize),
-        mb(BORROWED_IN_BYTES + Heap::WcHeap as usize),
-        per(BORROWED_IN + Heap::Coherent as usize),
-        mb(BORROWED_IN_BYTES + Heap::Coherent as usize),
-        ever[BORROWED_IN] + ever[BORROWED_IN + 1],
-        outs.join(", "),
-        per(BORROWED_RELEASED),
-        ever[BORROWED_RELEASED],
-    );
-    tracing::debug!(
-        "  buffer objects per frame, uploads from title memory: first uses {:.1} ({:.2} MB), at a write lock's close \
-         {:.1} ({:.2} MB); closes before the first use (nothing sent) {:.1}; write locks opened {:.1}, closes with no \
-         lock seen open {:.1}; uploads with no upload memory {:.1}; upload arenas made {:.2} ({:.2} MB), uploads with \
-         a buffer of their own {:.2} ({:.2} MB); since the start {} first uses, {} closes sent up; sent at the \
-         submission of a list that used the object under an open lock {:.1} ({:.2} MB)",
-        per(FIRST_USES),
-        mb(FIRST_BYTES),
-        per(CLOSES),
-        mb(CLOSE_BYTES),
-        per(CLOSES_BEFORE_USE),
-        per(LOCKS),
-        per(CLOSES_UNSEEN),
-        per(NO_UPLOAD),
-        per(ARENAS),
-        mb(ARENA_BYTES),
-        per(OWN_UPLOADS),
-        mb(OWN_UPLOAD_BYTES),
-        ever[FIRST_USES],
-        ever[CLOSES],
-        per(AT_SUBMIT),
-        mb(AT_SUBMIT_BYTES),
-    );
-    let leaves: Vec<String> = (0..LEAVES)
-        .map(|i| format!("{} {:.2} ({} since the start)", LEAVE_WORDS[i], per(LEFT + i), ever[LEFT + i]))
-        .collect();
-    tracing::debug!(
-        "  buffer objects that left the class, per frame by reason (expected 0): {}; objects' copies \
-         in the by-address directory when a program that stores by address was recorded (not taken as a write) {:.1} \
-         ({} since the start)",
-        leaves.join(", "),
-        per(DIRECTORY),
-        ever[DIRECTORY],
-    );
-    let misses: Vec<String> = (0..MISSES)
-        .map(|i| format!("{} {:.1} ({} since the start)", MISS_WORDS[i], per(MISS + i), ever[MISS + i]))
-        .collect();
-    let by: Vec<String> = {
-        let missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<(&'static std::panic::Location<'static>, [u64; MISSES])> = missed.clone();
-        rows.sort_by_key(|r| std::cmp::Reverse(r.1.iter().sum::<u64>()));
-        rows.iter()
-            .take(12)
-            .map(|(at, n)| format!("{at} {}/{}", n[0], n[1]))
-            .collect()
-    };
-    tracing::debug!(
-        "  buffer objects, the miss count (asks in the two heaps that found no registered object) per frame: {}; by who \
-         asked since the start (crossing/unknown): {}",
-        misses.join(", "),
-        if by.is_empty() { "none".to_owned() } else { by.join(", ") },
-    );
-    let objects: Vec<String> = {
-        let map = OPEN_USES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<(usize, &(usize, u16, u64, u64, [u64; crate::writers::DEPTH]))> =
-            map.iter().map(|(&s, v)| (s, v)).collect();
-        rows.sort_by_key(|r| std::cmp::Reverse((r.1.3, r.1.2)));
-        rows.iter()
-            .take(10)
-            .map(|(s, v)| {
-                format!(
-                    "{s:#x} {} bytes bind {:#x}: {} lists, {} submitted open, created by {}",
-                    v.0,
-                    v.1,
-                    v.2,
-                    v.3,
-                    crate::writers::chain_text(&v.4)
-                )
-            })
-            .collect()
-    };
-    tracing::debug!(
-        "  buffer objects, the open-lock count: lists recorded using an object while a write lock on it was open, per \
-         frame {:.2}, since the start {}; of them submitted with it still open since the start {} (their objects go up at that submission); by \
-         object: {}",
-        per(USES_OPEN),
-        ever[USES_OPEN],
-        ever[SUBMITTED_OPEN],
-        if objects.is_empty() { "none".to_owned() } else { objects.join("; ") },
-    );
-}
 
 #[cfg(test)]
 mod tests {

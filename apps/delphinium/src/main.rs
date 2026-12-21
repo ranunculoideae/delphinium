@@ -6,14 +6,12 @@
 mod advisor;
 mod agility;
 mod bench;
-mod census;
 mod config;
 mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
-mod inspect;
 mod logging;
 mod mips;
 mod mods;
@@ -47,18 +45,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
 /// is checked while the allocator runs or collects, so idle time alone
 /// does not promise the memory back.
-#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-/// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`d3d12x` `copystat`'s memory lines). Only this binary's own
-/// `diagnostics` feature selects it: other binaries and the tests, and a
-/// build that turns on just `d3d12x/diagnostics` (feature unification
-/// included), leave their allocator uncounted and those counters at zero.
-#[cfg(feature = "diagnostics")]
-#[global_allocator]
-static HEAP: d3d12x::Counting<mimalloc::MiMalloc> = d3d12x::Counting(mimalloc::MiMalloc);
 
 #[derive(Parser)]
 #[command(
@@ -73,35 +61,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Summarise one PE image: headers, sections, imports, TLS, build id.
-    Inspect {
-        file: PathBuf,
-        /// List every imported function.
-        #[arg(long)]
-        imports: bool,
-        /// List every exported function.
-        #[arg(long)]
-        exports: bool,
-    },
-    /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the game directory
-    /// (`DELPHINIUM_GAME_DIR`).
-    Census {
-        paths: Vec<PathBuf>,
-        /// Do not count host pass-through as covered.
-        #[arg(long)]
-        strict: bool,
-        /// List every missing `dll!function`, most used first.
-        #[arg(long)]
-        missing: bool,
-    },
-    /// List the `dll!export` pairs an import library describes.
-    LibExports {
-        lib: PathBuf,
-        /// List every export, not just per-DLL counts.
-        #[arg(long)]
-        list: bool,
-    },
     /// Find shader containers in files or directories (also inside engine
     /// archives, if uncompressed) and report their layout.
     ShaderInfo {
@@ -201,6 +160,8 @@ enum Command {
 enum Console {
     SeriesX,
     SeriesS,
+    Ps5,
+    Ps5Pro,
 }
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
@@ -223,17 +184,6 @@ fn main() -> Result<()> {
     logging::init();
     let cli = Cli::parse();
     match cli.command {
-        Command::Inspect {
-            file,
-            imports,
-            exports,
-        } => inspect::run(&file, imports, exports),
-        Command::Census {
-            paths,
-            strict,
-            missing,
-        } => census::run(paths, strict, missing),
-        Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
         Command::ShaderInfo {
             paths,
             verbose,
@@ -336,6 +286,12 @@ mod tests {
             "1"
         ])
         .is_ok());
+        for console in ["series-x", "series-s", "ps5", "ps5-pro"] {
+            assert!(
+                Cli::try_parse_from(["delphinium", "run", "game.exe", "--console", console]).is_ok(),
+                "--console {console} should be accepted"
+            );
+        }
     }
 
     #[cfg(windows)]

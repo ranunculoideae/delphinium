@@ -2842,12 +2842,6 @@ pub fn handle_window_message(
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::hle::vehicle::auto_center_hook_active()
                 {
-                    // Ctrl+F8 belongs to the diagnostic pass recorder.
-                    #[cfg(feature = "diagnostics")]
-                    // SAFETY: query this window thread's Ctrl state for the current message.
-                    if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0 {
-                        return false;
-                    }
                     let next = crate::hle::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
@@ -2993,17 +2987,23 @@ fn eval_buttons(
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let lean_active = driving && !cinematic;
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let dpad_right_held = cfg
+        .buttons
+        .iter()
+        .any(|&(vk, bit)| bit == RIGHT && bound_vk_held(keys, mb, vk));
+    let radio_active = in_vehicle && !dpad_right_held;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
             !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
-                // Horn / radio keys do that, not their on-foot action, at the wheel.
+                // Horn / radio keys do that, not their on-foot action, at the wheel
+                // (except while D-pad Right is held, so Right Arrow + Q Q sends D-pad Right + RB).
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
                         || cfg.headlights_vks.contains(&vk)))
+                && !(radio_active && cfg.radio_vks.contains(&vk))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -3012,7 +3012,7 @@ fn eval_buttons(
             buttons |= LEFT_STICK;
         }
         // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        if radio_active && any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks)
@@ -3044,8 +3044,8 @@ fn eval_buttons(
             || cfg.dive_vks.contains(&vk)
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
                     || cfg.headlights_vks.contains(&vk)))
+            || (radio_active && cfg.radio_vks.contains(&vk))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -3742,6 +3742,11 @@ mod tests {
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        // Holding D-pad Right while driving lets Q pass through as RB (Right Arrow + Q Q).
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x27), ks(b'Q')], 0, true, false, false),
+            RIGHT | RIGHT_SHOULDER
+        );
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (X).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);

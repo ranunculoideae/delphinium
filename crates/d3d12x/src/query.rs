@@ -61,10 +61,6 @@ impl Answers {
     fn answer(&self, index: u32) -> usize {
         std::ptr::from_ref(&self.words[index as usize][0]) as usize
     }
-    #[cfg(feature = "diagnostics")]
-    fn pending(&self, index: u32) -> &AtomicU64 {
-        &self.words[index as usize][1]
-    }
 }
 
 #[repr(C)]
@@ -162,21 +158,6 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
 pub(crate) fn landed(at: usize) -> u64 {
     // SAFETY: an answer of a heap the resolving list holds.
     let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Relaxed);
-    #[cfg(feature = "diagnostics")]
-    {
-        // SAFETY: the answer's pending word follows it.
-        let pending = unsafe { &*((at + 8) as *const AtomicU64) }.load(Ordering::Relaxed);
-        if pending != 0 {
-            count(C_LATE, 1);
-        }
-        let band = match value {
-            0 => 0,
-            1..=16 => 1,
-            17..=1023 => 2,
-            _ => 3,
-        };
-        count(C_BANDS + band, 1);
-    }
     value
 }
 
@@ -347,11 +328,6 @@ impl Queries {
             }
         }
         self.used += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            count(C_SEGMENTS, 1);
-            SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
-        }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
@@ -366,18 +342,6 @@ impl Queries {
 /// Query `q`, no longer open on `list`, is answered: the old answer if the
 /// host could not count it.
 fn finish(list: &crate::host::HostList, q: &Open) {
-    #[cfg(feature = "diagnostics")]
-    {
-        if q.segments > 1 {
-            count(C_SPLIT, 1);
-        }
-        if q.cut {
-            count(C_CUT, 1);
-        }
-        if q.recorded < q.draws {
-            count(C_SOME_DROPPED, 1);
-        }
-    }
     let why = if q.lost {
         Some(C_NO_SLOT)
     } else if q.draws > 0 && q.recorded == 0 {
@@ -479,11 +443,6 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         q.begin_segment(list);
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    if !q.open.is_empty() {
-        count(C_NESTED, 1);
-        DEEPEST.fetch_max(q.open.len() as u64 + 1, Ordering::Relaxed);
-    }
     q.open.push(Open {
         answers: heap.answers.clone(),
         index,
@@ -524,12 +483,6 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         }
     }
     list.queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
-    #[cfg(feature = "diagnostics")]
-    {
-        heap.answers.pending(index).store(1, Ordering::Relaxed);
-        let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
-        list.defer_write(at, crate::queue::Written::Own(0), 8);
-    }
 }
 
 /// A title draw on `list` (`ran`: recorded on the host), with title
@@ -548,15 +501,6 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
         o.recorded += u64::from(ran);
     }
     drop(q);
-    #[cfg(feature = "diagnostics")]
-    {
-        count(C_DRAWS, 1);
-        if !ran {
-            count(C_DRAWS_DROPPED, 1);
-        }
-        *INSIDE.lock().unwrap_or_else(|e| e.into_inner()).entry(what()).or_default() += 1;
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = what;
 }
 
@@ -663,54 +607,18 @@ const C_RESOLVES: usize = 10;
 const C_RESOLVED: usize = 15;
 const C_BEYOND: usize = 20;
 const C_RESOLVED_BEYOND: usize = 21;
-#[cfg(feature = "diagnostics")]
-const C_NESTED: usize = 22;
-#[cfg(feature = "diagnostics")]
-const C_SEGMENTS: usize = 23;
-#[cfg(feature = "diagnostics")]
-const C_SPLIT: usize = 24;
-#[cfg(feature = "diagnostics")]
-const C_CUT: usize = 25;
 const C_OPEN_AT_CLOSE: usize = 26;
 const C_UNBEGUN: usize = 27;
 const C_NONE_DRAWN: usize = 28;
 const C_NO_SLOT: usize = 29;
 const C_FULL: usize = 30;
 const C_TWICE: usize = 31;
-#[cfg(feature = "diagnostics")]
-const C_SOME_DROPPED: usize = 32;
-#[cfg(feature = "diagnostics")]
-const C_BANDS: usize = 33;
-#[cfg(feature = "diagnostics")]
-const C_LATE: usize = 37;
-#[cfg(feature = "diagnostics")]
-const C_DRAWS: usize = 38;
-#[cfg(feature = "diagnostics")]
-const C_DRAWS_DROPPED: usize = 39;
 const C_CHUNKS: usize = 40;
-#[cfg(feature = "diagnostics")]
-const COUNTERS: usize = 41;
 
-#[cfg(feature = "diagnostics")]
-static C: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
-/// The most slots one host list took, the deepest nesting (since the last
-/// report).
-#[cfg(feature = "diagnostics")]
-static SLOTS_MOST: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static DEEPEST: AtomicU64 = AtomicU64::new(0);
 
-/// The host pipelines and targets of draws inside queries, by description
-/// (since the last report).
-#[cfg(feature = "diagnostics")]
-static INSIDE: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn count(at: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    C[at].fetch_add(n, Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (at, n);
 }
 
@@ -723,65 +631,6 @@ fn type_place(kind: u32) -> usize {
     }
 }
 
-/// The report's line (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
-    let per = |i: usize| c[i] as f64 / frames;
-    let types = |from: usize| {
-        format!(
-            "occlusion {:.1}, binary {:.1}, timestamp {:.1}, statistics {:.1}, other {:.1}",
-            per(from),
-            per(from + 1),
-            per(from + 2),
-            per(from + 3),
-            per(from + 4)
-        )
-    };
-    let mut inside: Vec<(String, u64)> =
-        std::mem::take(&mut *INSIDE.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
-    inside.sort_by(|a, b| b.1.cmp(&a.1));
-    let shown: Vec<String> =
-        inside.iter().take(6).map(|(what, n)| format!("{:.1} [{what}]", *n as f64 / frames)).collect();
-    tracing::debug!(
-        "  occlusion queries on the host, per frame: begins {}; ends {}; resolves {} of queries {}; outside the \
-         heap's count: begun or ended {:.1}, resolved {:.1}; nesting: begins with another open {:.1}, deepest {}; \
-         segments {:.1}; queries in more than one segment {:.1}, spanning a cut {:.1}; not counted (old answer): \
-         open at a host list's close {:.1}, ended without a begin on the list {:.1}, no title draw reached the host \
-         {:.1}, no host slot {:.1}, open set full {:.1}, begun again while open {:.1}; queries with some draws \
-         dropped {:.1}; answers stored by value: 0 {:.1}, 1-16 {:.1}, 17-1023 {:.1}, 1024 or more {:.1}, with the \
-         ending list not landed {:.1}; host slots at most {} a list, chunks made {:.1}; draws inside {:.1} (dropped \
-         {:.1}), by host pipeline: {}",
-        types(C_BEGINS),
-        types(C_ENDS),
-        types(C_RESOLVES),
-        types(C_RESOLVED),
-        per(C_BEYOND),
-        per(C_RESOLVED_BEYOND),
-        per(C_NESTED),
-        DEEPEST.swap(0, Ordering::Relaxed),
-        per(C_SEGMENTS),
-        per(C_SPLIT),
-        per(C_CUT),
-        per(C_OPEN_AT_CLOSE),
-        per(C_UNBEGUN),
-        per(C_NONE_DRAWN),
-        per(C_NO_SLOT),
-        per(C_FULL),
-        per(C_TWICE),
-        per(C_SOME_DROPPED),
-        per(C_BANDS),
-        per(C_BANDS + 1),
-        per(C_BANDS + 2),
-        per(C_BANDS + 3),
-        per(C_LATE),
-        SLOTS_MOST.swap(0, Ordering::Relaxed),
-        per(C_CHUNKS),
-        per(C_DRAWS),
-        per(C_DRAWS_DROPPED),
-        if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
-    );
-}
 
 #[cfg(test)]
 mod close_tests {

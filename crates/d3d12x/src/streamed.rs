@@ -101,9 +101,6 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
     (bound != at).then_some(bound)
 }
 
-/// Diagnostics: placements and releases told.
-#[cfg(feature = "diagnostics")]
-static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The title placed a resource whose physical chunks are `chunks`
 /// (address in window A as its map names it, bytes): each is final from
@@ -126,8 +123,6 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 /// ever.
 pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
-    #[cfg(feature = "diagnostics")]
-    TOLD[0].fetch_add(1, Relaxed);
     let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
@@ -204,8 +199,6 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     // Textures the title placed there leave `crate::texevents`.
     crate::texevents::released(windows.bound(title), size.max(1));
     note_windows(windows);
-    #[cfg(feature = "diagnostics")]
-    TOLD[1].fetch_add(1, Relaxed);
     let start = windows.bound(title);
     crate::finals::end(
         start,
@@ -217,59 +210,3 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     );
 }
 
-/// The frame lines (diagnostics; `crate::finals::report`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    use crate::finals::Reader;
-    use crate::finals::counts::*;
-    let c = take(Class::Streamed);
-    let told: [u64; 2] = std::array::from_fn(|i| TOLD[i].swap(0, Relaxed));
-    let per = |i: usize| c[i] as f64 / frames;
-    let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (now, now_bytes) = now(Class::Streamed);
-    tracing::debug!(
-        "  streamed chunks: now {} final ranges, {:.1} MB; per frame {:.1} placements of \
-         {:.1} chunks ({:.2} MB), {:.1} releases; ranges ended by: a placement over them {:.1}, a release {:.1}, a \
-         release in a map (tiny chunks, maps going back whole) {:.1}, a copy-back of shader writes {:.2}, another write \
-         of ours {:.2}; {:.2} remaps of the runtime's over final ranges (nothing ended); since the start {} ranges \
-         ended by copy-backs (final ranges the GPU wrote)",
-        now,
-        now_bytes as f64 / 1e6,
-        told[0] as f64 / frames,
-        per(MADE),
-        mb(MADE_BYTES),
-        told[1] as f64 / frames,
-        per(ENDED + Ended::Replaced as usize),
-        per(ENDED + Ended::Released as usize),
-        per(ENDED + Ended::ReleasedInMap as usize),
-        per(ENDED + Ended::CopiedBack as usize),
-        per(ENDED + Ended::Written as usize),
-        per(REMAPS),
-        copied_back(Class::Streamed),
-    );
-    tracing::debug!(
-        "  streamed chunks per frame, not asked and not copied because final: buffer refreshes {:.0} pieces {:.2} MB \
-         ({:.0} refreshes with nothing else to do), root views by size {:.0} pieces {:.2} MB ({:.0} whole); \
-         copied once: buffer refreshes {:.0} ({:.2} MB), root views by size {:.0} ({:.2} MB); root views bound with a \
-         size: {:.0} inside one final range, {:.1} partly in final ranges, {:.0} in none",
-        per(SKIPS),
-        mb(SKIP_BYTES),
-        per(SKIPPED_WHOLE),
-        per(SKIPS + 1),
-        mb(SKIP_BYTES + 1),
-        per(SKIPPED_WHOLE + 1),
-        per(UPLOADS),
-        mb(UPLOAD_BYTES),
-        per(UPLOADS + 1),
-        mb(UPLOAD_BYTES + 1),
-        per(VIEWS_INSIDE),
-        per(VIEWS_PARTLY),
-        per(VIEWS_OUTSIDE),
-    );
-    let readers = ["other readers", "buffer refreshes", "root views by size"];
-    tracing::debug!(
-        "  streamed chunks per frame, read from title memory inside final ranges: {}; once per generation {:.2} MB",
-        readers.iter().enumerate().map(|(i, w)| format!("{w} {:.2} MB", mb(READ_INSIDE + i))).collect::<Vec<_>>().join(", "),
-        mb(READ_INSIDE + Reader::Once as usize),
-    );
-}

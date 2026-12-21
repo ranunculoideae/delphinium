@@ -264,10 +264,6 @@ pub(crate) struct Staged {
     /// The slot's index in its heap.
     index: u32,
     resource: Option<ID3D12Resource>,
-    /// Diagnostics: what its making noted (`crate::nullviews::last`), for
-    /// the stages that read it.
-    #[cfg(feature = "diagnostics")]
-    why: u8,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Staged {}
@@ -279,7 +275,6 @@ impl Drop for Staged {
         if self.slot != u32::MAX
             && let Some(heap) = heap()
         {
-            crate::shows::freed([cpu(heap, self.slot).ptr]);
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -370,11 +365,6 @@ impl FrameSet {
         (framed, inner.framed.len() as u32 - 1)
     }
 
-    /// The slots it has.
-    #[cfg(feature = "diagnostics")]
-    fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).slots.len()
-    }
 }
 
 impl Drop for FrameSet {
@@ -405,8 +395,6 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
-    #[cfg(feature = "diagnostics")]
-    why: u8,
 }
 
 /// The count of lists made live, the live lists, and what ended and waits
@@ -458,7 +446,6 @@ impl Drop for EndedSet {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            crate::shows::freed(slots.iter().map(|&slot| cpu(heap, slot).ptr));
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -503,7 +490,6 @@ impl Drop for Ready {
         if !slots.is_empty()
             && let Some(heap) = heap()
         {
-            crate::shows::freed(slots.iter().map(|&slot| cpu(heap, slot).ptr));
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         if !resources.is_empty() {
@@ -1020,10 +1006,6 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         (looked, searched)
     }
 
-    #[cfg(feature = "diagnostics")]
-    fn len(&self) -> usize {
-        self.by_id.len()
-    }
 }
 /// The table's kept views with a range: by entry index, with the generation
 /// the view answers.
@@ -1134,23 +1116,6 @@ fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
 }
 
-/// Diagnostics: where the memory `[start, end)` of a placed buffer view
-/// lies, by whose lifetime it has in the title: 0 the transient pool (a
-/// page is used again only once the GPU passed the submission that
-/// released it), 1 elsewhere in the graphics heap (`heap`, its runs: the
-/// frame heaps, dead at the flip that selects their buffer again, and the
-/// pools and record regions beside them, which stay), 2 anywhere else
-/// (buffer objects' memory, streamed data).
-#[cfg(feature = "diagnostics")]
-fn memory_class(heap: &[(u64, u64)], (start, end): (u64, u64)) -> usize {
-    if crate::regions::in_execute_read(start as usize, (end - start) as usize) {
-        0
-    } else if within(heap, start, end) {
-        1
-    } else {
-        2
-    }
-}
 
 /// Whether `[start, end)` lies in one of `runs`.
 fn within(runs: &[(u64, u64)], start: u64, end: u64) -> bool {
@@ -1369,17 +1334,6 @@ impl Taken {
         }
     }
 
-    pub(crate) fn observe_mip(&self) {
-        if let Shows::Kept(k) = &self.shows
-            && let k = live_ref(*k)
-            && k.is_texture
-            && matches!(k.view, View::Placed(false, ..))
-            && let Some(texture) = &k.staged.resource
-        {
-            crate::mip_sim::bound(texture);
-        }
-    }
-
     /// Whether this staged view is a texture view (precomputed at creation).
     #[inline]
     pub(crate) fn is_texture(&self) -> bool {
@@ -1408,16 +1362,6 @@ impl Taken {
                     None
                 }
             }
-        }
-    }
-
-    /// Diagnostics: what the making of the view noted
-    /// (`crate::nullviews::last`; 0: nothing).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn why(&self) -> u8 {
-        match &self.shows {
-            Shows::Kept(k) => live_ref(*k).staged.why,
-            Shows::Framed(f) => live_ref(*f).why,
         }
     }
 }
@@ -1935,21 +1879,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
-    #[cfg(feature = "diagnostics")]
-    {
-        crate::nullviews::clear();
-        crate::nullviews::path(crate::nullviews::PATH_LIST);
-    }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts, and the buffer copy already resolved by
     // `make_resolved`.
     let (resource, resolved_by) = match super::host::make_resolved(&view, at) {
         Some((resource, shift, resolved_by)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
-            #[cfg(feature = "diagnostics")]
-            if let Some(resource) = &resource {
-                crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
-            }
             (resource, resolved_by)
         }
         // The title's own null view: the host's null view of its kind,
@@ -1973,22 +1908,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     } else {
         count(N::Made + usize::from(placed) * 2 + usize::from(!buffer));
     }
-    #[cfg(feature = "diagnostics")]
-    if let Some(range) = range
-        && placed
-        && buffer
-        && !null
-    {
-        let class = with_mine(|m| memory_class(&m.heap, range));
-        count(N::PlacedClass + class);
-    }
     // The bind path's finds (`drawstat::FINDS`): a buffer view's making
     // finds its copy, and resolving it below again.
-    #[cfg(feature = "diagnostics")]
-    if buffer {
-        use super::host::drawstat;
-        drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
-    }
     // The copy the view reads, as `readable` would resolve it now (after
     // `stamp`: a change it does not see comes after), if the memory it was
     // found by lies in `range`, whose changes make the view again (not so
@@ -2014,8 +1935,6 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         slot,
         index: heap.base + slot,
         resource,
-        #[cfg(feature = "diagnostics")]
-        why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
     let defer_touch: u8 = if null {
@@ -2113,8 +2032,6 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
             return [0; 5];
         };
         count(N::Carried);
-        #[cfg(feature = "diagnostics")]
-        count(N::CarriedClass + memory_class(&m.heap, range));
         let r = Record { i, generation, carried: [0; 5] };
         carried_words(
             &r,
@@ -2205,26 +2122,12 @@ impl Mine {
         };
         // Before the making: a change it does not see comes after.
         let stamp = SEQ.load(SeqCst);
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::nullviews::clear();
-            crate::nullviews::path(crate::nullviews::PATH_LIST);
-        }
         let Some((resource, shift, resolved_by)) = super::host::make_resolved(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(Box::new(view)));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
-        #[cfg(feature = "diagnostics")]
-        if let Some(resource) = &resource {
-            crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            use super::host::drawstat;
-            drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
-        }
         // As for a kept view ([`make_kept`]).
         let resolved = resolved_by
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
@@ -2236,8 +2139,6 @@ impl Mine {
             range,
             stamp,
             resolved,
-            #[cfg(feature = "diagnostics")]
-            why: crate::nullviews::last(),
         };
         let (framed, position) = self.set.add(heap, framed, resource);
         self.made += 1;
@@ -2482,8 +2383,6 @@ pub(crate) enum Way {
 /// threads still hold). Only diagnostics builds collect these totals.
 pub(crate) mod ways {
     use std::cell::Cell;
-    #[cfg(feature = "diagnostics")]
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use super::Way;
@@ -2504,7 +2403,7 @@ pub(crate) mod ways {
     pub(crate) const TOGETHER: u32 = 256;
 
     pub(crate) fn add(way: Way) {
-        if !cfg!(feature = "diagnostics") {
+        if !false {
             return;
         }
         LOCAL.with(|l| {
@@ -2525,35 +2424,7 @@ pub(crate) mod ways {
         });
     }
 
-    /// The counts since the last call with `seen`, per frame, as text.
-    #[cfg(feature = "diagnostics")]
-    fn text(seen: &Mutex<[u64; N]>, frames: f64) -> String {
-        let v: [f64; N] = {
-            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-            std::array::from_fn(|i| {
-                let now = TOTAL[i].load(Relaxed);
-                let n = now.wrapping_sub(seen[i]);
-                seen[i] = now;
-                n as f64 / frames.max(1.0)
-            })
-        };
-        let at = |w: Way| v[w as usize];
-        format!(
-            "{:.0} of bytes of the fed heap, no view made (their records carry the bytes' place); made as views: {:.0} \
-             typed, {:.0} unordered, {:.0} outside the fed heap",
-            at(Way::Bytes),
-            at(Way::Typed),
-            at(Way::Unordered),
-            at(Way::Outside),
-        )
-    }
 
-    /// The diagnostics report's line.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn line(frames: f64) {
-        static SEEN: Mutex<[u64; N]> = Mutex::new([0; N]);
-        tracing::debug!("  placed buffer views at the title's making per frame: {}", text(&SEEN, frames));
-    }
 
 }
 
@@ -2623,17 +2494,13 @@ enum N {
     End = 42,
 }
 
-#[cfg(feature = "diagnostics")]
-static COUNTS: [AtomicU64; N::End as usize] = [const { AtomicU64::new(0) }; N::End as usize];
 
 fn count(n: impl Into<usize>) {
     count_n(n, 1);
 }
 
-#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+#[allow(unused_variables)]
 fn count_n(n: impl Into<usize>, by: u64) {
-    #[cfg(feature = "diagnostics")]
-    COUNTS[n.into()].fetch_add(by, Relaxed);
 }
 
 impl From<N> for usize {
@@ -2649,163 +2516,6 @@ impl std::ops::Add<usize> for N {
     }
 }
 
-/// The report's lines (diagnostics builds).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn line(frames: f64) {
-    super::host::shifts_line(frames);
-    super::shapes_line(frames);
-    super::records_line(frames);
-    let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
-    let per = |n: usize| c[n] as f64 / frames;
-    static SEEN: AtomicU64 = AtomicU64::new(0);
-    let changes = SEQ.load(Relaxed);
-    let changes = changes - SEEN.swap(changes, Relaxed);
-    let mut kept = 0;
-    for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.hot.iter().filter(|e| e.key.load(Relaxed) != 0).count();
-    }
-    let mut kept_named = 0;
-    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.hot.iter().filter(|e| e.key.load(Relaxed) != 0).count();
-    }
-    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
-    tracing::debug!(
-        "  entries of views of placed memory whose end is told (placed textures, mip handles, pieces of streamed \
-         buffers) per frame: {:.1} given at a view's write and {:.1} writes of a record that had one ({:.1} of both \
-         views of pieces), {:.1} ended at the leaving of what they view, {:.1} binds of a record whose entry had \
-         ended (named by its words); now {named} entries, {kept_named} with a kept view",
-        per(N::Named.into()),
-        per(N::NamedAgain.into()),
-        per(N::NamedPieces.into()),
-        per(N::NamedEnded.into()),
-        per(N::NamedGone.into()),
-    );
-    // The views kept by address, by what they view and where: these are
-    // the ones a bind still searches for ([`take_placed`]).
-    {
-        let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
-        let mut in_pieces = 0u32;
-        for shared in &SHARED {
-            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                views.extend(shared.values().map(|k| {
-                    let texture = super::host::is_texture_view(&k.view);
-                    let unordered = matches!(k.view, View::Placed(true, ..));
-                    let copy = k.resolved.as_ref().map(|(copy, ..)| [copy.window(), copy.owned(), copy.fed()]);
-                    (texture, unordered, k.range.map(|r| r.0), copy.unwrap_or([false; 3]))
-                }));
-            }
-        }
-        let [mut textures, mut unordered, mut in_buffer, mut window, mut owned, mut fed, mut unresolved] = [0u32; 7];
-        for (texture, is_unordered, at, [is_window, is_owned, is_fed]) in &views {
-            textures += u32::from(*texture);
-            unordered += u32::from(*is_unordered);
-            in_buffer += u32::from(at.is_some_and(|at| crate::shadow::extent(at).is_some()));
-            in_pieces += u32::from(at.is_some_and(|at| crate::pieces::holds(at, 1)));
-            window += u32::from(*is_window);
-            owned += u32::from(*is_owned);
-            fed += u32::from(*is_fed);
-            unresolved += u32::from(!(*is_window || *is_owned || *is_fed) && !*texture);
-        }
-        tracing::debug!(
-            "  views kept by address now (a bind searches for each): {} in all, {textures} of textures, {unordered} \
-             unordered; {in_buffer} begin inside a title buffer registered at its address, {in_pieces} in the range of \
-             the streamed buffers' pieces; by their host copy: \
-             {window} a window of memory outside buffers, {owned} a buffer the GPU owns, {fed} the fed heap's, \
-             {unresolved} of buffers with another copy or none resolved",
-            views.len()
-        );
-    }
-    let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
-    let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
-    let placed: usize =
-        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
-    let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
-        (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
-    });
-    let refused: u64 = c[N::Refused as usize..N::Refused as usize + 6].iter().sum();
-    tracing::debug!(
-        "  staged views per frame: {:.0} kept views made (table entries' buffer views {:.0} and texture views {:.0}, \
-         placed buffer views {:.0} and placed texture views {:.0} kept by address, the title's null views {:.0}), {:.0} \
-         made at a single slot (no staging slot), {:.0} refused by their making (shader views of textures {:.0} and of \
-         buffers {:.0}, unordered views of textures {:.0} and of buffers {:.0}, placed buffer views {:.0}, placed \
-         texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
-         told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
-         classes of the kept views' ranges and looked at {:.1} \
-         kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory), {:.1} staged views \
-         they cleared at the event and {:.1} kept by address they met at the event, {:.1} met by one while made, {:.1} \
-         kept by address found met at a use; let go {:.1} \
-         kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
-         views of table entries ({ranged} with a range), {placed} kept by address ({ranged_placed} with a range), {taken} of \
-         {slots} staging slots handed out ({back} given back)",
-        per(N::Made + 0) + per(N::Made + 1) + per(N::Made + 2) + per(N::Made + 3) + per(N::Nulls.into()),
-        per(N::Made + 0),
-        per(N::Made + 1),
-        per(N::Made + 2),
-        per(N::Made + 3),
-        per(N::Nulls.into()),
-        per(N::Direct.into()),
-        refused as f64 / frames,
-        per(N::Refused + 0),
-        per(N::Refused + 1),
-        per(N::Refused + 2),
-        per(N::Refused + 3),
-        per(N::Refused + 4),
-        per(N::Refused + 5),
-        per(N::Gone.into()),
-        changes as f64 / frames,
-        per(N::Releases.into()),
-        per(N::PastFrames.into()),
-        per(N::Searched.into()),
-        per(N::Looked.into()),
-        per(N::LookedPlaced.into()),
-        per(N::LookedFramed.into()),
-        per(N::Cleared.into()),
-        per(N::MetPlaced.into()),
-        per(N::MetWhileMade.into()),
-        per(N::Stale.into()),
-        per(N::LetGo.into()),
-        per(N::LetGoPlaced.into()),
-    );
-    let [alive, _, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
-    let held: usize = {
-        let open: Vec<Arc<FrameSet>> =
-            OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-        open.iter().map(|set| set.len()).sum()
-    };
-    tracing::debug!(
-        "  views of per-frame memory per frame (placed buffer views in the title's graphics heap, in a slot of a \
-         thread's set for the frame): {:.0} made at the title's making of the view, its record carrying the slot (in \
-         the transient pool {:.0}, elsewhere in the graphics heap {:.0}); {:.0} made at a bind (no slot carried, or one \
-         a change met) and {:.0} found again so; placed buffer views kept by address, by where their memory lies: \
-         transient pool {:.0}, elsewhere in the graphics heap {:.0}, anywhere else {:.0}; {:.1} sets begun; now \
-         {alive} sets not ended with {held} slots; since the start {given_back} sets given back with {given} slots",
-        per(N::Carried.into()),
-        per(N::CarriedClass + 0),
-        per(N::CarriedClass + 1),
-        per(N::FallbackMade.into()),
-        per(N::FallbackFound.into()),
-        per(N::PlacedClass + 0),
-        per(N::PlacedClass + 1),
-        per(N::PlacedClass + 2),
-        per(N::Sets.into()),
-    );
-    let (waiting, live, oldest, serial) = {
-        let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
-    };
-    let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
-    static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);
-    let made_live = serial - SERIAL_SEEN.swap(serial, Relaxed);
-    tracing::debug!(
-        "  the order of lists (staged views are given back only when no list that may name them is live) per frame: \
-         {:.0} lists made live, {:.0} kept views and {:.1} sets of views of per-frame memory ended; now {waiting} \
-         wait, {live} lists are live, the oldest {oldest}",
-        made_live as f64 / frames,
-        per(N::EndedViews.into()),
-        per(N::EndedSets.into()),
-    );
-    ways::line(frames);
-}
 
 #[cfg(test)]
 mod resolve_tests {
@@ -2944,7 +2654,7 @@ mod resolve_tests {
         let new_hot: Vec<EntryHot> = (0..ENTRIES)
             .map(|i| EntryHot {
                 key: AtomicU64::new((1u64 << 32) | i as u64),
-                view: AtomicPtr::new(&*new_kept[i] as *const NewKept as *mut Kept),
+                view: std::sync::atomic::AtomicUsize::new(&*new_kept[i] as *const NewKept as usize),
             })
             .collect();
         let new_used: Vec<AtomicU64> = (0..ENTRIES).map(|_| AtomicU64::new(10)).collect();

@@ -172,11 +172,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists, exclusively recorded on one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let Some(host) = list.host.as_deref() else { return };
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
     f(host, &mut list.state);
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -195,21 +191,6 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
-/// The host lists a title list was recorded into, as the addresses the
-/// host knows them by: its earlier parts, then the one it records in.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn host_parts(this: This) -> Vec<usize> {
-    use windows::core::Interface;
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    (list.earlier.iter().map(|p| p.host.as_ref()).chain(list.host.as_deref()))
-        .map(|h| h.list.as_raw() as usize)
-        .collect()
-}
 
 /// The host list behind a title list, if there is a host GPU.
 #[inline]
@@ -395,14 +376,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         drop(_uploads);
         if !ran.contains(&i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
         let slot = usize::from(host.is_compute());
         if projected[slot] >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
         }
         host.release();
@@ -427,9 +404,6 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if bucket.0.len() < IDLE_MOST.0 && bucket.1 + bytes <= IDLE_MOST.1 {
                 bucket.0.push(Idle(host, bytes));
                 bucket.1 += bytes;
-            } else {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             }
         }
     }
@@ -1038,13 +1012,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
             list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -1066,7 +1036,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// title texture `resource` in a way that needs legacy state `state`
 /// (`crate::host::HostList::uses`): nothing for a resource with no host
 /// texture.
-#[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
         list.uses(resource, &copy, state);
@@ -1150,13 +1119,6 @@ pub(super) fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: 
         to.gpu_writes(list, dst, len);
     }
     let (at, into) = (from.offset(src), to.offset(dst));
-    #[cfg(feature = "diagnostics")]
-    if owned_side {
-        crate::regions::on_card(dst as usize, src as usize, n);
-
-    } else {
-
-    }
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -1232,10 +1194,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         }
         // A source the title fills holds what its statements put there
         // (diagnostics: a use before any, counted).
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(from) {
-            crate::texture::used(src);
-        }
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
@@ -1353,10 +1311,6 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(texture) {
-            crate::texture::used(src.resource);
-        }
         uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
     }
@@ -1399,8 +1353,6 @@ fn owned_footprint_source(
         return None;
     };
     shadow.refresh(list, data, bytes);
-    #[cfg(feature = "diagnostics")]
-    crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
@@ -1470,18 +1422,12 @@ fn read_back(
         };
         copy.refresh(list, data as u64, bytes);
         copy.gpu_writes(list, data as u64, bytes);
-        #[cfg(feature = "diagnostics")]
-        crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
         Some((copy.buffer.clone(), title))
     } else {
         None
     };
     if let Some((buffer, placed)) = owned {
-        #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(texture) {
-            crate::texture::used(src.resource);
-        }
         uses(list, src.resource, COPY_SOURCE);
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
@@ -1502,10 +1448,6 @@ fn read_back(
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
-    #[cfg(feature = "diagnostics")]
-    if crate::texture::title_written(texture) {
-        crate::texture::used(src.resource);
-    }
     uses(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
@@ -1541,10 +1483,6 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
-    #[cfg(feature = "diagnostics")]
-    if crate::texture::title_written(texture) {
-        crate::texture::used(resource);
-    }
     uses(list, resource, COPY_SOURCE);
 
     // SAFETY: an open list; a live texture and our buffer, which the list
@@ -1662,8 +1600,6 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
@@ -1698,10 +1634,6 @@ extern "system" fn clear_dsv(
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-    });
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::clear(list, record.resource as usize, || {
-        format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
@@ -1741,40 +1673,9 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX` calls since the last report line, by the value of their
-/// flags.
-#[cfg(feature = "diagnostics")]
-static DISPATCH_X: std::sync::Mutex<std::collections::BTreeMap<u32, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Of the `DispatchX` calls with [`USE_THREAD_DIMENSIONS`] that reached the
-/// host since the last report line: the threads they asked for and the
-/// groups dispatched for them.
-#[cfg(feature = "diagnostics")]
-static DISPATCH_X_RUN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// A `DispatchX` call with [`USE_THREAD_DIMENSIONS`] goes to the host: the
-/// threads it asked for and the groups dispatched for it.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_dispatch_x(threads: u64, groups: u64) {
-    DISPATCH_X_RUN[0].fetch_add(threads, std::sync::atomic::Ordering::Relaxed);
-    DISPATCH_X_RUN[1].fetch_add(groups, std::sync::atomic::Ordering::Relaxed);
-}
 
-/// The report's line of `DispatchX` calls by flags.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn dispatch_x_line(frames: f64) {
-    let by = std::mem::take(&mut *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()));
-    let by: Vec<String> = by.iter().map(|(flags, n)| format!("{flags:#x}: {:.1}", *n as f64 / frames)).collect();
-    let [threads, groups] =
-        [0, 1].map(|k| DISPATCH_X_RUN[k].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
-    tracing::debug!(
-        "  DispatchX calls per frame by their flags: [{}]; those with bit 5 (x y z count threads) that ran asked for \
-         {threads:.1} threads and {groups:.1} groups were dispatched (each count divided by the program's group size, \
-         rounded up)",
-        by.join(", ")
-    );
-}
 
 /// `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` in `DispatchX`'s
 /// flags: x, y and z count threads, not thread groups; such a dispatch
@@ -1786,10 +1687,6 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
-    #[cfg(feature = "diagnostics")]
-    {
-        *DISPATCH_X.lock().unwrap_or_else(|e| e.into_inner()).entry(flags).or_default() += 1;
-    }
     state::dispatch_x(this, x, y, z, flags & USE_THREAD_DIMENSIONS != 0);
 }
 
@@ -1892,10 +1789,6 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    #[cfg(feature = "diagnostics")]
-    if host_list(this).is_some() {
-        crate::barriers::sync_seen(true);
-    }
     let _ = (this, flags, control);
 }
 
@@ -1907,11 +1800,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(list) = host_list(this) {
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::sync_seen(false);
         crate::barriers::sync_wait(list);
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::title_ordered_indirect(list);
     }
     let _ = (this, flags, control);
 }
@@ -2207,7 +2096,7 @@ mod state {
 fn count_draw() {
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.
-    if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if false { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2252,12 +2141,6 @@ extern "system" fn execute_indirect(
             return;
         }
     } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -2281,7 +2164,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if false { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2322,16 +2205,7 @@ impl ValueWait {
     /// runs: "between its submissions ... kernel"; 47 of 110 looks at
     /// that thread in one run found it in this question).
     pub(crate) fn met(&self) -> bool {
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        let met = self.holds();
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::copystat::{C, add};
-            add(C::WaitChecks, 1);
-            add(C::WaitCheckNs, started.elapsed().as_nanos() as u64);
-        }
-        met
+        self.holds()
     }
 
     fn holds(&self) -> bool {
@@ -2425,19 +2299,10 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    // Diagnostics: counted.
-    #[cfg(feature = "diagnostics")]
-    if count > 0 {
-        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-    }
     if count > 0
         && let Some(list) = host_list(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
-        #[cfg(feature = "diagnostics")]
-        if _orders {
-            crate::barriers::title_ordered_indirect(list);
-        }
     }
 }
 

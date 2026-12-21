@@ -8,8 +8,6 @@
 //! of the stage's list by `crate::draw`, `table_lists`); the title's own
 //! slot keeps the title's format for the programs that read it as floats.
 
-#[cfg(feature = "diagnostics")]
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::descriptor::View;
 
@@ -69,8 +67,6 @@ pub(crate) fn twin(view: &View) -> Option<View> {
 pub(crate) fn looked(view: Option<&View>) -> Option<View> {
     add(N::Looked, 1);
     let format = view.and_then(buffer_format);
-    #[cfg(feature = "diagnostics")]
-    FORMATS[format.map_or(0, |f| f.min(255)) as usize].fetch_add(1, Relaxed);
     match format {
         Some(f) if UNSIGNED.contains(&f) => None,
         Some(f) => {
@@ -143,47 +139,9 @@ pub(crate) enum N {
     /// Half places whose view no integer handle serves exactly.
     Unhandled,
 }
-#[cfg(feature = "diagnostics")]
-const COUNTS: usize = 8;
-#[cfg(feature = "diagnostics")]
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 pub(crate) fn add(_n: N, _by: u64) {
-    #[cfg(feature = "diagnostics")]
-    COUNT[_n as usize].fetch_add(_by, Relaxed);
 }
 
-/// Half places looked at, by the format of their view (0: none, or not a
-/// typed buffer view; 255: 255 and above), since the start.
-#[cfg(feature = "diagnostics")]
-static FORMATS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
-/// The diagnostics report's line.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let at = |n: N| COUNT[n as usize].load(Relaxed);
-    let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
-    let formats: Vec<String> = FORMATS
-        .iter()
-        .enumerate()
-        .filter_map(|(f, n)| {
-            let n = n.load(Relaxed);
-            (n > 0).then(|| format!("{f}: {n}"))
-        })
-        .collect();
-    tracing::debug!(
-        "  halves through 16-bit views: programs naming half places {} ({} places, {} accesses as unsigned integers); \
-         per frame: binds {:.1}, places looked at {:.1}, unsigned twins made {:.1}, lists made afresh {:.1}; views at \
-         half places by format since the start (0: none or not a typed buffer view): {}; not served exactly {}",
-        at(N::Programs),
-        at(N::Places),
-        at(N::Accesses),
-        per_frame(N::Binds),
-        per_frame(N::Looked),
-        per_frame(N::Twins),
-        per_frame(N::Fresh),
-        if formats.is_empty() { "none".into() } else { formats.join(", ") },
-        at(N::Unhandled),
-    );
-}

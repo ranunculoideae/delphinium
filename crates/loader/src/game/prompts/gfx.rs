@@ -120,6 +120,48 @@ pub struct ShapeBody {
     bytes: Vec<u8>,
 }
 
+/// Decoded single-fill shape parts used to construct native Scaleform
+/// `GFx::ShapeDataDefs` + `Render::ShapeMeshProvider` objects at runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SolidShapeParts {
+    pub id: u16,
+    pub bounds_twips: [i32; 4],
+    pub rgba: [u8; 4],
+    pub path_bytes: Vec<u8>,
+}
+
+impl ShapeBody {
+    /// Splits a single-fill `DefineShape3` body built by [`shape`] into its
+    /// bounds, solid RGBA fill, and raw SWF shape record bitstream.
+    pub fn solid_parts(&self) -> Option<SolidShapeParts> {
+        let after_id = self.bytes.get(2..)?;
+        let look_info = look(after_id)?;
+        let rgba = look_info.rgba?;
+        let width = usize::from(*after_id.first()? >> 3);
+        let rect_bytes = (5 + 4 * width).div_ceil(8);
+        // After RECT: [1 (fill count), 0 (solid fill type), r, g, b, a, 0 (line count)].
+        let style_hdr = after_id.get(rect_bytes..rect_bytes + 7)?;
+        if style_hdr[0] != 1 || style_hdr[1] != 0 || style_hdr[6] != 0 {
+            return None;
+        }
+        let path_bytes = after_id.get(rect_bytes + 7..)?.to_vec();
+        if path_bytes.len() < 2 {
+            return None;
+        }
+        Some(SolidShapeParts {
+            id: self.id,
+            bounds_twips: [
+                look_info.low.x,
+                look_info.low.y,
+                look_info.high.x,
+                look_info.high.y,
+            ],
+            rgba,
+            path_bytes,
+        })
+    }
+}
+
 /// What one placement tag does at its depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {

@@ -32,13 +32,5 @@ windows = { workspace = true, features = [
 ] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-[features]
-# Debug-level logs and the debugging switches (frame capture, stack dumps,
-# the host debug layer, scripted keys). Off in a plain release build.
-diagnostics = [
-    "d3d12x/diagnostics",
-    "loader/diagnostics",
-]
-
 [lints]
 workspace = true

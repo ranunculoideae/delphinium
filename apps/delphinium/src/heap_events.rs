@@ -36,8 +36,6 @@ const DRAWPACKET_BUILD: usize = 13;
 const DISCARD_BATCH: usize = 14;
 const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
-#[cfg(feature = "diagnostics")]
-const HIT_RECORD: usize = 17;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -1086,8 +1084,6 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                 let root: u8 = load(descriptor + m.bind_root_at);
                 let view: u8 = load(descriptor + m.bind_view_at);
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
-                    #[cfg(feature = "diagnostics")]
-                    table_looked(d3d12x::tableslots::BIND, material, &of);
                     if stamp(t, &of, of.blocks) == 0 {
                         table_written(t, &of);
                     }
@@ -1112,61 +1108,6 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     result
 }
 
-/// Diagnostics: the title names the texture-index table of `material` for
-/// the card at `place`; its slots as they stand are counted by what each
-/// names (`d3d12x` `tableslots`).
-///
-/// # Safety
-/// `of` was read by [`instances`] of `material` with handles.
-#[cfg(feature = "diagnostics")]
-unsafe fn table_looked(place: usize, material: usize, of: &Instances) {
-    let Some((t, image)) = TABLE.get() else {
-        return;
-    };
-    if of.slots == 0 {
-        return;
-    }
-    // SAFETY: by the contract: with slots the table's handle is H[n], and
-    // its instance holds that many slots; the title's global.
-    unsafe {
-        let ptr: usize = load(handle(t, of, of.blocks));
-        if ptr == 0 {
-            return;
-        }
-        let base: u64 = global(image + t.materials.view_index_base);
-        let mut slots = [0u32; 256];
-        for (i, slot) in slots[..of.slots].iter_mut().enumerate() {
-            *slot = load(ptr + t.materials.table_slot * i);
-        }
-        d3d12x::tableslots::table(place, material, ptr, base, &slots[..of.slots]);
-    }
-}
-
-/// Diagnostics, in place of the hit records' builder `sub_144EE0570`: the
-/// function, then the material's table when the record names it.
-#[cfg(feature = "diagnostics")]
-extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64 = unsafe { original(HIT_RECORD) };
-    let result = original(geometry, record, a3, a4, a5, a6);
-    if let Some((t, _)) = TABLE.get()
-        && geometry != 0
-        && record != 0
-    {
-        // SAFETY: the geometry and the record the title passed, alive for
-        // this call; the material at the geometry's +0, as the function
-        // read it.
-        unsafe {
-            if load::<u32>(record + t.hit_table_at) != 0 {
-                let material: usize = load(geometry);
-                if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
-                    table_looked(d3d12x::tableslots::HIT, material, &of);
-                }
-            }
-        }
-    }
-    result
-}
 
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
@@ -1557,17 +1498,6 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     // Diagnostics: the hit records' builder, for the slots their material
     // tables name (`d3d12x` `tableslots`). Nothing rests on it.
-    #[cfg(feature = "diagnostics")]
-    {
-        let f = &e.hit_record;
-        // SAFETY: as above.
-        match unsafe {
-            loader::detour(base + f.rva, f.entry, f.rip_relative, hit_record_built as *const () as usize, &ORIGINALS[HIT_RECORD])
-        } {
-            Ok(()) => tracing::debug!("hook: the hit records' builder at title+{:#x} (material tables' slots)", f.rva),
-            Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
-        }
-    }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

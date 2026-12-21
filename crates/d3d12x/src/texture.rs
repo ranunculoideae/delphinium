@@ -30,7 +30,6 @@ macro_rules! once {
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 pub(crate) struct Through {
-    pub(crate) bytes: u64,
     // A view may be rebound to a different source at the same title address.
     source: std::sync::Weak<crate::resource::HostTexture>,
     buffer: ID3D12Resource,
@@ -82,9 +81,10 @@ impl Through {
         tracing::debug!(bytes, parts = from.len(), written_as = from[0].Footprint.Format.0,
             read_as = to[0].Footprint.Format.0, "alias copies: created scratch for a placed format view");
         let copy = Arc::new(Self {
-            source: Arc::downgrade(src), buffer, bytes, parts: from.into_iter().zip(to).collect(),
+            source: Arc::downgrade(src), buffer, parts: from.into_iter().zip(to).collect(),
         });
         *cache = Some(copy.clone());
+        dest.alias_copy_bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
         Some(copy)
     }
 }
@@ -268,69 +268,9 @@ pub(crate) fn forget(resource: usize) {
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
 }
 
-/// Diagnostics, since the last line and since the start: uses of a texture
-/// the title fills whose host copy no statement fed and no list wrote
-/// ([`used`]).
-#[cfg(feature = "diagnostics")]
-static UNFED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Diagnostics: a use of title texture `resource`, one the title fills
-/// ([`title_written`]): a table's read, a copy's source, the upscaler's
-/// input (not the making of a slot). A host copy the title's events feed is
-/// counted by them (`crate::texevents::serves`, with its check); one no
-/// statement fed and no list wrote holds zeros, and is counted here and
-/// named once per description (the first 64): what it is, how it came to
-/// be and whether the title's events reach it
-/// (`crate::resource::describe_at`). A kind named here in the world is a
-/// kind of texture with no statement.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn used(resource: This) {
-    if crate::texevents::serves(resource) || crate::resource::host_wrote(resource) {
-        return;
-    }
-    for n in &UNFED {
-        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
-    let (width, height, slices, levels, format) = desc.brief();
-    let shape = format!("{width}x{height}x{slices}, {levels} levels, format {format}");
-    {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= 64 || seen.contains(&shape) {
-            return;
-        }
-        seen.push(shape.clone());
-    }
-    tracing::debug!(
-        frame = crate::frame::current(),
-        address = format_args!("{:#x}", memory as usize),
-        texture = %crate::resource::describe_at(memory as u64, Some(resource)),
-        "a texture used before any statement of the title's or copy on the card reached it, of a description not \
-         named yet: {shape}"
-    );
-}
 
-/// Diagnostics: the line of [`used`], per frame since the last.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn unfed_line(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    tracing::debug!(
-        "  textures used before any statement of the title's or copy on the card reached them (a table's read, a \
-         copy's source, the upscaler's input; their host copies hold zeros) per frame: {:.2}, since the start {}",
-        UNFED[0].swap(0, Relaxed) as f64 / frames,
-        UNFED[1].load(Relaxed),
-    );
-}
 
-/// Whether a host texture's contents are the title's to state (it fills
-/// them itself): a texture the host GPU does not render to or write.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
-    const TARGET_DEPTH_UNORDERED: i32 = 0x7;
-    // SAFETY: a live resource.
-    unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
-}
 
 /// One subresource to detile into upload memory: the title's level and
 /// array slice, and where its rows go (the footprint's offset is from
@@ -426,65 +366,3 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
-/// How many bytes of `[at, at + len)` are committed memory: all of a
-/// texture that is there, some of one streaming in (its smaller mips lie
-/// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if len == 0 {
-        return 0;
-    }
-    let start = at as usize;
-    let end = start.saturating_add(len);
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    // By 64 KiB block, one page asked of each: the title's memory is
-    // mapped in blocks of that size (the console's page), and the
-    // answer is a measure of how much of a texture has arrived, not a
-    // promise that every byte can be read. By page, a texture half there
-    // cost a failed kernel read for each of its missing pages at each
-    // asking: 1,663 textures "uploaded in part", asked every frame, took
-    // 90-160 ms a frame.
-    const BLOCK: usize = 64 << 10;
-    const KERNEL_PAGE: usize = 4096;
-    let last_byte = start.saturating_add(len - 1);
-    let (first, last) = (start / BLOCK, last_byte / BLOCK);
-    // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
-    let mut there = 0u64;
-    let mut block = first;
-    while block <= last {
-        let n = (last - block + 1).min(info.len());
-        for (i, entry) in info[..n].iter_mut().enumerate() {
-            let lo = ((block + i) * BLOCK).max(start);
-            entry.VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
-        }
-        // SAFETY: `n` entries of the size given; our own process.
-        let asked = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                info.as_mut_ptr().cast(),
-                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
-            )
-        } != 0;
-        for (i, entry) in info[..n].iter().enumerate() {
-            let base = (block + i) * BLOCK;
-            let lo = base.max(start);
-            let hi = base.saturating_add(BLOCK).min(end);
-            let probe = (lo & !(KERNEL_PAGE - 1)) as *const u8;
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(probe, &mut byte) {
-                there += (hi - lo) as u64;
-            }
-        }
-        block += n;
-    }
-    there
-}

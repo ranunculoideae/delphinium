@@ -198,8 +198,6 @@ enum Kind {
     Other = 2,
 }
 
-#[cfg(feature = "diagnostics")]
-const KINDS: [&str; 3] = ["placed", "vertex copy", "other"];
 
 fn kind_of(vtable: usize) -> Kind {
     if vtable != 0 && vtable == CLASSES[0].load(Relaxed) {
@@ -223,18 +221,15 @@ struct Piece {
     system: usize,
     used: usize,
     object: usize,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     bind: u16,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[allow(dead_code)]
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
-    /// A bind was answered from it (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    bound: bool,
 }
 
 impl Piece {
@@ -680,8 +675,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         }
         return None;
     }
-    #[cfg(feature = "diagnostics")]
-    let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
@@ -706,12 +699,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 .max()
                 .unwrap_or(0);
             add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
-                }
-            }
         }
         let Some((slot, offset, span)) = s.room(plen) else {
             add(REFUSED, 1);
@@ -734,8 +721,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 kind,
                 written: false,
                 span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
             },
         );
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
@@ -748,12 +733,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         crate::host::reap_now(0, settled_drop);
     }
     add(MADE + kind as usize, 1);
-    #[cfg(feature = "diagnostics")]
-    made_bind(bind, kind, vtable);
     go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
-    #[cfg(feature = "diagnostics")]
-    add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
 }
 
@@ -892,11 +873,6 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
-                }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
@@ -936,30 +912,9 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
-    #[cfg(feature = "diagnostics")]
-    {
-        ANSWERED.note(std::panic::Location::caller(), 1);
-        if let Some(s) = state().as_mut()
-            && let Some(address) = s.at(address).map(|(a, _)| *a)
-            && let Some(p) = s.pieces.get_mut(&address)
-        {
-            p.bound = true;
-        }
-    }
     shadow
 }
 
-/// Diagnostics: an address of the arena reached the card with no piece
-/// behind it (`crate::shadow` `found`): answered as any title memory, and
-/// counted with its asker.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn arena_asked(address: u64, at: &'static std::panic::Location<'static>) {
-    ARENA_ASKERS.note(at, 1);
-    let mut first = FIRST_ARENA.lock().unwrap_or_else(|e| e.into_inner());
-    if first.len() < 8 && !first.contains(&(address >> 16)) {
-        first.push(address >> 16);
-    }
-}
 
 /// The system copy of piece address `address`: where the CPU finds the
 /// bytes the piece was made from. None for an address with no live piece.
@@ -989,8 +944,6 @@ pub(crate) enum Reader {
     Map = 5,
 }
 
-#[cfg(feature = "diagnostics")]
-const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex headers", "packed indices", "maps"];
 
 /// Where the layer reads `[at, at + len)` (an address it was given): a
 /// piece's system copy for a piece's address (counted by reader, and apart
@@ -1044,17 +997,6 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
-    #[cfg(feature = "diagnostics")]
-    {
-        WRITERS.note(std::panic::Location::caller(), 1);
-        add(WRITES + p.kind as usize, 1);
-        add(WRITE_BYTES, len);
-        let bind = p.bind;
-        drop(g);
-        let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        *binds.entry(bind).or_default() += 1;
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = len;
 }
 
@@ -1087,29 +1029,7 @@ pub(crate) fn refused(what: Refused, at: u64, len: u64) {
     });
 }
 
-/// A write of ours into title memory the layer makes for the card's work.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy)]
-pub(crate) enum Ours {
-    /// A list's bottom-of-pipe write (`crate::queue`).
-    BottomOfPipe = 0,
-    /// A title copy carried out in memory (`crate::host` `copy_mapped`).
-    TitleCopy = 1,
-}
 
-/// Diagnostics: a write of ours into `[at, at + len)` that meets a live
-/// piece's system copy is counted (none expected: the piece does not see
-/// it).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
-    if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
-        return;
-    }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
-    if meets {
-        add(OURS + kind as usize, 1);
-    }
-}
 
 /// The compute graph's source object `object` (`gbuf_uav_alias_slot_create_q`,
 /// replaced by the front end) asks for `size` bytes over its buffer: its
@@ -1156,8 +1076,6 @@ pub(crate) fn header(header: u64, vb: u64) {
 mod at {
     pub(super) const MADE: usize = 0; // by kind, 3
     pub(super) const MADE_BYTES: usize = 3;
-    #[cfg(feature = "diagnostics")]
-    pub(super) const MADE_US: usize = 4;
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1169,8 +1087,6 @@ mod at {
     pub(super) const FILLS: usize = 13;
     pub(super) const FILL_BYTES: usize = 14;
     pub(super) const FILLS_NO_PIECE: usize = 15;
-    #[cfg(feature = "diagnostics")]
-    pub(super) const FILLED_BOUND: usize = 16;
     pub(super) const NO_UPLOAD: usize = 17;
     pub(super) const UNREADABLE: usize = 18;
     pub(super) const WAITS: usize = 19;
@@ -1178,19 +1094,13 @@ mod at {
     pub(super) const READS: usize = 21; // by reader, 6
     pub(super) const READS_WRITTEN: usize = 27; // by reader, 6
     pub(super) const READ_NO_PIECE: usize = 33;
-    #[cfg(feature = "diagnostics")]
-    pub(super) const WRITES: usize = 34; // by kind, 3
-    #[cfg(feature = "diagnostics")]
-    pub(super) const WRITE_BYTES: usize = 37;
+ // by kind, 3
     pub(super) const WRITES_NO_PIECE: usize = 38;
     pub(super) const REFUSED_WRITES: usize = 39; // by kind, 3
-    #[cfg(feature = "diagnostics")]
-    pub(super) const OURS: usize = 42; // by kind, 2
+ // by kind, 2
     pub(super) const ALIAS_NO_PIECE: usize = 44;
     pub(super) const ALIAS_PAST_END: usize = 45;
     pub(super) const HEADER_OUTSIDE: usize = 46;
-    #[cfg(feature = "diagnostics")]
-    pub(super) const VERTEX_CONSTANT: usize = 47;
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
@@ -1207,9 +1117,6 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    FRAME[i].fetch_add(n, Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
 }
 
@@ -1231,321 +1138,9 @@ pub(crate) fn sent(copies: &[crate::host::CopyUp]) {
     add(UPLOADED_BYTES, copies.iter().map(|c| c.len).sum());
 }
 
-/// Counts by where in our code they were asked: the place (a `&'static
-/// Location` as an address, 0 while free) and its count. No lock.
-#[cfg(feature = "diagnostics")]
-struct Askers([(AtomicUsize, AtomicU64); 32]);
 
-#[cfg(feature = "diagnostics")]
-impl Askers {
-    const fn new() -> Askers {
-        Askers([const { (AtomicUsize::new(0), AtomicU64::new(0)) }; 32])
-    }
 
-    fn note(&self, at: &'static std::panic::Location<'static>, n: u64) {
-        let key = std::ptr::from_ref(at) as usize;
-        for slot in &self.0 {
-            let held = slot.0.load(Relaxed);
-            let ours = held == key
-                || (held == 0 && slot.0.compare_exchange(0, key, Relaxed, Relaxed).map_or_else(|now| now == key, |_| true));
-            if ours {
-                slot.1.fetch_add(n, Relaxed);
-                return;
-            }
-        }
-    }
 
-    /// The counts since the last take, largest first, as "where n".
-    fn take(&self, frames: f64) -> (f64, String) {
-        let mut v: Vec<(String, u64)> = self
-            .0
-            .iter()
-            .filter_map(|slot| {
-                let (key, n) = (slot.0.load(Relaxed), slot.1.swap(0, Relaxed));
-                // SAFETY: a key is the address of the `&'static Location` it was stored from.
-                (key != 0 && n > 0).then(|| (unsafe { &*(key as *const std::panic::Location<'static>) }.to_string(), n))
-            })
-            .collect();
-        v.sort_by(|x, y| y.1.cmp(&x.1));
-        let all = v.iter().map(|a| a.1).sum::<u64>() as f64 / frames;
-        let named = v.iter().take(8).map(|(at, n)| format!("{at} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ");
-        (all, named)
-    }
-}
 
-#[cfg(feature = "diagnostics")]
-static ANSWERED: Askers = Askers::new();
-#[cfg(feature = "diagnostics")]
-static ARENA_ASKERS: Askers = Askers::new();
-#[cfg(feature = "diagnostics")]
-static WRITERS: Askers = Askers::new();
-/// The first 64 KiB blocks of the arena asked for with no piece since the
-/// last line.
-#[cfg(feature = "diagnostics")]
-static FIRST_ARENA: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// Pieces made by bind bit, since the last line.
-#[cfg(feature = "diagnostics")]
-static BIND_BITS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-/// Shader writes declared by the piece's bind, since the last line.
-#[cfg(feature = "diagnostics")]
-static WRITE_BINDS: Mutex<BTreeMap<u16, u64>> = Mutex::new(BTreeMap::new());
-/// The classes of the pieces of kind "other" seen, each named once.
-#[cfg(feature = "diagnostics")]
-static OTHER_CLASSES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Diagnostics, since the start: buffer objects made over bytes of a live
-/// piece, by whether the bytes are the first object's exactly or only meet
-/// them, and by whether the first object's header is still as it was made.
-#[cfg(feature = "diagnostics")]
-static OVER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The first of them, named.
-#[cfg(feature = "diagnostics")]
-static OVER_NAMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Diagnostics: buffer object `object` is made over bytes of the live
-/// piece `old` at `address`: counted by what the two are, the first 24
-/// named with the title's chain at the second making. A live piece's
-/// object was not ended by the title (`ended`); whether it is still there
-/// is read from its header: its memory (+0x18) the piece's system copy
-/// and, unless it is a constant buffer (whose +0x38 is a view record), its
-/// +0x38 the piece's address. A header that changed is a placed object
-/// whose chunk was used again with no end.
-#[cfg(feature = "diagnostics")]
-#[allow(clippy::too_many_arguments)]
-fn made_over(address: u64, old: &Piece, made: u64, object: usize, vtable: usize, system: usize, len: usize, bind: u16) {
-    let word = |at: usize| {
-        let mut held = [0u8; 8];
-        crate::host::read_title((old.object + at) as *const u8, &mut held).then(|| u64::from_le_bytes(held))
-    };
-    let as_made = word(0x18) == Some(old.system as u64) && (old.bind & 4 != 0 || word(0x38) == Some(address));
-    let same_bytes = old.system == system && old.used == len;
-    let case = usize::from(!same_bytes) * 2 + usize::from(!as_made);
-    OVER[case].fetch_add(1, Relaxed);
-    static NAMED: AtomicU64 = AtomicU64::new(0);
-    if NAMED.fetch_add(1, Relaxed) < 24 {
-        OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
-            "first: object {:#x} {:?} bind {:#x} memory {:#x}+{:#x} made {} makings ago, its header {}; second: \
-             object {object:#x} {:?} bind {bind:#x} memory {system:#x}+{len:#x}; by {}",
-            old.object,
-            old.kind,
-            old.bind,
-            old.system,
-            old.used,
-            made.saturating_sub(old.id),
-            if as_made { "as it was made" } else { "changed" },
-            kind_of(vtable),
-            crate::writers::chain_text(&crate::writers::title_chain()),
-        ));
-    }
-}
-
-/// Diagnostics: a piece made with bind `bind`: counted by bit; one with a
-/// vertex or index bit and the constant-buffer bit (its +0x38 a record,
-/// which the rewritten loads would bind as an address) is named once; a
-/// class of kind "other" is named once.
-#[cfg(feature = "diagnostics")]
-fn made_bind(bind: u16, kind: Kind, vtable: usize) {
-    for (bit, n) in BIND_BITS.iter().enumerate() {
-        if bind >> bit & 1 != 0 {
-            n.fetch_add(1, Relaxed);
-        }
-    }
-    if bind & 3 != 0 && bind & 4 != 0 {
-        add(VERTEX_CONSTANT, 1);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                bind = format_args!("{bind:#x}"),
-                vtable = format_args!("{vtable:#x}"),
-                "pieces: a buffer with a vertex or index bind and the constant-buffer bit has a piece; its +0x38 is a \
-                 view record, which the root view loads take for an address (said once; counted)"
-            )
-        });
-    }
-    if kind == Kind::Other {
-        let mut seen = OTHER_CLASSES.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&vtable) {
-            seen.push(vtable);
-            tracing::debug!(
-                vtable = format_args!("{vtable:#x}"),
-                bind = format_args!("{bind:#x}"),
-                "pieces: a piece of a buffer object of another class than placed buffers and vertex buffers (said once \
-                 per class)"
-            );
-        }
-    }
-}
-
-/// The frame lines (diagnostics), with the range open.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    if RANGE[1].load(Relaxed) == 0 {
-        return;
-    }
-    let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
-    let per = |i: usize| c[i] as f64 / frames;
-    let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
-        (
-            s.pieces.len(),
-            s.pieces.values().map(|p| p.len).sum::<u64>(),
-            s.buffers.values().filter(|b| b.free.is_some()).count(),
-            s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
-            s.bytes,
-        )
-    });
-    tracing::debug!(
-        "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
-         threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
-         released by the allocator {:.2}, at their object's end {:.2} (ends of objects in the arena with no piece \
-         {:.2}), at their object's making again {:.2}; spaces free again once the submissions started at their \
-         release finished {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
-         buffers made {:.3}, own buffers made {:.3}; now \
-         {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
-         waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
-        per(MADE),
-        per(MADE + 1),
-        per(MADE + 2),
-        mb(MADE_BYTES),
-        c[MADE_US] as f64 / 1e3 / frames,
-        per(FILLS),
-        mb(FILL_BYTES),
-        per(FILLS_NO_PIECE),
-        per(UPLOADED),
-        mb(UPLOADED_BYTES),
-        per(RELEASED),
-        per(ENDED),
-        per(ENDED_NO_PIECE),
-        per(REMADE),
-        per(SETTLED),
-        per(OVER_LIVE),
-        mb(OVER_BYTES),
-        per(LARGE_MADE),
-        per(OWN_MADE),
-        live_bytes >> 20,
-        waiting as f64 / 1e6,
-        c[REFUSED],
-        c[NO_SLOT],
-        c[NO_BUFFER],
-        c[NO_UPLOAD],
-        c[UNREADABLE],
-        per(WAITS),
-        per(WAIT_TIMEOUTS),
-    );
-    let n = crate::sparse::counts(crate::sparse::Class::Geometry);
-    let mib = |b: u64| b as f64 / (1 << 20) as f64;
-    // What the live pieces would hold with memory in steps of each size:
-    // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
-        for (&address, p) in &s.pieces {
-            for (i, step) in STEPS.iter().enumerate() {
-                let first = (address / step).max(next[i]);
-                let end = (address + p.len).div_ceil(*step);
-                if end > first {
-                    held[i] += (end - first) * step;
-                    next[i] = end;
-                }
-            }
-        }
-        held
-    });
-    tracing::debug!(
-        "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
-         want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
-        n.tier,
-        n.buffers,
-        mib(n.reserved),
-        mib(n.held),
-        n.mapped,
-        n.maps as f64 / frames,
-        n.unmaps as f64 / frames,
-        per(COPY_WAITS),
-        n.refused,
-        n.whole,
-        mib(on_steps[0]),
-        mib(on_steps[1]),
-        mib(on_steps[2]),
-        mib(on_steps[3]),
-    );
-    let (answered, answerers) = ANSWERED.take(frames);
-    let (arena, arena_askers) = ARENA_ASKERS.take(frames);
-    let first: Vec<u64> = std::mem::take(&mut *FIRST_ARENA.lock().unwrap_or_else(|e| e.into_inner()));
-    tracing::debug!(
-        "  pieces per frame, lookups answered from pieces {answered:.0} ({answerers}; a bind kept by a draw's memo or \
-         a staged view asks once); arena addresses with no piece \
-         answered as title memory {arena:.1} ({arena_askers}; the first blocks: {})",
-        first.iter().map(|b| format!("{:#x}", b << 16)).collect::<Vec<_>>().join(", "),
-    );
-    let (writes, writers) = WRITERS.take(frames);
-    let binds: BTreeMap<u16, u64> = std::mem::take(&mut *WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner()));
-    tracing::debug!(
-        "  pieces per frame, shader writes declared into pieces {writes:.2} ({writers}; {:.2} MB), by kind {}, by bind \
-         {}; into the range with no piece {:.2}",
-        mb(WRITE_BYTES),
-        KINDS.iter().enumerate().map(|(i, k)| format!("{k} {:.2}", per(WRITES + i))).collect::<Vec<_>>().join(", "),
-        binds.iter().map(|(b, n)| format!("{b:#x} {:.2}", *n as f64 / frames)).collect::<Vec<_>>().join(", "),
-        per(WRITES_NO_PIECE),
-    );
-    tracing::debug!(
-        "  pieces per frame, the layer's reads at a piece's address, from its system copy: {}; of pieces a program was \
-         declared to write (the card's bytes differ): {}; at an address of the range with no piece {:.2}; rectangles \
-         whose system copy was gone at submission (not drawn) {:.2}; writes of ours refused (expected 0): {}; \
-         writes of ours into a live piece's system copy (expected 0): bottom-of-pipe \
-         {:.2}, title copies {:.2}",
-        READERS.iter().enumerate().map(|(i, r)| format!("{r} {:.2}", per(READS + i))).collect::<Vec<_>>().join(", "),
-        READERS
-            .iter()
-            .enumerate()
-            .map(|(i, r)| format!("{r} {:.2}", per(READS_WRITTEN + i)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        per(READ_NO_PIECE),
-        per(RECTS_GONE),
-        REFUSALS.iter().enumerate().map(|(i, r)| format!("{r} {:.2}", per(REFUSED_WRITES + i))).collect::<Vec<_>>().join(", "),
-        per(OURS),
-        per(OURS + 1),
-    );
-    let bits: Vec<String> = BIND_BITS
-        .iter()
-        .enumerate()
-        .filter_map(|(bit, n)| {
-            let n = n.swap(0, Relaxed);
-            (n > 0).then(|| format!("{:#x} {:.2}", 1u32 << bit, n as f64 / frames))
-        })
-        .collect();
-    tracing::debug!(
-        "  pieces per frame, the title's premises: pieces made by bind bit {}; with a vertex or index bit and the \
-         constant-buffer bit {:.2} (expected 0); vertex copies filled again after a lookup answered from them {:.2} (expected 0); \
-         ray-tracing vertex headers outside the vertex buffer's piece {:.2}; compute graph sources with no piece \
-         {:.2}, asking past their piece's end {:.2}",
-        if bits.is_empty() { "none".to_owned() } else { bits.join(", ") },
-        per(VERTEX_CONSTANT),
-        per(FILLED_BOUND),
-        per(HEADER_OUTSIDE),
-        per(ALIAS_NO_PIECE),
-        per(ALIAS_PAST_END),
-    );
-    let over: Vec<u64> = OVER.iter().map(|n| n.load(Relaxed)).collect();
-    if over.iter().any(|&n| n > 0) {
-        tracing::debug!(
-            "  pieces, buffer objects made over bytes of a live piece since the start: over the same bytes, the first \
-             object's header as it was made {}, changed {}; over other bytes that meet them, as it was made {}, \
-             changed {}",
-            over[0],
-            over[1],
-            over[2],
-            over[3],
-        );
-        for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
-            tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
-        }
-    }
-}

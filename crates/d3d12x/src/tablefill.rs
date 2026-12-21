@@ -29,8 +29,6 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -363,7 +361,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !cfg!(feature = "diagnostics") {
+    if !false {
         return;
     }
     LOCAL.with(|l| {
@@ -384,61 +382,5 @@ pub(crate) fn add(n: N, by: u64) {
     });
 }
 
-/// The counts since the last call with `seen`, per frame.
-#[cfg(feature = "diagnostics")]
-fn since(seen: &Mutex<[u64; COUNTS]>, frames: f64) -> [f64; COUNTS] {
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    std::array::from_fn(|i| {
-        let now = TOTAL[i].load(Relaxed);
-        let n = now.wrapping_sub(seen[i]);
-        seen[i] = now;
-        n as f64 / frames
-    })
-}
 
-/// The counts as a report's text.
-#[cfg(feature = "diagnostics")]
-fn text(v: &[f64; COUNTS]) -> String {
-    let at = |n: N| v[n as usize];
-    format!(
-        "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
-         them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
-         takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
-         list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
-         may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
-         entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
-         chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
-         set; root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}",
-        at(N::Fills),
-        at(N::BuiltTransient),
-        at(N::BuiltPersistent),
-        at(N::Entries),
-        at(N::Bytes),
-        at(N::ByteViews),
-        at(N::ByteViewsEvery),
-        at(N::Found),
-        at(N::Skipped),
-        at(N::Worked),
-        at(N::WorkedEntries),
-        at(N::Retaken),
-        at(N::Emptied),
-        at(N::Opened),
-        at(N::Copied),
-        at(N::Dropped),
-        at(N::OddLayouts),
-        at(N::RootTables),
-        at(N::RootTablesSame),
-        at(N::RootViews),
-        at(N::RootViewsSame),
-        at(N::RootConstants),
-        at(N::RootConstantsSame),
-    )
-}
 
-/// The diagnostics report's line (`crate::descriptor::host::drawstat`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn line(frames: f64) {
-    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
-    tracing::debug!("  descriptor tables from the title's fills per frame: {}", text(&since(&SEEN, frames)));
-}

@@ -380,8 +380,6 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
         there.push(to);
         back.push(from);
     }
-    #[cfg(feature = "diagnostics")]
-    stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
 }
 
@@ -404,28 +402,6 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
-/// Diagnostics (the pass recorder's and the capture's copies inside a
-/// title list): the two barriers around a copy out of the first
-/// subresource of title texture `texture` where a command of the title's
-/// in the list just used it with legacy state `last`
-/// (`crate::host::HostList::last_use`), by the layout that use needs: a
-/// target's, an unordered access view's, a written depth plane's. None
-/// where the layout holds the copy's read: any use that reads the texture
-/// through a shader's view ([`side`]), and unordered access to a depth
-/// texture, which is its twin's. (Not told apart: a depth view that
-/// writes the stencil plane alone, which has the depth plane in a read
-/// layout; a depth view that writes no plane and is not sampled, whose
-/// layout, DEPTH_STENCIL_READ, does not hold the copy's read.)
-#[cfg(feature = "diagnostics")]
-pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Option<[Texture; 2]> {
-    let layout = match last {
-        0x4 => LAYOUT_RENDER_TARGET,
-        0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
-        0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
-        _ => return None,
-    };
-    Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
-}
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
@@ -526,104 +502,13 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn text(&self) -> String {
-        format!(
-            "sync {}>{} access {}>{}",
-            sync_name(self.sync[0]),
-            sync_name(self.sync[1]),
-            access_name(self.access[0]),
-            access_name(self.access[1])
-        )
-    }
 }
 
-#[cfg(feature = "diagnostics")]
-const SYNC_NAMES: [(u32, &str); 19] = [
-    (0x1, "ALL"),
-    (0x2, "DRAW"),
-    (0x4, "INDEX_INPUT"),
-    (0x8, "VERTEX_SHADING"),
-    (0x10, "PIXEL_SHADING"),
-    (0x20, "DEPTH_STENCIL"),
-    (0x40, "RENDER_TARGET"),
-    (0x80, "COMPUTE_SHADING"),
-    (0x100, "RAYTRACING"),
-    (0x200, "COPY"),
-    (0x400, "RESOLVE"),
-    (0x800, "EXECUTE_INDIRECT"),
-    (0x1000, "ALL_SHADING"),
-    (0x2000, "NON_PIXEL_SHADING"),
-    (0x4000, "EMIT_RTAS_POSTBUILD_INFO"),
-    (0x8000, "CLEAR_UAV"),
-    (0x80_0000, "BUILD_RTAS"),
-    (0x100_0000, "COPY_RTAS"),
-    (0x8000_0000, "SPLIT"),
-];
 
-#[cfg(feature = "diagnostics")]
-const ACCESS_NAMES: [(u32, &str); 18] = [
-    (0x1, "VERTEX_BUFFER"),
-    (0x2, "CONSTANT_BUFFER"),
-    (0x4, "INDEX_BUFFER"),
-    (0x8, "RENDER_TARGET"),
-    (0x10, "UNORDERED_ACCESS"),
-    (0x20, "DEPTH_STENCIL_WRITE"),
-    (0x40, "DEPTH_STENCIL_READ"),
-    (0x80, "SHADER_RESOURCE"),
-    (0x100, "STREAM_OUTPUT"),
-    (0x200, "INDIRECT_ARGUMENT"),
-    (0x400, "COPY_DEST"),
-    (0x800, "COPY_SOURCE"),
-    (0x1000, "RESOLVE_DEST"),
-    (0x2000, "RESOLVE_SOURCE"),
-    (0x4000, "RTAS_READ"),
-    (0x8000, "RTAS_WRITE"),
-    (0x1_0000, "SHADING_RATE_SOURCE"),
-    (0x8000_0000, "NO_ACCESS"),
-];
 
-/// The names of the bits of `value`, joined by `|`; bits without a name in
-/// hex; `zero` for none.
-#[cfg(feature = "diagnostics")]
-fn bit_names(value: u32, names: &[(u32, &str)], zero: &str) -> String {
-    if value == 0 {
-        return zero.to_owned();
-    }
-    let mut text = String::new();
-    let mut left = value;
-    for &(bit, name) in names {
-        if value & bit != 0 {
-            if !text.is_empty() {
-                text.push('|');
-            }
-            text.push_str(name);
-            left &= !bit;
-        }
-    }
-    if left != 0 {
-        if !text.is_empty() {
-            text.push('|');
-        }
-        text.push_str(&format!("{left:#x}"));
-    }
-    text
-}
 
-#[cfg(feature = "diagnostics")]
-fn sync_name(sync: u32) -> String {
-    bit_names(sync, &SYNC_NAMES, "NONE")
-}
 
-#[cfg(feature = "diagnostics")]
-fn access_name(access: u32) -> String {
-    bit_names(access, &ACCESS_NAMES, "COMMON")
-}
 
-#[cfg(feature = "diagnostics")]
-fn layout_name(layout: u32) -> String {
-    if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
-}
 
 /// What a title call states, read.
 #[derive(Default)]
@@ -658,14 +543,6 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
-    /// Diagnostics: what the call's texture entries that name a whole
-    /// texture state of its layout, one entry a texture in the title's
-    /// order: the resource and the layout its last entry goes to; and the
-    /// textures of the entries that name a range ([`stated`]).
-    #[cfg(feature = "diagnostics")]
-    told: Vec<(usize, u32)>,
-    #[cfg(feature = "diagnostics")]
-    ranged_named: Vec<usize>,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -683,30 +560,13 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
-    #[cfg(feature = "diagnostics")]
-    {
-        read.told.clear();
-        read.ranged_named.clear();
-    }
     if groups.is_null() || count > MOST_GROUPS {
-        #[cfg(feature = "diagnostics")]
-        stats::add(stats::UNKNOWN_GROUPS, 1);
         read.keep(FULL);
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-        #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let pairs = pairs.get_or_insert_with(Default::default);
-        #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let objects = objects.get_or_insert_with(Default::default);
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
-                #[cfg(feature = "diagnostics")]
-                stats::add(stats::UNKNOWN_GROUPS, 1);
                 read.keep(FULL);
                 continue;
             }
@@ -716,15 +576,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     let records = unsafe {
                         std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
                     };
-                    #[cfg(feature = "diagnostics")]
-                    stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(g).or_insert(0) += 1;
-                            *objects.entry(r.resource).or_insert(0) += 1;
-                        }
                         read.take(g);
                     }
                 }
@@ -733,44 +586,14 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     let records = unsafe {
                         std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
                     };
-                    #[cfg(feature = "diagnostics")]
-                    stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
                     for r in records {
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
-                            if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
-                                read.ranged_named.push(r.resource);
-                            } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource) {
-                                t.1 = r.layout[1];
-                            } else {
-                                read.told.push((r.resource, r.layout[1]));
-                            }
-                        }
                         read.texture(r);
                     }
                 }
                 _ => {
-                    #[cfg(feature = "diagnostics")]
-                    stats::add(stats::UNKNOWN_GROUPS, 1);
                     read.keep(FULL);
                 }
             }
-        }
-    }
-    #[cfg(feature = "diagnostics")]
-    {
-        stats::add(stats::PASSED, read.kept.len() as u64);
-        stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
-        stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
-        stats::add(stats::CALLS, 1);
-        stats::add(stats::TEXTURES_PASSED, read.textures.len() as u64);
-        stats::add(stats::TEXTURES_REFUSED, u64::from(read.refused));
-        if read.kept.is_empty() && read.textures.is_empty() {
-            stats::add(stats::EMPTY_CALLS, 1);
-        }
-        if read.orders_indirect {
-            stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
     }
 }
@@ -861,8 +684,6 @@ impl Read {
                 self.any_access += 1;
             }
         }
-        #[cfg(feature = "diagnostics")]
-        stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -911,9 +732,6 @@ impl Read {
             flags: r.flags,
         });
         let writes = written_layout(r.layout[1]);
-        if crate::host::prof::on() {
-            undefined::note(&self.copies[at].texture, r.layout, r.flags);
-        }
         let invalidates = writes || written_layout(r.layout[0]) || r.flags != 0 || r.layout.contains(&LAYOUT_UNDEFINED);
         self.says.push((at, writes, invalidates));
     }
@@ -953,8 +771,6 @@ impl Read {
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
-            #[cfg(feature = "diagnostics")]
-            stats::add(stats::UNKNOWN_VALUES, 1);
             self.keep(FULL);
         } else if g.sync[0] == SYNC_NONE {
             self.dropped[0] += 1;
@@ -979,9 +795,6 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
-    /// Before copies recorded for a user capture.
-    #[cfg(feature = "diagnostics")]
-    Recording,
 }
 
 impl Wait {
@@ -1007,33 +820,15 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
-            #[cfg(feature = "diagnostics")]
-            Wait::Recording => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
 
-    #[cfg(feature = "diagnostics")]
-    fn site(self) -> usize {
-        match self {
-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
-            Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
-            Wait::Recording => stats::SITE_DUMP,
-        }
-    }
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
-    #[cfg(feature = "diagnostics")]
-    {
-        recorded(list, wait.site());
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1085,8 +880,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.host_access();
         read.dedup();
 
-        #[cfg(feature = "diagnostics")]
-        stated(list, read);
         list.stated_batch(
             read.textures
                 .iter()
@@ -1118,11 +911,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
-            #[cfg(feature = "diagnostics")]
-            crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
-            #[cfg(feature = "diagnostics")]
-            recorded(list, stats::SITE_TITLE);
         }
         if batch_inputs(read.twins.iter().map(|(enter, _, twin, sub)| {
             (*enter && *sub == WHOLE && twin.through.is_none() && twin.plane.is_none())
@@ -1167,11 +956,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
-    #[cfg(feature = "diagnostics")]
-    crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
-    #[cfg(feature = "diagnostics")]
-    recorded(list, stats::SITE_SYNC);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into
@@ -1183,834 +968,19 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     Ok(())
 }
 
-/// What `crate::barriers` keeps of a host list's draws and barrier calls
-/// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
-/// ([`HostList::id`]): taken anew when the number is not the list's now.
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-pub(crate) struct Marks {
-    id: u64,
-    /// A key of the target set of the list's last draw, and the barrier
-    /// calls recorded since ([`drawn`]).
-    targets: u64,
-    since_draw: u32,
-    /// Barrier calls of any kind recorded into the list ([`recorded`],
-    /// [`other_barrier`]).
-    calls: u64,
-    /// The title's barrier calls ordering execute-indirect after them, and
-    /// its syncs 0x420 ([`title_ordered_indirect`]).
-    ordering: u64,
-    /// The layout the title's barriers in this list last stated of each
-    /// texture they named ([`stated`]): of the whole texture, or none where
-    /// its last entry named a range of subresources.
-    stated: std::collections::HashMap<usize, Option<u32>>,
-    /// The uses in this list of textures no barrier of the list had named,
-    /// each its texture, the host state the use needs and the use's place
-    /// in the code: counted when the list is submitted ([`submitted`]).
-    pending: Vec<(usize, u32, (&'static str, u32))>,
-}
 
-#[cfg(feature = "diagnostics")]
-fn marks(list: &HostList) -> std::cell::RefMut<'_, Marks> {
-    let mut marks = list.barrier_marks();
-    let id = list.id();
-    if marks.id != id {
-        *marks = Marks { id, ..Default::default() };
-    }
-    marks
-}
 
-/// Diagnostics: the layouts a title call states of its textures are kept
-/// for the list ([`Marks::stated`]), for [`used`] and
-/// [`submitted`]. (A texture a call names both whole and by a range counts
-/// as named by the range: the call's order between the two is not kept.)
-#[cfg(feature = "diagnostics")]
-fn stated(list: &HostList, read: &Read) {
-    if read.told.is_empty() && read.ranged_named.is_empty() {
-        return;
-    }
-    let mut marks = marks(list);
-    for &(resource, after) in &read.told {
-        marks.stated.insert(resource, Some(after));
-    }
-    for &resource in &read.ranged_named {
-        marks.stated.insert(resource, None);
-    }
-}
 
-/// The host states a texture in layout `layout` (a `D3D12_BARRIER_LAYOUT`)
-/// may be used in, by the enhanced barriers specification's table of the
-/// accesses each layout is compatible with: shader reads 0x40 | 0x80, depth
-/// read 0x20 and write 0x10, render target 0x4, unordered access 0x8, copy
-/// destination 0x400 and source 0x800, resolve destination 0x1000 and
-/// source 0x2000; as the host has the title's layout ([`side`]). A layout
-/// not in the table holds none.
-#[cfg(feature = "diagnostics")]
-fn layout_holds(layout: u32) -> u32 {
-    const SHADER: u32 = 0x40 | 0x80;
-    match layout {
-        // COMMON; GENERIC_READ.
-        0 => SHADER | 0x400 | 0x800,
-        1 => SHADER | 0x800,
-        // RENDER_TARGET, UNORDERED_ACCESS, DEPTH_STENCIL_WRITE and _READ,
-        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST, RESOLVE_SOURCE and _DEST.
-        2 => 0x4,
-        3 => 0x8,
-        4 => 0x10 | 0x20,
-        5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
-        6 => SHADER | 0x800,
-        7 => 0x800,
-        8 => 0x400,
-        9 => 0x2000,
-        10 => 0x1000,
-        // The back buffer handed to the display: the common layout on the
-        // host ([`side`]).
-        31 => SHADER | 0x400 | 0x800,
-        // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
-        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
-        18 => SHADER | 0x400 | 0x800 | 0x8,
-        19 => SHADER | 0x800 | 0x20 | 0x2000,
-        20 => 0x8,
-        21 => SHADER,
-        22 => 0x800,
-        23 => 0x400,
-        // The compute queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
-        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
-        24 => SHADER | 0x400 | 0x800 | 0x8,
-        25 => SHADER | 0x800,
-        26 => 0x8,
-        27 => SHADER,
-        28 => 0x800,
-        29 => 0x400,
-        _ => 0,
-    }
-}
 
-/// Diagnostics: a command of the title's in `list` uses title texture
-/// `resource` in a way that needs host state `wanted` (the legacy state of
-/// the use: a target, a depth target read or written, a shader's read or
-/// unordered access, a copy's or resolve's side), at `at` in the code.
-/// Counted by what the title's own barriers said of the texture
-/// ([`stats::Moved`]): the layer records no layout change for the use, so
-/// the layout the title states must hold it. With a barrier of the texture
-/// in the list already, by that; else when the list is submitted
-/// ([`submitted`]), by the barriers of the lists submitted before it: the
-/// title states a list's first use of a texture in a list of its own,
-/// recorded when the lists are submitted and submitted ahead of them
-/// (`gctx_barrier_record_transition`'s first uses).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static std::panic::Location<'static>) {
-    use stats::Moved;
-    let site = (at.file(), at.line());
-    let said = {
-        let mut marks = marks(list);
-        let Some(&said) = marks.stated.get(&resource) else {
-            marks.pending.push((resource, wanted, site));
-            return;
-        };
-        said
-    };
-    count_move(said, wanted, site, [Moved::Stated, Moved::Other, Moved::Ranged]);
-}
 
-/// Diagnostics: `list` is submitted, in the title's order. Its uses of
-/// textures no barrier of its own had named ([`used`]) are counted
-/// by what the lists submitted before it said, and what its own barriers
-/// say is kept for the lists after it ([`stats::NAMED`]).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn submitted(list: &HostList) {
-    use stats::Moved;
-    let (pending, stated) = {
-        let mut marks = marks(list);
-        let stated: Vec<(usize, Option<u32>)> = marks.stated.iter().map(|(&r, &s)| (r, s)).collect();
-        (std::mem::take(&mut marks.pending), stated)
-    };
-    if pending.is_empty() && stated.is_empty() {
-        return;
-    }
-    let said: Vec<Option<Option<u32>>> = {
-        let mut named = stats::NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        let named = named.get_or_insert_with(Default::default);
-        let said = pending.iter().map(|p| named.get(&p.0).copied()).collect();
-        named.extend(stated);
-        said
-    };
-    for (&(_, wanted, site), said) in pending.iter().zip(said) {
-        match said {
-            Some(said) => count_move(said, wanted, site, [Moved::EarlierStated, Moved::EarlierOther, Moved::EarlierRanged]),
-            None => count_move(None, wanted, site, [Moved::Never; 3]),
-        }
-    }
-}
 
-/// One use counted ([`stats::MOVED`]): `said`, the layout
-/// the title's last barrier left the whole texture in (none: it named a
-/// range), holds host state `wanted`, does not, or is none, as `classes`.
-#[cfg(feature = "diagnostics")]
-fn count_move(said: Option<u32>, wanted: u32, site: (&'static str, u32), classes: [stats::Moved; 3]) {
-    // (The common state, no bit: held by the common layouts alone.)
-    let holds = |layout: u32| {
-        if wanted == 0 { matches!(layout, 0 | 18 | 24) } else { layout_holds(layout) & wanted == wanted }
-    };
-    let class = match said {
-        Some(layout) if holds(layout) => classes[0],
-        Some(layout) => {
-            let mut other = stats::MOVED_OTHER.lock().unwrap_or_else(|e| e.into_inner());
-            *other.get_or_insert_with(Default::default).entry((layout, wanted)).or_insert(0) += 1;
-            classes[1]
-        }
-        None => classes[2],
-    };
-    let mut moved = stats::MOVED.lock().unwrap_or_else(|e| e.into_inner());
-    moved.get_or_insert_with(Default::default).entry(site).or_insert([0; 7])[class as usize] += 1;
-}
 
-/// A host barrier call of site `site` was recorded into `list`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn recorded(list: &HostList, site: usize) {
-    stats::add(site, 1);
-    let mut marks = marks(list);
-    marks.since_draw += 1;
-    marks.calls += 1;
-}
 
-/// A barrier call of no site above was recorded into `list` (the title's
-/// legacy barriers): for [`epochs`] only.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn other_barrier(list: &HostList) {
-    marks(list).calls += 1;
-}
 
-/// A title barrier call with an entry ordering execute-indirect after it,
-/// or a sync 0x420, was recorded into `list`: for [`epochs`].
-#[cfg(feature = "diagnostics")]
-pub(crate) fn title_ordered_indirect(list: &HostList) {
-    marks(list).ordering += 1;
-}
 
-/// The barrier calls of any kind recorded into `list` so far, and the
-/// title's calls ordering execute-indirect ([`Marks`]): what
-/// `crate::draw::State`'s count of unordered views compares.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn epochs(list: &HostList) -> (u64, u64) {
-    let marks = marks(list);
-    (marks.calls, marks.ordering)
-}
 
-/// A draw into the target set `targets` (a key of its handles) is
-/// recorded into `list`: the barrier calls recorded since the list's last
-/// draw into the same set are counted (each may end a render pass that
-/// the draws could have shared).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn drawn(list: &HostList, targets: u64) {
-    let mut marks = marks(list);
-    if marks.targets == targets {
-        stats::add(stats::BETWEEN_DRAWS, u64::from(marks.since_draw));
-    }
-    marks.targets = targets;
-    marks.since_draw = 0;
-}
 
-/// What orders the record of an indirect execution of the title's own
-/// record on the host (counted).
-#[cfg(feature = "diagnostics")]
-pub(crate) enum Execution {
-    /// Unclamped, the record in an unordered access range bound earlier in
-    /// its host list; whether a title barrier ordering execute-indirect
-    /// stands after the last such bind.
-    Bound(bool),
-    /// Unclamped, the record bound as a UAV nowhere earlier in its host
-    /// list (written in another list, or not by a shader).
-    Elsewhere,
-    /// Clamped (the clamp reads the record in a shader).
-    Clamped,
-}
 
-/// An indirect execution of the title's record, `first` of its host list.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn execution(e: Execution, first: bool) {
-    stats::add(
-        match e {
-            Execution::Bound(true) => stats::INDIRECT_BOUND_ORDERED,
-            Execution::Bound(false) => stats::INDIRECT_BOUND_OPEN,
-            Execution::Elsewhere => stats::INDIRECT_ELSEWHERE,
-            Execution::Clamped => stats::INDIRECT_CLAMPED,
-        },
-        1,
-    );
-    if first {
-        stats::add(stats::INDIRECT_FIRST, 1);
-    }
-}
 
-/// A command binding an unordered access view that a command which may
-/// store bound earlier in its host list, with no barrier call between
-/// (`indirect`: an indirect execution), counted.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn unordered(indirect: bool) {
-    stats::add(if indirect { stats::UNORDERED_INDIRECT } else { stats::UNORDERED_OTHER }, 1);
-}
 
-/// A pipeline sync of the title's: vt+0x418 (`cache`, a cache write-back
-/// or invalidate) or vt+0x420 (a wait for earlier work), counted and noted.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn sync_seen(cache: bool) {
-    stats::add(if cache { stats::SYNC_418 } else { stats::SYNC_420 }, 1);
-}
 
-/// The profiler's line (`DELPHINIUM_PROFILE=1`): title texture barriers that leave
-/// UNDEFINED or discard, per frame, and those of them on a texture a barrier took to a
-/// written layout in an earlier frame (a texture the title keeps from frame to frame, such
-/// as a temporal pass's history, whose contents the host driver need not keep across such
-/// a barrier), with the descriptions of the textures that had the most.
-pub(crate) mod undefined {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-
-    #[derive(Default)]
-    struct Seen {
-        /// Per host texture: the frame a barrier last took it to a written layout.
-        written: HashMap<usize, u64>,
-        /// All barriers leaving UNDEFINED or discarding, and those on a texture written in an earlier frame.
-        counts: [u64; 2],
-        /// The latter, by description (width, height, format, flags).
-        kept: HashMap<(u64, u32, i32, i32), u64>,
-    }
-
-    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
-
-    pub(super) fn note(texture: &ID3D12Resource, layout: [u32; 2], flags: u32) {
-        use windows::core::Interface;
-        let frame = crate::frame::current();
-        let key = texture.as_raw() as usize;
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let seen = seen.get_or_insert_with(Seen::default);
-        if layout[0] == super::LAYOUT_UNDEFINED || flags & 1 != 0 {
-            seen.counts[0] += 1;
-            if seen.written.get(&key).is_some_and(|&f| f < frame) {
-                seen.counts[1] += 1;
-                // SAFETY: a live host texture the barrier names.
-                let d = unsafe { texture.GetDesc() };
-                *seen.kept.entry((d.Width, d.Height, d.Format.0, d.Flags.0)).or_default() += 1;
-            }
-        }
-        if super::written_layout(layout[1]) {
-            seen.written.insert(key, frame);
-        }
-    }
-
-    /// The line, with the profiler's frame line over `frames` frames.
-    pub(crate) fn profile(frames: f64) {
-        let Some(seen) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|s| {
-            let counts = std::mem::take(&mut s.counts);
-            let mut kept: Vec<_> = std::mem::take(&mut s.kept).into_iter().collect();
-            kept.sort_by_key(|k| std::cmp::Reverse(k.1));
-            (counts, kept)
-        }) else {
-            return;
-        };
-        let ((counts, kept), per) = (seen, |n: u64| n as f64 / frames.max(1.0));
-        let most: Vec<String> =
-            kept.iter().take(8).map(|((w, h, f, fl), n)| format!("{w}x{h} f{f} flags {fl:#x} {:.2}", per(*n))).collect();
-        tracing::info!(
-            "texture barriers from UNDEFINED or discarding: {:.2} a frame, {:.2} on a texture written in an earlier frame (expected 0 for history): {}",
-            per(counts[0]),
-            per(counts[1]),
-            most.join(", ")
-        );
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) mod stats {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    use super::Global;
-
-    pub(crate) const CALLS: usize = 0;
-    pub(crate) const BUFFER_ENTRIES: usize = 1;
-    pub(crate) const TEXTURE_ENTRIES: usize = 2;
-    pub(crate) const PASSED: usize = 3;
-    pub(crate) const DROPPED_BEFORE: usize = 4;
-    pub(crate) const DROPPED_AFTER: usize = 5;
-    pub(crate) const EMPTY_CALLS: usize = 6;
-    pub(crate) const UNKNOWN_GROUPS: usize = 7;
-    pub(crate) const UNKNOWN_VALUES: usize = 8;
-    pub(crate) const CALLS_ORDERING_INDIRECT: usize = 9;
-    pub(crate) const INDIRECT_FIRST: usize = 10;
-    pub(crate) const INDIRECT_BOUND_ORDERED: usize = 11;
-    pub(crate) const INDIRECT_BOUND_OPEN: usize = 12;
-    pub(crate) const INDIRECT_ELSEWHERE: usize = 13;
-    pub(crate) const INDIRECT_CLAMPED: usize = 14;
-    pub(crate) const SITE_TITLE: usize = 15;
-    pub(crate) const SITE_COPY_BEFORE: usize = 16;
-    pub(crate) const SITE_COPY_BETWEEN: usize = 17;
-    pub(crate) const SITE_COPY_AFTER: usize = 18;
-    pub(crate) const SITE_DUMP: usize = 19;
-    pub(crate) const SITE_SYNC: usize = 20;
-    pub(crate) const BETWEEN_DRAWS: usize = 21;
-    pub(crate) const SYNC_418: usize = 22;
-    pub(crate) const SYNC_420: usize = 23;
-    pub(crate) const SITE_CLAMP_AFTER: usize = 24;
-    pub(crate) const UNORDERED_INDIRECT: usize = 25;
-    pub(crate) const UNORDERED_OTHER: usize = 26;
-    pub(crate) const ANY_ACCESS: usize = 27;
-    pub(crate) const TEXTURES_PASSED: usize = 28;
-    pub(crate) const TEXTURES_REFUSED: usize = 29;
-    pub(crate) const BRACKETS: usize = 30;
-    pub(crate) const TWINS_IN: usize = 31;
-    pub(crate) const TWINS_OUT: usize = 32;
-    pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
-
-    static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
-    /// Entries by their four values (all read, kept or not).
-    pub(crate) static PAIRS: Mutex<Option<HashMap<Global, u64>>> = Mutex::new(None);
-    /// Buffer entries by the object they name.
-    pub(crate) static OBJECTS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
-
-    pub(crate) fn add(c: usize, n: u64) {
-        COUNT[c].fetch_add(n, Relaxed);
-    }
-
-    /// What the title's barriers said of a texture a command of the
-    /// title's uses (`super::used`). The last one in the same list: left the
-    /// whole texture in a layout that holds the use; in one that does not;
-    /// named a range of its subresources. With none in the list yet, the
-    /// last one of the lists submitted before it (`super::submitted`), the
-    /// same three. Or no barrier of the title's in a list submitted before
-    /// named the texture.
-    #[derive(Clone, Copy)]
-    pub(crate) enum Moved {
-        Stated = 0,
-        Other = 1,
-        Ranged = 2,
-        EarlierStated = 3,
-        EarlierOther = 4,
-        EarlierRanged = 5,
-        Never = 6,
-    }
-    /// The uses by their place in the code and [`Moved`].
-    pub(crate) static MOVED: Mutex<Option<HashMap<(&'static str, u32), [u64; 7]>>> = Mutex::new(None);
-    /// Those of [`Moved::Other`] and [`Moved::EarlierOther`] by the
-    /// title's layout and the host state the use needs.
-    pub(crate) static MOVED_OTHER: Mutex<Option<HashMap<(u32, u32), u64>>> = Mutex::new(None);
-    /// The textures a title barrier named in a list submitted so far, each
-    /// with the layout the last one left the whole of it in (none: it named
-    /// a range), in the order of submission. By the resource object's
-    /// address: one made again at an address has what was said of the one
-    /// before.
-    pub(crate) static NAMED: Mutex<Option<HashMap<usize, Option<u32>>>> = Mutex::new(None);
-
-    /// The barrier lines of the diagnostics report, per frame.
-    pub(crate) fn report(frames: f64) {
-        let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
-        let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
-        objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        let most = objects.first().map_or_else(
-            || "none".to_owned(),
-            |&(object, n)| {
-                let size = crate::resource::buffer_bytes(object as crate::object::This)
-                    .map_or_else(|| "not a title buffer now".to_owned(), |(_, size)| format!("{size:#x} bytes"));
-                format!("{:.1} name the most-named object {object:#x} ({size})", n as f64 / frames)
-            },
-        );
-        let others: u64 = objects.iter().skip(1).map(|&(_, n)| n).sum();
-        tracing::debug!(
-            "  title barriers per frame: {:.1} calls ({:.1} with nothing passed to the host, {:.1} with an entry \
-             ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
-             kept as global barriers ({:.1} of them given any access, their pair being none a global barrier takes), \
-             dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
-             texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
-             groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \
-             made a full barrier; of the buffer entries {most}, {:.1} name {} other objects",
-            c[CALLS],
-            c[EMPTY_CALLS],
-            c[CALLS_ORDERING_INDIRECT],
-            c[BUFFER_ENTRIES],
-            c[TEXTURE_ENTRIES],
-            c[PASSED],
-            c[ANY_ACCESS],
-            c[DROPPED_BEFORE],
-            c[DROPPED_AFTER],
-            c[TEXTURES_PASSED],
-            c[TEXTURES_REFUSED],
-            c[UNKNOWN_GROUPS],
-            c[UNKNOWN_VALUES],
-            others as f64 / frames,
-            objects.len().saturating_sub(1),
-        );
-        tracing::debug!(
-            "  the layer's own on title textures per frame: {:.1} subresource ranges taken to a copy layout and back at \
-             a submission (uploads, the copy back, the capture, the present); at the title's barriers of depth \
-             textures with a colour twin, {:.1} twins given what the depth texture holds (entering UNORDERED_ACCESS) \
-             and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
-             with a stencil plane; must be 0)",
-            c[BRACKETS],
-            c[TWINS_IN],
-            c[TWINS_OUT],
-            c[TWINS_NOT],
-        );
-        {
-            let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-            let other = MOVED_OTHER.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-            let mut sites: Vec<((&'static str, u32), [u64; 7])> = moved.into_iter().collect();
-            sites.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
-            let mut all = [0u64; 7];
-            for (_, n) in &sites {
-                for (a, n) in all.iter_mut().zip(n) {
-                    *a += n;
-                }
-            }
-            let per = |n: u64| n as f64 / frames;
-            let row = |n: &[u64; 7]| {
-                let n: Vec<String> = n.iter().map(|&n| format!("{:.1}", per(n))).collect();
-                n.join(" / ")
-            };
-            let by_site: Vec<String> = sites
-                .iter()
-                .take(16)
-                .map(|((file, line), n)| format!("{}:{line} {}", file.rsplit(['/', '\\']).next().unwrap_or(file), row(n)))
-                .collect();
-            let mut other: Vec<((u32, u32), u64)> = other.into_iter().collect();
-            other.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-            let other: Vec<String> = other
-                .iter()
-                .take(8)
-                .map(|((layout, wanted), n)| {
-                    format!("layout {} for state {wanted:#x} {:.1}", super::layout_name(*layout), per(*n))
-                })
-                .collect();
-            tracing::debug!(
-                "  uses of title textures by the title's commands per frame (once a list and texture and kind of use), by \
-                 what the title's barriers said of the texture (its last one in the same list left the whole texture \
-                 in a layout that holds the use / in one that does not / named a range of it / none in the list yet, \
-                 and the last one of the lists submitted before it left it in a layout that holds the use / in one \
-                 that does not / named a range of it / no title barrier submitted before named it: a texture the \
-                 title does not track, in the common layout): {} in all; by the use's place in the code: {}; those \
-                 in a layout that does not hold the use (must be none): {}",
-                row(&all),
-                by_site.join("; "),
-                if other.is_empty() { "none".to_owned() } else { other.join(", ") },
-            );
-        }
-        let mut pairs: Vec<(Global, u64)> = pairs.into_iter().collect();
-        pairs.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        let all = pairs.len();
-        let top: Vec<String> =
-            pairs.iter().take(10).map(|(g, n)| format!("{} {:.1}", g.text(), *n as f64 / frames)).collect();
-        tracing::debug!(
-            "  title barrier entries per frame by their values, the ten most frequent of {all}: {}",
-            top.join(", ")
-        );
-        tracing::debug!(
-            "  indirect executions of the title's own record per frame, by what orders the record: {:.1} unclamped \
-             with the record in a UAV range bound earlier in its host list, {:.1} of them with a title barrier \
-             ordering execute-indirect after the last such bind and {:.1} with none; {:.1} unclamped with the record \
-             bound as a UAV nowhere earlier in its host list (written in another list or not by a shader: the dump's \
-             scan places them); {:.1} clamped; {:.1} the first of their host list",
-            c[INDIRECT_BOUND_ORDERED] + c[INDIRECT_BOUND_OPEN],
-            c[INDIRECT_BOUND_ORDERED],
-            c[INDIRECT_BOUND_OPEN],
-            c[INDIRECT_ELSEWHERE],
-            c[INDIRECT_CLAMPED],
-            c[INDIRECT_FIRST],
-        );
-        tracing::debug!(
-            "  commands per frame binding an unordered access view that a command which may store bound earlier in \
-             the same host list, with no barrier call between: {:.1} indirect executions, {:.1} draws and dispatches \
-             (views: textures by resource, buffers by title range, root views by address and set size, a table \
-             entry's first view; views a program picks from the heap by index are not seen)",
-            c[UNORDERED_INDIRECT],
-            c[UNORDERED_OTHER],
-        );
-        tracing::debug!(
-            "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
-             {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
-             two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
-             syncs seen: {:.1} 0x420, {:.1} 0x418",
-            c[SITE_TITLE],
-            c[SITE_COPY_BEFORE],
-            c[SITE_COPY_BETWEEN],
-            c[SITE_COPY_AFTER],
-            c[SITE_DUMP],
-            c[SITE_SYNC],
-            c[SITE_CLAMP_AFTER],
-            c[BETWEEN_DRAWS],
-            c[SYNC_420],
-            c[SYNC_418],
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_batch_distinct_simple_twin_inputs() {
-        assert!(!batch_inputs([].into_iter()));
-        assert!(!batch_inputs([Some(1)].into_iter()));
-        assert!(batch_inputs([Some(1), Some(2)].into_iter()));
-        assert!(batch_inputs((0..9).map(Some)));
-        assert!(batch_inputs((0..16).map(Some)));
-        assert!(!batch_inputs((0..17).map(Some)));
-        for i in 0..9 {
-            assert!(!batch_inputs((0..9).map(|k| (k != i).then_some(k))));
-            assert!(!batch_inputs((0..9).map(|k| Some(if k == i { (k + 1) % 9 } else { k }))));
-        }
-    }
-
-    #[test]
-    fn twin_array_requires_exact_coverage_in_order() {
-        let index = |i| Some([i, 0, 0, 0, 0, 0]);
-        let range = |i| Some([0, 1, i, 1, 0, 1]);
-        let shape = [1, 3, 1];
-        let count = |x: [_; 3]| complete_layers(shape, x.into_iter());
-        assert_eq!(count([index(0), range(1), index(2)]), 3);
-        assert_eq!(complete_layers([1, 6, 1], (0..6).map(range)), 6);
-        assert_eq!(complete_layers(shape, (0..2).map(index)), 1);
-        assert_eq!(count([index(0), None, index(2)]), 1);
-        assert_eq!(count([index(0), index(2), index(1)]), 1);
-        assert_eq!(count([index(0), index(1), index(1)]), 1);
-        assert_eq!(count([Some(WHOLE), index(1), index(2)]), 1);
-        assert_eq!(count([Some([0, 1, 0, 2, 0, 1]), index(1), index(2)]), 1);
-        for other in [[2, 3, 1], [1, 3, 2], [1, 1, 1], [1, 0, 1]] {
-            assert_eq!(complete_layers(other, (0..6).map(index)), 1);
-        }
-    }
-
-    #[test]
-    fn twins_preserve_contents_only_across_uav_transitions() {
-        let uav = LAYOUT_UNORDERED_ACCESS;
-        let read = LAYOUT_SHADER_RESOURCE;
-        assert_eq!(twin_transfer([read, uav]), Some(true));
-        assert_eq!(twin_transfer([uav, read]), Some(false));
-        assert_eq!(twin_transfer([uav, uav]), None);
-        assert_eq!(twin_transfer([read, LAYOUT_COPY_DEST]), None);
-        assert_eq!(twin_transfer([LAYOUT_UNDEFINED, uav]), None);
-        assert_eq!(twin_transfer([uav, LAYOUT_UNDEFINED]), None);
-    }
-
-    #[test]
-    fn sync_none_is_kept_only_with_no_access() {
-        let cases = [
-            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
-            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
-            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
-            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
-        ];
-        for (layout, access, depth_unordered) in cases {
-            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
-            assert_ne!(actual_access, ACCESS_NO_ACCESS);
-            assert_eq!(sync, SYNC_ALL);
-        }
-
-        assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
-        );
-        assert_eq!(
-            side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
-        );
-    }
-
-    #[test]
-    fn sync_all_is_never_combined_with_other_scopes() {
-        let (_, _, sync) = side(
-            LAYOUT_SHADER_RESOURCE,
-            ACCESS_SHADER_RESOURCE,
-            SYNC_ALL | SYNC_COPY,
-            false,
-        );
-        assert_eq!(sync, SYNC_ALL);
-    }
-
-    #[test]
-    fn global_barriers_deduplicate_and_collapse_to_full() {
-        let a = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
-            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
-        };
-        let b = Global {
-            sync: [SYNC_COPY, SYNC_ALL_SHADING],
-            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
-        };
-
-        let mut r = Read::default();
-        r.keep(a);
-        r.keep(b);
-        r.keep(a);
-        r.keep(b);
-        assert_eq!(r.kept, vec![a, b]);
-
-        // FULL collapses earlier and ignores later entries.
-        r.keep(FULL);
-        r.keep(a);
-        assert_eq!(r.kept, vec![FULL]);
-
-        // Entries that become identical after widen() / host_access() collapse via dedup().
-        let mut r = Read::default();
-        let ind_narrow = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-        };
-        let ind_wide = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
-            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
-        };
-        r.keep(ind_narrow);
-        r.keep(ind_wide);
-        assert_eq!(r.kept.len(), 2);
-        r.widen();
-        r.host_access();
-        r.dedup();
-        assert_eq!(r.kept, vec![ind_wide]);
-
-        // An entry whose access pair becomes [COMMON, COMMON] with [SYNC_ALL, SYNC_ALL]
-        // becomes FULL and collapses the whole list.
-        let mut r = Read::default();
-        r.keep(a);
-        r.keep(Global {
-            sync: [SYNC_ALL, SYNC_ALL],
-            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
-        });
-        r.widen();
-        r.host_access();
-        r.dedup();
-        assert_eq!(r.kept, vec![FULL]);
-    }
-
-    #[test]
-    fn compute_barrier_sanitization_strips_graphics_bits() {
-        // ALL_SHADING maps to COMPUTE_SHADING; compute-valid bits survive.
-        assert_eq!(sanitize_compute_sync(SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE), SYNC_COMPUTE_SHADING);
-        assert_eq!(
-            sanitize_compute_sync(SYNC_ALL_SHADING | SYNC_COPY | 0x10, ACCESS_SHADER_RESOURCE),
-            SYNC_COMPUTE_SHADING | SYNC_COPY,
-        );
-
-        // Purely graphics-only sync widens to SYNC_ALL unless access is NO_ACCESS.
-        assert_eq!(sanitize_compute_sync(SYNC_DEPTH_STENCIL | 0x40, ACCESS_COMMON), SYNC_ALL);
-        assert_eq!(sanitize_compute_sync(SYNC_DEPTH_STENCIL | 0x40, ACCESS_NO_ACCESS), SYNC_NONE);
-        assert_eq!(sanitize_compute_sync(SYNC_NONE, ACCESS_NO_ACCESS), SYNC_NONE);
-        assert_eq!(sanitize_compute_sync(SYNC_ALL | SYNC_ALL_SHADING, ACCESS_COMMON), SYNC_ALL);
-
-        // Access preserves COMMON and NO_ACCESS, keeps compute-valid bits, and
-        // widens purely graphics-only masks to COMMON.
-        assert_eq!(sanitize_compute_access(ACCESS_COMMON), ACCESS_COMMON);
-        assert_eq!(sanitize_compute_access(ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
-        assert_eq!(
-            sanitize_compute_access(ACCESS_UNORDERED_ACCESS | 0x8 | 0x1),
-            ACCESS_UNORDERED_ACCESS,
-        );
-        assert_eq!(sanitize_compute_access(0x8 | ACCESS_DEPTH_STENCIL_WRITE), ACCESS_COMMON);
-
-        // Read::sanitize_compute sanitizes both global and texture barriers.
-        let mut r = Read::default();
-        r.kept.push(Global {
-            sync: [SYNC_ALL_SHADING, 0x10 /* PIXEL_SHADING */],
-            access: [0x8 /* RENDER_TARGET */ | ACCESS_UNORDERED_ACCESS, 0x8 /* RENDER_TARGET */],
-        });
-        r.textures.push(Texture {
-            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL_SHADING],
-            access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE | 0x40 /* DEPTH_STENCIL_READ */],
-            layout: [LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ],
-            resource: std::ptr::null_mut(),
-            sub: WHOLE,
-            flags: 0,
-        });
-        r.sanitize_compute();
-        assert_eq!(
-            r.kept,
-            vec![Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
-                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
-            }],
-        );
-        assert_eq!(r.textures[0].sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
-        assert_eq!(r.textures[0].access, [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE]);
-
-        // Compute queue layouts (24..=29) are recognized in written_layout and holds,
-        // and state_layout_for avoids LAYOUT_DIRECT_GENERIC_READ on compute lists.
-        assert!(written_layout(26) && written_layout(29) && !written_layout(24) && !written_layout(25));
-        assert!(holds(24, ACCESS_SHADER_RESOURCE) && holds(25, ACCESS_COPY_SOURCE) && holds(29, ACCESS_COPY_DEST));
-        assert_eq!(state_layout_for(0x20 | 0x80, false), LAYOUT_DIRECT_GENERIC_READ);
-        assert_eq!(state_layout_for(0x20 | 0x80, true), LAYOUT_GENERIC_READ);
-    }
-
-    #[test]
-    #[ignore = "benchmark: run in --release with -- --ignored --nocapture"]
-    fn bench_barrier_entries_arc_vs_key() {
-        use std::hint::black_box;
-        use std::sync::Arc;
-        use std::time::Instant;
-
-        const THREADS: usize = 5;
-        const OPS: usize = 300_000;
-        let shared: Vec<Arc<u64>> = (0..32u64).map(Arc::new).collect();
-
-        // Simulate old barriers + stated_batch: 2 Arc::clone + 2 Arc::drop per texture barrier.
-        let t0 = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..THREADS {
-                let texs = &shared;
-                s.spawn(move || {
-                    let mut copies: Vec<Arc<u64>> = Vec::with_capacity(16);
-                    let mut entries: Vec<(Arc<u64>, [u32; 6], u32)> = Vec::with_capacity(64);
-                    for i in 0..OPS {
-                        let c = Arc::clone(&texs[i & 31]);
-                        copies.push(Arc::clone(&c));
-                        entries.push((Arc::clone(&copies[0]), WHOLE, 1));
-                        copies.clear();
-                        if entries.len() == 64 {
-                            black_box(entries.len());
-                            entries.clear();
-                        }
-                    }
-                });
-            }
-        });
-        let old_d = t0.elapsed();
-
-        // New: move into `copies`, push `usize` key into `entries` (0 extra Arc bounces).
-        let t1 = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..THREADS {
-                let texs = &shared;
-                s.spawn(move || {
-                    let mut copies: Vec<Arc<u64>> = Vec::with_capacity(16);
-                    let mut entries: Vec<(usize, [u32; 6], u32)> = Vec::with_capacity(64);
-                    for i in 0..OPS {
-                        let c = Arc::clone(&texs[i & 31]);
-                        let key = Arc::as_ptr(&c) as usize;
-                        copies.push(c);
-                        entries.push((key, WHOLE, 1));
-                        copies.clear();
-                        if entries.len() == 64 {
-                            black_box(entries.len());
-                            entries.clear();
-                        }
-                    }
-                });
-            }
-        });
-        let new_d = t1.elapsed();
-
-        eprintln!(
-            "barriers texture Arc traffic ({THREADS}T x {OPS} ops): old(3xArc)={:.2}ms vs new(1xArc+usize)={:.2}ms ({:.2}x)",
-            old_d.as_secs_f64() * 1e3,
-            new_d.as_secs_f64() * 1e3,
-            old_d.as_secs_f64() / new_d.as_secs_f64(),
-        );
-    }
-}

@@ -35,10 +35,7 @@ use d3d12x::mips::Destination;
 
 mod bcpack;
 mod destinations;
-mod stats;
 mod store;
-
-use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -393,7 +390,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, Request, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -415,7 +412,6 @@ struct Job {
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
-    queued: Stamp,
 }
 
 // SAFETY: as for `Lane`.
@@ -502,8 +498,6 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
-        #[cfg(feature = "diagnostics")]
-        d3d12x::on_report(stats::report);
     });
     Some(scheduler)
 }
@@ -518,19 +512,6 @@ impl Scheduler {
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
-}
-
-/// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
-fn depth_now() -> (usize, usize) {
-    let Some(scheduler) = scheduler() else {
-        return (0, 0);
-    };
-    let lanes = scheduler.lock();
-    lanes
-        .lanes
-        .values()
-        .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
 /// Maximum capacity retained by a worker's reusable scratch buffers (16 MiB).
@@ -573,7 +554,6 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref(), &mut scratch);
         scratch.trim();
         // Release source staging budget before synchronous mip landing so another
@@ -594,9 +574,8 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             d3d12x::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+        lanes.finish(&job, result);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -634,7 +613,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, into) = l.reads.front()?;
+                let (seq, req, into) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req, into.as_ref())))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -657,21 +636,19 @@ impl Lanes {
             }
             if bypasses >= MAX_HOL_BYPASS {
                 self.starved = true;
-                stats::refused();
                 return None;
             }
             let Some(bypass_id) = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, into) = l.reads.front()?;
+                    let (seq, req, into) = l.reads.front()?;
                     fits(staging_bytes(req, into.as_ref())).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
             else {
                 self.starved = true;
-                stats::refused();
                 return None;
             };
             if let Some(blocked) = &mut self.blocked {
@@ -681,7 +658,7 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request, into.as_ref());
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -696,7 +673,6 @@ impl Lanes {
             request,
             into,
             staging,
-            queued,
         })
     }
 
@@ -736,20 +712,17 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
-                Command::Status(mut status) => {
-                    status.submitted = now;
+                Command::Read(request, into) => lane.reads.push_back((seq, request, into)),
+                Command::Status(status) => {
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
 
@@ -790,7 +763,6 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
         }
     }
 }
@@ -847,7 +819,7 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    for (_, r, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
         if let Some(into) = into {
             dropped.push(into);
@@ -940,8 +912,6 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
-    /// When the title submitted it.
-    submitted: Stamp,
 }
 
 impl Drop for Status {
@@ -984,7 +954,6 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         Command::Status(Status {
             array,
             index,
-            submitted: Stamp::now(),
         }),
     );
 }
@@ -1092,7 +1061,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>, scratch: &mut WorkerScratch) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>, scratch: &mut WorkerScratch) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
     if options & PAGE_DESTINATION != 0 {
@@ -1129,7 +1098,6 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut WorkerSc
                 read_into(request, out)?;
                 Ok(size)
             })
-            .map(|()| Served::Plain)
             .map_err(|hr| fail(hr, "reading the plain source"));
         }
         // A file read into a title address is the kernel's write, and the
@@ -1148,55 +1116,46 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut WorkerSc
             read_into(request, &mut scratch.source[..size])
                 .map_err(|hr| fail(hr, "reading the plain source"))?;
         }
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if from_file {
-                    out.copy_from_slice(&scratch.source[..size]);
-                } else {
-                    read_into(request, out)?;
-                }
-                Ok(size)
-            })
+        return into_destination(request, into, size, |out| {
+            if from_file {
+                out.copy_from_slice(&scratch.source[..size]);
+            } else {
+                read_into(request, out)?;
+            }
+            Ok(size)
         })
-        .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
     if stage_inflate(request, into) {
         let source = read_source(request, &mut scratch.source)
             .map_err(|hr| fail(hr, "reading the source"))?;
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                inflate_staged(source, out, &mut scratch.decoded)
-                    .map_err(|hr| fail(hr, "zlib"))
-            })
-        }).map(|()| Served::Decoded);
+        return into_destination(request, into, size, |out| {
+            inflate_staged(source, out, &mut scratch.decoded)
+                .map_err(|hr| fail(hr, "zlib"))
+        });
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| w.get());
     if let Some(stored) = stored {
         let bytes = stored.bytes();
         let n = bytes.len().min(size);
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            })
+        into_destination(request, into, size, |out| {
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
         })?;
-        return Ok(Served::Stored);
+        return Ok(());
     }
     let source = unpacked_source(request, bc, scratch)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
-        })
+    into_destination(request, into, size, |out| {
+        let n = unpack(request, bc, tables, &source, out)?;
+        if let Some(wanted) = &wanted {
+            kept = wanted.keep(&out[..n]);
+        }
+        Ok(n)
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
@@ -1207,7 +1166,7 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut WorkerSc
         size,
         "dstorage: request done"
     );
-    Ok(Served::Decoded)
+    Ok(())
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1246,7 +1205,7 @@ fn unpacked_source<'a>(
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => bcpack::decode(bc, source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1258,14 +1217,14 @@ fn inflate_staged(source: &[u8], out: &mut [u8], decoded: &mut Vec<u8>) -> Resul
     if decoded.len() < len {
         decoded.resize(len, 0);
     }
-    stats::timed(Phase::Inflate, || inflate_into(source, out, Some(&mut decoded[..len])))
+    inflate_into(source, out, Some(&mut decoded[..len]))
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    stats::timed(Phase::Inflate, || inflate_into(source, out, None))
+    inflate_into(source, out, None)
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8], mut window: Option<&mut [u8]>) -> Result<usize, HRESULT> {
@@ -1362,7 +1321,7 @@ fn read_source<'a>(request: &Request, scratch: &'a mut Vec<u8>) -> Result<&'a [u
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
-    stats::timed(Phase::Read, || read_from(request, out))
+    read_from(request, out)
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1654,7 +1613,7 @@ mod queue_tests {
         }
         assert_eq!(lanes.next_seq, 12);
         let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
-            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+            lane.reads.iter().map(|(seq, request, _)| (*seq, request.tag))
         }).collect();
         reads.sort_unstable();
         assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
@@ -1672,7 +1631,7 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        Command::Status(Status { array, index })
     }
 
     #[test]
@@ -1715,8 +1674,6 @@ mod queue_tests {
         release(queue);
         release(array);
     }
-
-    include!("dstorage/submit_bench.rs");
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes

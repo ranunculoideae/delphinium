@@ -120,12 +120,19 @@ fn upscaler_of(taken: u64) -> u32 {
 }
 
 /// The upscaler asked for, as it can answer: the default is the console's,
-/// the title's own on Series X, and on Series S DLSS where it is ready,
-/// else FSR where it is, else the title's own; one asked that is not ready
-/// leaves the title's own ([`status`] says why).
+/// the title's own on Series X and PS5, and on Series S / PS5 Pro DLSS where
+/// it is ready, else FSR where it is, else the title's own; one asked that is
+/// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT if crate::console::current() == crate::console::Console::SeriesX => OWN,
+        DEFAULT
+            if matches!(
+                crate::console::current(),
+                crate::console::Console::SeriesX | crate::console::Console::Ps5
+            ) =>
+        {
+            OWN
+        }
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
@@ -1077,68 +1084,8 @@ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
-/// Diagnostics: the pre-exposure passed since the last report, least and
-/// most, and how many were not finite.
-#[cfg(feature = "diagnostics")]
-static PRE_EXPOSURE: Mutex<Option<([f32; 2], u64)>> = Mutex::new(None);
 
-/// Diagnostics: what a dispatch asks, as far as it stays the same from
-/// frame to frame: the five resources (colour, depth, motion vectors,
-/// exposure, output), the render and output sizes, a reset, and whether
-/// the pre-exposure and the frame's time are finite and above 0.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Asked {
-    resources: [usize; 5],
-    sizes: [u32; 4],
-    reset: bool,
-    sound: [bool; 2],
-}
 
-/// Diagnostics: a line at each dispatch that asks something other than the
-/// one before it ([`Asked`]), the first 200: the log then has the frame at
-/// which the title changed a resource, asked a reset or passed a value no
-/// evaluation can use (a picture that goes black and stays so after a
-/// change of scene is one of these, or is not the upscaler's).
-#[cfg(feature = "diagnostics")]
-fn asked(now: Asked, pre_exposure: f32, frame_ms: f32) {
-    static LAST: Mutex<Option<Asked>> = Mutex::new(None);
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    {
-        let mut p = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner());
-        let p = p.get_or_insert(([f32::MAX, f32::MIN], 0));
-        if pre_exposure.is_finite() {
-            p.0 = [p.0[0].min(pre_exposure), p.0[1].max(pre_exposure)];
-        } else {
-            p.1 += 1;
-        }
-    }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last == Some(now) {
-        return;
-    }
-    let first = last.is_none();
-    *last = Some(now);
-    drop(last);
-    if first || SAID.fetch_add(1, Relaxed) >= 200 {
-        return;
-    }
-    let [colour, depth, vectors, exposure, output] = now.resources;
-    tracing::debug!(
-        frame = crate::frame::current(),
-        colour = format_args!("{colour:#x}"),
-        depth = format_args!("{depth:#x}"),
-        motion_vectors = format_args!("{vectors:#x}"),
-        exposure = format_args!("{exposure:#x}"),
-        output = format_args!("{output:#x}"),
-        render = format_args!("{}x{}", now.sizes[0], now.sizes[1]),
-        upscale = format_args!("{}x{}", now.sizes[2], now.sizes[3]),
-        reset = now.reset,
-        pre_exposure,
-        frame_ms,
-        "upscaler: a dispatch asks other than the one before it"
-    );
-}
 
 fn header_type(desc: *const u8) -> u64 {
     // SAFETY: the title passes a description, its type first.
@@ -1444,14 +1391,6 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
         return None;
     }
     let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
-    #[cfg(feature = "diagnostics")]
-    if !aliased
-        && let Some(t) = crate::resource::host_resource(resource)
-        && crate::texture::title_written(t)
-    {
-        crate::texture::used(resource);
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = aliased;
     crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
     crate::resource::host_resource(resource)
@@ -1535,17 +1474,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
-    #[cfg(feature = "diagnostics")]
-    asked(
-        Asked {
-            resources: [color, depth, vectors, exposure, out].map(|r| r as usize),
-            sizes: [render[0], render[1], upscale[0], upscale[1]],
-            reset,
-            sound: [pre_exposure.is_finite() && pre_exposure > 0.0, frame_ms.is_finite() && frame_ms > 0.0],
-        },
-        pre_exposure,
-        frame_ms,
-    );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, desc, title_list);
     }
@@ -1747,40 +1675,3 @@ mod tests {
     }
 }
 
-/// The report's line (diagnostics builds): what was counted since the last.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) {
-        return;
-    }
-    let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
-    let jitter = JITTER.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let jitter = jitter.map_or("none".to_owned(), |j| format!("x {:.3}..{:.3}, y {:.3}..{:.3}", j[0], j[1], j[2], j[3]));
-    let s: Vec<u32> = SIZES.iter().map(|v| v.load(Relaxed)).collect();
-    let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
-    let fsr = crate::fsr::report(frames);
-    tracing::debug!(
-        "  upscaler per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
-         phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
-         last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
-         with FidelityFX",
-        per(&EVALUATED),
-        per(&FAILED),
-        per(&RESETS),
-        per(&SKIPPED),
-        per(&NO_EXPOSURE),
-        per(&QUERIES[0]),
-        per(&QUERIES[1]),
-        per(&QUERIES[2]),
-        per(&QUERIES[3]),
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-        CREATED.load(Relaxed),
-        RELEASED.load(Relaxed),
-        FORCED.load(Relaxed),
-    );
-}

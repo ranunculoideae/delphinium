@@ -998,8 +998,3 @@ fn say(at: &str) {
     );
 }
 
-/// The diagnostics report's line (`copystat`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report() {
-    say("the diagnostics report");
-}

@@ -37,8 +37,6 @@
 //! no reader is detoured.
 
 use std::sync::OnceLock;
-#[cfg(feature = "diagnostics")]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use loader::game::hooks::{CopyBack, Function};
@@ -307,8 +305,6 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
 /// target's readback buffer, which the step reads right after.
 extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
     let address = buffer_of(resource as usize, Case::QueryTarget);
-    #[cfg(feature = "diagnostics")]
-    d3d12x::copyback::check::read_buffer(address as usize);
     address
 }
 
@@ -439,75 +435,9 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
 
 // ----- The check's read points (diagnostics) -----
 
-/// The read points as they were.
-#[cfg(feature = "diagnostics")]
-static REGION_SAMPLE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
-static SET_B_SAMPLE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
-static SET_A_SAMPLE: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `tex_water_region_map_sample_q(query, out, xy)`: the check
-/// judges the read of the views' buffers.
-#[cfg(feature = "diagnostics")]
-extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 {
-    d3d12x::copyback::check::read_views(query as usize);
-    // SAFETY: the function as it was; the fourth register is passed as found.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(REGION_SAMPLE.load(Ordering::Acquire)) };
-    original(query, out, xy, d)
-}
 
-/// In place of `tex_water_set_b_sample_cpu(kind, cells, count, out)`: the
-/// check judges the ring slot it reads, `(slot + 1) % 3`, as the function
-/// picks it (kind 1, both records of the slot; a kind past 1 reads as 2).
-#[cfg(feature = "diagnostics")]
-extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) -> u64 {
-    let t = at();
-    let b = &t.c.set_b;
-    // SAFETY: the title's globals in its mapped image; the records'
-    // pointers are 8-byte fields.
-    unsafe {
-        let slot = (get::<u32>(t.g(b.slot)) as usize + 1) % 3;
-        let (first, stride, records) = b.kinds[(kind as u32).min(2) as usize];
-        for r in 0..records {
-            let record = t.g(first) + slot * stride + r * b.record;
-            let cpus = b.pointers.map(|p| get::<usize>(record + p));
-            d3d12x::copyback::check::read_water(
-                d3d12x::copyback::check::WaterSet::B,
-                &cpus,
-                Some(get::<u32>(record + b.written) == 1),
-            );
-        }
-    }
-    // SAFETY: the function as it was, which takes the four arguments.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(SET_B_SAMPLE.load(Ordering::Acquire)) };
-    original(kind, cells, count, out)
-}
 
-/// In place of `tex_water_query_sample_set_a_q(entry, xy, out, out)`: the
-/// check judges the set A targets whose CPU pointers the entry holds.
-#[cfg(feature = "diagnostics")]
-extern "system" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
-    let pointers = at().c.set_a_pointers;
-    if entry != 0 {
-        let mut cpus = [0usize; 8];
-        for (cpu, &p) in cpus.iter_mut().zip(pointers.iter()) {
-            // SAFETY: the title's query entry, which the function reads.
-            *cpu = unsafe { get::<usize>(entry as usize + p) };
-        }
-        d3d12x::copyback::check::read_water(
-            d3d12x::copyback::check::WaterSet::A,
-            &cpus[..pointers.len().min(8)],
-            None,
-        );
-    }
-    // SAFETY: as above.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(SET_A_SAMPLE.load(Ordering::Acquire)) };
-    original(entry, xy, a, b)
-}
 
 /// Replaces the functions above in the image at `base`. All or none: every
 /// entry and the call site are compared before the first is written. The
@@ -574,20 +504,5 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     // Diagnostics builds: the check's read points.
-    #[cfg(feature = "diagnostics")]
-    {
-        let detours = [
-            ("tex_water_region_map_sample_q", &c.region_sample, region_sampled as *const () as usize, &REGION_SAMPLE),
-            ("tex_water_set_b_sample_cpu", &c.set_b_sample, set_b_sampled as *const () as usize, &SET_B_SAMPLE),
-            ("tex_water_query_sample_set_a_q", &c.set_a_sample, set_a_sampled as *const () as usize, &SET_A_SAMPLE),
-        ];
-        for (name, f, hook, original) in detours {
-            // SAFETY: as above.
-            match unsafe { loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-                Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (copies back checked)", f.rva),
-                Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (copies back checked)", f.rva),
-            }
-        }
-    }
     Ok(())
 }

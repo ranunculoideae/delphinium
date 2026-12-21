@@ -15,7 +15,7 @@
 //! our copying, logged with the copy statistics.
 
 // Only diagnostics builds count and log.
-#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -605,31 +605,6 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .any(|&(b, e)| b < end && at < e)
     }
 
-    #[cfg(feature = "diagnostics")]
-    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
-        let count = self.count.load(Acquire);
-        if count == 0 || from >= to {
-            return Vec::new();
-        }
-        let mut parts = Vec::new();
-        let inline = count.min(INLINE);
-        for i in 0..inline {
-            let b = self.slots[i].0.load(Relaxed);
-            let e = self.slots[i].1.load(Relaxed);
-            if b < to && from < e {
-                parts.push((from.max(b), to.min(e)));
-            }
-        }
-        if count > INLINE {
-            for &(b, e) in self.overflow.read().unwrap_or_else(|e| e.into_inner()).iter() {
-                if b < to && from < e {
-                    parts.push((from.max(b), to.min(e)));
-                }
-            }
-        }
-        parts.sort_unstable();
-        parts
-    }
 }
 
 /// Inline capacity for [`WC_HEAPS`], [`COHERENT`], [`COMMITTED`],
@@ -761,11 +736,6 @@ pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
     WC_HEAPS.meets(at, len)
 }
 
-/// The parts of `[from, to)` in the write-combined heap, in order.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    WC_HEAPS.parts(from, to)
-}
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
 /// heap's ([`WC_HEAP`]).
@@ -1032,148 +1002,6 @@ fn write_pool_trace(
     Ok(())
 }
 
-/// Logs what the alias pool's reservation holds on the card and in
-/// physical pages: the host copies of buffers in it (`crate::shadow`), of
-/// textures in it (`textures`: each one's title memory, start and end, and
-/// its host copy's bytes, from `crate::resource::census`), and the
-/// physical pages the title mapped under it ([`MappedPages`]): how many
-/// distinct ones, how many of its addresses show one, and which of them
-/// lie under a host copy. The title maps one physical page under several
-/// resources whose passes do not overlap; a host copy is memory of its own
-/// per resource.
-///
-#[cfg(feature = "diagnostics")]
-pub(crate) fn log_pool(textures: &[(usize, usize, u64)]) {
-    const PAGE: usize = 64 << 10;
-    let mib = |v: u64| v as f64 / (1 << 20) as f64;
-    let pool = pool_ranges();
-    if pool.is_empty() {
-        tracing::debug!("memory of the alias pool: no reservation of it alive");
-        return;
-    }
-    let reserved: usize = pool.iter().map(|&(s, e)| e - s).sum();
-    // The ranges of each kind of host copy, by start, each with the
-    // highest end up to it (windows may overlap): an address page lies
-    // under one of them if the highest end among those starting before the
-    // page's end is past the page's start.
-    fn under(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-        ranges.sort_unstable();
-        let mut high = 0;
-        for range in &mut ranges {
-            high = high.max(range.1);
-            range.1 = high;
-        }
-        ranges
-    }
-    fn lies(ranges: &[(usize, usize)], at: usize) -> bool {
-        let i = ranges.partition_point(|&(s, _)| s < at + PAGE);
-        i > 0 && ranges[i - 1].1 > at
-    }
-    // Buffers' copies and windows', each as `crate::shadow` makes it in
-    // the card's memory (64 KiB steps).
-    let mut buffers = [0u64; 4];
-    let mut buffer_ranges = Vec::new();
-    let mut window_ranges = Vec::new();
-    for &(from, to) in &pool {
-        let Some(copies) = crate::shadow::owned_in(from as u64, to as u64) else { return };
-        for (start, len, window) in copies {
-            let i = if window { 2 } else { 0 };
-            buffers[i] += 1;
-            buffers[i + 1] += len.next_multiple_of(PAGE as u64);
-            let range = (start as usize, (start + len) as usize);
-            if window { window_ranges.push(range) } else { buffer_ranges.push(range) }
-        }
-    }
-    let buffers_by_page = under(buffer_ranges.clone());
-    let window_ranges = under(window_ranges);
-    let texture_ranges = under(textures.iter().map(|&(s, e, _)| (s, e)).collect());
-    let texture_host: u64 = textures.iter().map(|t| t.2).sum();
-    let texture_title: u64 = textures.iter().map(|t| (t.1 - t.0) as u64).sum();
-    let pages = match MAPPED_PAGES.get() {
-        None => "physical pages not known: loader::hle gave no way to ask".to_owned(),
-        Some(ask) => {
-            // Asked with no lock of ours held: `loader::hle` calls into
-            // this crate under its own lock.
-            let mut mapped = Vec::new();
-            let known = pool.iter().all(|&(from, to)| ask(from, to, &mut mapped));
-            // Per address page: under a buffer's copy (1), a texture's (2),
-            // a window's (4). Per physical page: how many address pages
-            // show it, and the kinds of copy any of them lies under.
-            let mut by_address = [0u64; 4];
-            let mut physical: std::collections::HashMap<[usize; 2], (u64, u8)> =
-                std::collections::HashMap::with_capacity(mapped.len());
-            for &(at, page) in &mapped {
-                let kinds = u8::from(lies(&buffers_by_page, at))
-                    | u8::from(lies(&texture_ranges, at)) << 1
-                    | u8::from(lies(&window_ranges, at)) << 2;
-                for (bit, n) in by_address.iter_mut().take(3).enumerate() {
-                    *n += u64::from(kinds >> bit & 1);
-                }
-                by_address[3] += u64::from(kinds == 0);
-                let entry = physical.entry(page).or_default();
-                entry.0 += 1;
-                entry.1 |= kinds;
-            }
-            let shared: u64 = physical.values().filter(|p| p.0 > 1).map(|p| p.0).sum();
-            let most = physical.values().map(|p| p.0).max().unwrap_or(0);
-            // Distinct physical pages any of whose address pages lies under
-            // a buffer's copy, a texture's, either, a window's, none of
-            // these at any address.
-            let mut distinct = [0u64; 5];
-            for &(_, kinds) in physical.values() {
-                distinct[0] += u64::from(kinds & 1 != 0);
-                distinct[1] += u64::from(kinds & 2 != 0);
-                distinct[2] += u64::from(kinds & 3 != 0);
-                distinct[3] += u64::from(kinds & 4 != 0);
-                distinct[4] += u64::from(kinds == 0);
-            }
-            let page_mib = |n: u64| mib(n * PAGE as u64);
-            let [b, t, e, w, none] = distinct;
-            if !known {
-                "physical pages not known this time: a mapping call held their table".to_owned()
-            } else {
-                format!(
-                    "address pages mapped {} ({:.1} MiB) of {}; distinct physical pages under them {} ({:.1} MiB); \
-                     address pages whose physical page another address page of the pool shows too {}, the most address \
-                     pages one physical page shows at {most}; distinct physical pages any of whose address pages lies \
-                     under a buffer's host copy {b} ({:.1} MiB), a texture's {t} ({:.1} MiB), either {e} ({:.1} MiB), a \
-                     window's {w} ({:.1} MiB), none of these at any address {none} ({:.1} MiB); address pages under a \
-                     buffer's host copy {}, a texture's {}, a window's {}, none {}; whole-page buffers with identical \
-                     backing {:.1} MiB redundant before queue checks",
-                    mapped.len(),
-                    page_mib(mapped.len() as u64),
-                    reserved / PAGE,
-                    physical.len(),
-                    page_mib(physical.len() as u64),
-                    shared,
-                    page_mib(b),
-                    page_mib(t),
-                    page_mib(e),
-                    page_mib(w),
-                    page_mib(none),
-                    by_address[0],
-                    by_address[1],
-                    by_address[2],
-                    by_address[3],
-                    mib(duplicate_tiles(&buffer_ranges, &mapped) as u64),
-                )
-            }
-        }
-    };
-    tracing::debug!(
-        "memory of the alias pool: reserved {} ({:.1} MiB); host copies of buffers in it {} {:.1} MiB, of windows \
-         outside buffers {} {:.1} MiB, of textures {} {:.1} MiB ({:.1} MiB of title memory); {pages}",
-        pool.iter().map(|&(s, e)| format!("{s:#x}+{:#x}", e - s)).collect::<Vec<_>>().join(", "),
-        mib(reserved as u64),
-        buffers[0],
-        mib(buffers[1]),
-        buffers[2],
-        mib(buffers[3]),
-        textures.len(),
-        mib(texture_host),
-        mib(texture_title),
-    );
-}
 
 /// The owned ranges as they change with a reservation of `[base, base +
 /// len)`: added if it is the pool's, else, where we chose the address (not
@@ -1380,34 +1208,7 @@ fn in_execute_read_slow(regions: &[Region], at: usize, end: usize) -> bool {
         && !regions.iter().any(|r| r.base > at && r.base < end && r.len < holder.len)
 }
 
-/// The base of the smallest reservation that holds `address`, 0 if none does.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn base_of(address: usize) -> usize {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    regions
-        .iter()
-        .filter(|r| r.base <= address && address - r.base < r.len)
-        .min_by_key(|r| r.len)
-        .map_or(0, |r| r.base)
-}
 
-/// The reservation at `base` (as [`base_of`] gives it) in words: its range
-/// and what it is, by the class the layer knows it as, else by its labels.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn describe(base: usize) -> String {
-    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(r) = regions.iter().filter(|r| r.base == base).min_by_key(|r| r.len) else {
-        return "memory in no reservation".to_owned();
-    };
-    let class = if in_wc_heap(r.base, r.len) {
-        "the write-combined heap".to_owned()
-    } else if owned(r.base, r.len) {
-        "the alias pool".to_owned()
-    } else {
-        format!("flags {:#x}, protection {:#x}: {}", r.flags, r.protect, words(r.flags, r.protect))
-    };
-    format!("reservation {:#x}+{:#x} ({class})", r.base, r.len)
-}
 
 /// A refresh of a host copy was asked about title memory `[from, from + len)`
 /// and took `us`. The time goes to the reservation the range starts in.
@@ -1426,12 +1227,6 @@ pub(crate) fn read(from: usize, to: usize) {
 /// reason (counted beside [`read`]; what no caller gives a reason for shows
 /// as the difference).
 pub(crate) fn why(from: usize, to: usize, why: Why) {
-    #[cfg(feature = "diagnostics")]
-    crate::finals::reading(match why {
-        Why::First | Why::Written | Why::Unwatched => crate::finals::Reader::Refresh,
-        Why::BySize => crate::finals::Reader::BySize,
-        Why::Final => crate::finals::Reader::Once,
-    });
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let mut at = from;
     while at < to {
@@ -1514,8 +1309,6 @@ pub(crate) fn graphics_heap() -> Vec<(u64, u64)> {
 /// of title memory goes through (`crate::host::copy_mapped`, `read_into`).
 pub(crate) fn read_any(from: usize, len: usize) {
     count(from, from + len, Count::AllReads, Count::AllRead);
-    #[cfg(feature = "diagnostics")]
-    crate::finals::read(from, len);
 }
 
 /// Title memory `[from, from + len)` was compared with what shaders left in

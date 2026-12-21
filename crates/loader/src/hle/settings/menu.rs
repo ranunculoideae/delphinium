@@ -212,13 +212,12 @@ pub(super) fn classic(s: &State) -> bool {
     value(s, "style").as_deref() != Some("new")
 }
 
-/// The console chosen for the next start (true: Series S).
-pub(super) fn series_s(s: &State) -> bool {
-    match value(s, "console").as_deref() {
-        Some("series-s") => true,
-        Some("series-x") => false,
-        _ => d3d12x::console::current() == d3d12x::console::Console::SeriesS,
-    }
+/// The console chosen for the next start.
+pub(super) fn chosen_console_in(s: &State) -> d3d12x::console::Console {
+    value(s, "console")
+        .as_deref()
+        .and_then(d3d12x::console::Console::parse)
+        .unwrap_or_else(d3d12x::console::current)
 }
 
 /// Whether the command line fixed the console.
@@ -241,11 +240,10 @@ pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
 
-/// The other console for the next start.
-pub(super) fn switch_console(s: &mut State) {
-    let to = !series_s(s);
-    set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
-    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
+/// Sets the console for the next start and writes it to the menu's file.
+pub(super) fn set_console(s: &mut State, to: d3d12x::console::Console) {
+    set_value(s, "console", Some(to.slug()));
+    println!("settings       menu: console at the next start -> {}", to.name());
 }
 
 /// The other style, kept in its file.

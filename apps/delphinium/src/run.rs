@@ -89,11 +89,16 @@ pub fn run(
     // (kept beside the settings file), else Series X.
     let chosen = loader::hle::settings::chosen_console(&loader::hle::runtime::title().settings_file());
     loader::hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
-    d3d12x::console::set(match console {
-        Console::SeriesX => d3d12x::console::Console::SeriesX,
-        Console::SeriesS => d3d12x::console::Console::SeriesS,
-    });
+    let console = console
+        .map(|c| match c {
+            Console::SeriesX => d3d12x::console::Console::SeriesX,
+            Console::SeriesS => d3d12x::console::Console::SeriesS,
+            Console::Ps5 => d3d12x::console::Console::Ps5,
+            Console::Ps5Pro => d3d12x::console::Console::Ps5Pro,
+        })
+        .or(chosen)
+        .unwrap_or(d3d12x::console::Console::SeriesX);
+    d3d12x::console::set(console);
     println!("console        {}", d3d12x::console::current().name());
     d3d12x::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
@@ -139,30 +144,46 @@ pub fn run(
     //   DELPHINIUM_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   DELPHINIUM_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("DELPHINIUM_PROMPTS").as_deref()) {
+        use loader::game::prompts::{ActiveDevice, PromptPreference, Style};
+        let asked = prompts_asked(std::env::var_os("DELPHINIUM_PROMPTS").as_deref());
+        let initial_style = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        if let Some(style) = style {
-            let label = match style {
-                loader::game::prompts::Style::PlayStation => "PlayStation symbols",
-                loader::game::prompts::Style::KeyCaps => "Keyboard key caps",
+        let pref = match asked {
+            PromptsAsked::Auto => PromptPreference::Auto,
+            PromptsAsked::Xbox => PromptPreference::Xbox,
+            PromptsAsked::Forced(Style::KeyCaps) => PromptPreference::KeyCaps,
+            PromptsAsked::Forced(Style::PlayStation) => PromptPreference::PlayStation,
+        };
+        let initial_device = match initial_style {
+            Some(Style::PlayStation) => ActiveDevice::PlayStation,
+            None => ActiveDevice::Xbox,
+            Some(Style::KeyCaps) => ActiveDevice::Kbm,
+        };
+        loader::game::prompts::set_preference(pref);
+        loader::game::prompts::set_active_device(initial_device);
+
+        if loader::hle::modules::gameinput::mouse::mnk_enabled() {
+            loader::game::prompts::use_bound_keys(
+                loader::hle::modules::gameinput::mouse::bound_keys(),
+            );
+        }
+
+        if asked != PromptsAsked::Xbox
+            && let Some(b) = build
+        {
+            let fallback_style = initial_style.unwrap_or(Style::KeyCaps);
+            let label = match asked {
+                PromptsAsked::Auto => "Live auto (KB+M / Xbox / PlayStation)",
+                PromptsAsked::Forced(Style::PlayStation) => "PlayStation symbols",
+                PromptsAsked::Forced(Style::KeyCaps) => "Keyboard key caps",
+                PromptsAsked::Xbox => unreachable!(),
             };
-            
-            if style == loader::game::prompts::Style::KeyCaps
-                && loader::hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                loader::game::prompts::use_bound_keys(
-                    loader::hle::modules::gameinput::mouse::bound_keys(),
-                );
-            }
-            
-            if let Some(b) = build {
-                match unsafe { loader::game::prompts::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+            match unsafe { loader::game::prompts::install(&image, b.key_prompts, fallback_style) } {
+                Ok(()) => println!("prompts        {label}: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
         loader::hle::modules::gameinput::install_dualsense_triggers();
@@ -187,7 +208,7 @@ pub fn run(
     crate::window::set_startup_window(window_size.dimensions());
     loader::hle::modules::lifecycle::set_window_size(window_size.dimensions());
     let res = loader::hle::settings::output(crate::window::display_size(), window_size);
-    let series_s = matches!(console, Console::SeriesS);
+    let series_s = matches!(console, d3d12x::console::Console::SeriesS);
     if u64::from(res.0) * 9 != u64::from(res.1) * 16 {
         let legacy = d3d12x::hud_layout::selected_virtual_size(res)
             .context("HUD dimensions exceed supported texture limits")?;
@@ -217,6 +238,17 @@ pub fn run(
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::post_frame_token(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
+    // SAFETY: mapped image is live and no title thread has started yet.
+    unsafe {
+        loader::game::rt_local_shadows::apply(image.base(), image.info().size_of_image as usize, |ask| {
+            let sec = ask.secondary.map(|s| (s.primary_map, s.secondary_map, s.secondary_atlas));
+            match d3d12x::rt_shadow_unpack::record(ask.list, ask.packed, ask.target, sec) {
+                1 => loader::game::rt_local_shadows::Recorded::Unpacked,
+                2 => loader::game::rt_local_shadows::Recorded::Composited,
+                _ => loader::game::rt_local_shadows::Recorded::Nothing,
+            }
+        });
+    }
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
@@ -237,10 +269,6 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { loader::hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::mip_counts(&hash, image.base());
-    #[cfg(feature = "diagnostics")]
-    crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera, before the title runs.

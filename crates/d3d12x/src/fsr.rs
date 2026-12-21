@@ -418,21 +418,6 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
     code
 }
 
-/// The FSR part of the upscaler's report line (diagnostics builds).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) -> String {
-    let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
-    format!(
-        "FidelityFX (FSR) {:.2} dispatched, {:.2} failed, {:.2} with nothing recorded (no host list, resource or context); since \
-         the start {} contexts made, {} destroyed, {} refused",
-        per(&EVALUATED),
-        per(&FAILED),
-        per(&SKIPPED),
-        CREATED.load(Relaxed),
-        DESTROYED.load(Relaxed),
-        REFUSED.load(Relaxed),
-    )
-}
 
 #[cfg(test)]
 mod tests {

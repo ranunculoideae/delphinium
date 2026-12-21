@@ -429,8 +429,25 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     };
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
-        Request::HandedOver => unsafe { keep(&memory) },
-        Request::LoadedByAMovie => serve(title, out, name, &memory),
+        Request::HandedOver => {
+            if super::live::is_active() {
+                if let Some(copy) = unsafe { copy_of(&memory) } {
+                    super::live::register_stock_movie(copy, answer.as_str(), memory.tag);
+                }
+            } else {
+                unsafe { keep(&memory) };
+            }
+        }
+        Request::LoadedByAMovie => {
+            if super::live::is_active() {
+                super::live::register_icon_url_hint(memory.tag);
+                if let Some(req_name) = unsafe { UiText::read(name) } {
+                    super::live::register_icon_url_hint(req_name.as_str());
+                }
+            } else {
+                serve(title, out, name, &memory);
+            }
+        }
     }
 }
 

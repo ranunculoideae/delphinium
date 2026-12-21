@@ -192,8 +192,6 @@ enum Left {
     Overlap,
 }
 
-#[cfg(feature = "diagnostics")]
-const LEFTS: usize = 3;
 
 /// The layer registers a buffer resource over `[start, start + len)`
 /// (`crate::shadow::register`): if it is the buffer the title is creating
@@ -260,11 +258,6 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         None
     };
     CREATING.with(|cell| cell.set(Some(c)));
-    #[cfg(feature = "diagnostics")]
-    if let Some(why) = left {
-        counts::add(counts::LEFT + why as usize, 1);
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = left;
     if let Some(object) = object {
         OBJECT.with(|o| *o.borrow_mut() = Some(object.clone()));
@@ -339,28 +332,13 @@ pub fn create_ended(ok: bool) {
             }
             let _ = len;
         } else if ok {
-            #[cfg(feature = "diagnostics")]
-            {
-                let class = usize::from(c.bind & 0x80 == 0) * 2 + usize::from(c.initial_data);
-                counts::add(counts::TAKEN + class, 1);
-                counts::add(counts::TAKEN_BYTES + class, len as u64);
-                if c.ring {
-                    TAKEN_RINGS.fetch_add(1, Relaxed);
-                    TAKEN_RING_BYTES.fetch_add(len as u64, Relaxed);
-                }
-            }
-            #[cfg(not(feature = "diagnostics"))]
             let _ = len;
         } else {
             crate::regions::untake(start);
             crate::shadow::let_go_taken(start as u64);
-            #[cfg(feature = "diagnostics")]
-            counts::add(counts::FAILED, 1);
         }
     } else if ok && c.registered.is_none() && c.allocates && take_bind(class_bind(&c)) && c.mem_flags & 3 <= 1 {
         // A candidate the layer registered no resource for.
-        #[cfg(feature = "diagnostics")]
-        counts::add(counts::UNREGISTERED, 1);
     }
 }
 
@@ -445,11 +423,6 @@ fn is_taken(resource: &Resource) -> bool {
 /// Read locks on taken buffers since the start (must be 0).
 static READ_LOCKS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
-/// Ring members taken since the start, and their bytes (diagnostics).
-#[cfg(feature = "diagnostics")]
-static TAKEN_RINGS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static TAKEN_RING_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Creations over a taken buffer whose release was not seen, since the
 /// start (must be 0): [`created`] gives the old one back.
@@ -458,49 +431,14 @@ static STALE_TAKES: AtomicU64 = AtomicU64::new(0);
 /// Another title buffer was still registered over a buffer being taken,
 /// and was let go (`crate::shadow::register`); `copy`: it had a host copy.
 pub(crate) fn stale_entry(copy: bool) {
-    #[cfg(feature = "diagnostics")]
-    {
-        counts::add(counts::STALE_ENTRIES, 1);
-        counts::add(counts::STALE_COPIES, u64::from(copy));
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = copy;
 }
 
 // ----- The registry of the heap's buffers -----
 
-/// A buffer the creation hook saw in the heap (read by the diagnostics).
-#[cfg(feature = "diagnostics")]
-#[cfg(feature = "diagnostics")]
-pub(crate) struct Buf {
-    pub(crate) len: usize,
-    pub(crate) bind: u16,
-    /// The GPU's from its creation ([`taking`]).
-    pub(crate) taken: bool,
-    /// Of a taken buffer: write locks closed, each sending it up whole.
-    pub(crate) lock_uploads: u64,
-    /// Made inside `gbuf_ring_fill`: a ring member.
-    pub(crate) ring: bool,
-    #[cfg(feature = "diagnostics")]
-    pub(crate) chain: [u64; crate::writers::DEPTH],
-}
 
-/// By memory; they do not overlap.
-#[cfg(feature = "diagnostics")]
-static REGISTRY: Mutex<BTreeMap<usize, Buf>> = Mutex::new(BTreeMap::new());
 
-/// The registry of the heap's buffers.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn registry() -> std::sync::MutexGuard<'static, BTreeMap<usize, Buf>> {
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
-}
 
-/// The buffers of `map` sharing a byte with `[from, to)`, by memory.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn meeting(map: &BTreeMap<usize, Buf>, from: usize, to: usize) -> impl Iterator<Item = (usize, &Buf)> {
-    let before = map.range(..from).next_back().filter(|(m, b)| *m + b.len > from);
-    before.into_iter().chain(map.range(from..to)).map(|(&m, b)| (m, b))
-}
 
 /// A title resource as its object says (`rage_gpu_buffer`: mem_flags at
 /// +0x10, memory at +0x18, count at +8 and stride at +0xC give `len`, the
@@ -602,20 +540,6 @@ pub fn locked(lock: Lock) {
         return;
     }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
-    #[cfg(feature = "diagnostics")]
-    {
-        counts::add(counts::LOCKS, 1);
-        forget_ended(lock.ptr, end);
-    }
-    #[cfg(feature = "diagnostics")]
-    if let Some(resource) = lock.resource
-        && let Some(b) = registry().get_mut(&resource.memory)
-    {
-        #[cfg(feature = "diagnostics")]
-        if b.taken {
-            counts::add(counts::TAKEN_LOCKS, 1);
-        }
-    }
     let mut open = open();
     let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
     entry.end = entry.end.max(end);
@@ -650,8 +574,6 @@ enum NotFinal {
     NotOwned,
 }
 
-#[cfg(feature = "diagnostics")]
-const NOT_FINALS: usize = 5;
 
 /// `tex_unlock(lock)` is about to run: the end of a write window. The
 /// locked part of the buffer becomes final with a new generation if
@@ -698,14 +620,6 @@ pub fn unlocking(lock: Lock) {
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
         let now = crate::shadow::taken_written_range(resource.memory as u64, lock.ptr, lock.size);
-        #[cfg(feature = "diagnostics")]
-        if let Some(b) = registry().get_mut(&resource.memory)
-        {
-            b.lock_uploads += 1;
-        }
-        #[cfg(feature = "diagnostics")]
-        counts::add(if now.is_some() { counts::TAKEN_UNLOCKS } else { counts::TAKEN_UNLOCKS_LOST }, 1);
-        #[cfg(not(feature = "diagnostics"))]
         let _ = now;
         return;
     }
@@ -725,19 +639,10 @@ pub fn unlocking(lock: Lock) {
     };
     match why {
         Some(why) => {
-            #[cfg(feature = "diagnostics")]
-            counts::add(counts::NOT_FINAL + why as usize, 1);
-            #[cfg(not(feature = "diagnostics"))]
             let _ = why;
         }
         None => {
             crate::finals::make(Class::WcHeap, start, end, resource.memory);
-            #[cfg(feature = "diagnostics")]
-            {
-                counts::add(counts::UNLOCK_FINAL, 1);
-                counts::add(counts::UNLOCK_FINAL_BYTES, (end - start) as u64);
-                forget_ended(start, end);
-            }
         }
     }
 }
@@ -758,28 +663,7 @@ pub fn created(resource: Resource, initial_data: bool) {
     if !crate::regions::in_wc_heap(resource.memory, resource.len) {
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    forget_ended(resource.memory, end);
     let taken = mine.is_some() && crate::regions::in_taken(resource.memory, resource.len);
-    #[cfg(feature = "diagnostics")]
-    {
-        let mut map = registry();
-        let gone: Vec<usize> = meeting(&map, resource.memory, end).map(|(m, _)| m).collect();
-        for m in gone {
-            map.remove(&m);
-        }
-        map.insert(
-            resource.memory,
-            Buf {
-                len: resource.len,
-                bind: resource.bind,
-                taken,
-                lock_uploads: 0,
-                ring: CREATING.with(Cell::get).is_some_and(|creation| creation.ring),
-                chain: crate::writers::title_chain(),
-            },
-        );
-    }
     // A taken buffer and a buffer object have no final range: nothing
     // refreshes their copies.
     if taken || uploaded {
@@ -788,15 +672,8 @@ pub fn created(resource: Resource, initial_data: bool) {
     }
     if initial_data {
         crate::finals::make(Class::WcHeap, resource.memory, end, resource.memory);
-        #[cfg(feature = "diagnostics")]
-        {
-            counts::add(counts::CREATE_FINAL, 1);
-            counts::add(counts::CREATE_FINAL_BYTES, resource.len as u64);
-        }
     } else {
         crate::finals::end(resource.memory, end, Ended::Allocated);
-        #[cfg(feature = "diagnostics")]
-        counts::add(counts::CREATE_PLAIN, 1);
     }
 }
 
@@ -815,10 +692,6 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if crate::copyback::readbacks::released(memory) {
         crate::regions::untake(memory);
         crate::shadow::let_go_taken(memory as u64);
-        #[cfg(feature = "diagnostics")]
-        {
-            registry().remove(&memory);
-        }
         return;
     }
     if cpu_kind > 1 {
@@ -826,22 +699,6 @@ pub fn released(memory: usize, cpu_kind: u8) {
     }
     if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
-        #[cfg(feature = "diagnostics")]
-        counts::add(counts::TAKEN_RELEASED, 1);
-    }
-    #[cfg(feature = "diagnostics")]
-    {
-        registry().remove(&memory);
-    }
-    #[cfg(feature = "diagnostics")]
-    {
-        counts::add(counts::RELEASES, 1);
-        let mut ended = ended_notes();
-        let gone: Vec<usize> =
-            ended.range(memory..).take_while(|(_, v)| v.1 == memory).map(|(&s, _)| s).collect();
-        for s in gone {
-            ended.remove(&s);
-        }
     }
     crate::finals::end_origin(Class::WcHeap, memory, Ended::BufferReleased);
 }
@@ -884,418 +741,14 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
     mine
 }
 
-/// Diagnostics: the heap's final ranges a write of ours ended, by start:
-/// (end, the buffer's memory), until an event or a lock over them.
-#[cfg(feature = "diagnostics")]
-static ENDED: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
-#[cfg(feature = "diagnostics")]
-fn ended_notes() -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, usize)>> {
-    ENDED.lock().unwrap_or_else(|e| e.into_inner())
-}
 
-/// Diagnostics: a write of ours ended `f` (`crate::finals`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn ended_by_us(f: &crate::finals::Final) {
-    ended_notes().insert(f.start, (f.end, f.origin));
-}
 
-/// Diagnostics: notes of ended ranges sharing a byte with `[from, to)`
-/// are gone (an event or a lock there).
-#[cfg(feature = "diagnostics")]
-fn forget_ended(from: usize, to: usize) {
-    let mut ended = ended_notes();
-    let gone: Vec<usize> = ended.range(..to).rev().take_while(|(_, v)| v.0 > from).map(|(&s, _)| s).collect();
-    for s in gone {
-        ended.remove(&s);
-    }
-}
 
-/// Diagnostics: the bytes of `[from, to)` inside the ranges of `map`
-/// (by start, apart; `end_of` gives each one's end).
-#[cfg(feature = "diagnostics")]
-fn inside<V>(map: &BTreeMap<usize, V>, from: usize, to: usize, end_of: impl Fn(&V) -> usize) -> usize {
-    map.range(..to)
-        .rev()
-        .take_while(|(_, v)| end_of(*v) > from)
-        .map(|(&s, v)| end_of(v).min(to) - s.max(from))
-        .sum()
-}
 
-/// Diagnostics: a refresh of a host copy over `gaps` (where no shader
-/// writes, in order): its bytes in the heap are counted by class (final
-/// and held by the copy, final and not held, inside an open lock, ended by
-/// a write of ours since their event, never had an event).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn refresh(held: &crate::finals::Held, gaps: &[(usize, usize)]) {
-    use counts::*;
-    let mut bytes = [0usize; 5];
-    let mut by_holder = [[0usize; 3]; HOLDERS];
-    let mut met = false;
-    for &(from, to) in gaps {
-        for (a, b) in crate::regions::wc_heap_parts(from, to) {
-            met = true;
-            let mut at = a;
-            let mut plain: Vec<(usize, usize)> = Vec::new();
-            for f in crate::finals::meeting(a, b) {
-                let (x, y) = (f.start.max(a), f.end.min(b));
-                if at < x {
-                    plain.push((at, x));
-                }
-                if f.class == Class::WcHeap {
-                    let held = held.holds(&f, x, y);
-                    bytes[0] += held;
-                    bytes[1] += (y - x) - held;
-                } else {
-                    plain.push((x, y));
-                }
-                at = y;
-            }
-            if at < b {
-                plain.push((at, b));
-            }
-            let parts: Vec<(usize, usize, Holder)> = plain.iter().flat_map(|&(x, y)| holders(x, y)).collect();
-            let open = open();
-            let ended = ended_notes();
-            for (x, y, holder) in parts {
-                let o = inside(&open, x, y, |v| v.end);
-                let e = inside(&ended, x, y, |v| v.0);
-                let n = (y - x).saturating_sub(o + e);
-                bytes[2] += o;
-                bytes[3] += e;
-                bytes[4] += n;
-                for (i, v) in [o, e, n].into_iter().enumerate() {
-                    by_holder[holder as usize][i] += v;
-                }
-            }
-        }
-    }
-    if !met {
-        return;
-    }
-    add(REFRESHES, 1);
-    for (i, &n) in bytes.iter().enumerate() {
-        add(REFRESH_BYTES + i, n as u64);
-    }
-    let total: usize = bytes.iter().sum();
-    if total > 0 && bytes[0] == total {
-        add(REFRESHES_HELD, 1);
-    }
-    if bytes[2] > 0 {
-        add(REFRESHES_OPEN, 1);
-    }
-    if total > 0 && bytes[4] == total {
-        add(REFRESHES_NEVER, 1);
-    }
-    for (h, asked) in by_holder.iter().enumerate() {
-        for (i, &n) in asked.iter().enumerate() {
-            add(HOLDER_BYTES + 3 * h + i, n as u64);
-        }
-        if asked.iter().any(|&n| n > 0) {
-            add(HOLDER_REFRESHES + h, 1);
-        }
-    }
-}
 
-/// What a byte of the heap a refresh asked about lies in (diagnostics), by
-/// the registry of the heap's buffers.
-#[cfg(feature = "diagnostics")]
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Holder {
-    /// A ring member with a GPU-write bind (left to title memory: the
-    /// taken ones are never refreshed).
-    GpuWriteRing = 0,
-    /// Another ring member.
-    Ring = 1,
-    /// A buffer that is no ring member.
-    Buffer = 2,
-    /// No buffer the creation hook saw.
-    Nothing = 3,
-}
 
-#[cfg(feature = "diagnostics")]
-const HOLDERS: usize = 4;
 
-/// Diagnostics: `[from, to)` split by what its bytes lie in.
-#[cfg(feature = "diagnostics")]
-fn holders(from: usize, to: usize) -> Vec<(usize, usize, Holder)> {
-    let map = registry();
-    let mut out = Vec::new();
-    let mut at = from;
-    for (m, b) in meeting(&map, from, to) {
-        let (x, y) = (m.max(from), (m + b.len).min(to));
-        if at < x {
-            out.push((at, x, Holder::Nothing));
-        }
-        let holder = match (b.ring, take_bind(b.bind)) {
-            (true, true) => Holder::GpuWriteRing,
-            (true, false) => Holder::Ring,
-            _ => Holder::Buffer,
-        };
-        out.push((x, y, holder));
-        at = y;
-    }
-    if at < to {
-        out.push((at, to, Holder::Nothing));
-    }
-    out
-}
 
-#[cfg(feature = "diagnostics")]
-mod counts {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    use super::{HOLDERS, LEFTS, NOT_FINALS};
 
-    pub(super) const LOCKS: usize = 0;
-    pub(super) const UNLOCK_FINAL: usize = 1;
-    pub(super) const UNLOCK_FINAL_BYTES: usize = 2;
-    /// By `NotFinal` ([`NOT_FINALS`]).
-    pub(super) const NOT_FINAL: usize = 3;
-    pub(super) const CREATE_FINAL: usize = NOT_FINAL + NOT_FINALS;
-    pub(super) const CREATE_FINAL_BYTES: usize = CREATE_FINAL + 1;
-    pub(super) const CREATE_PLAIN: usize = CREATE_FINAL_BYTES + 1;
-    pub(super) const RELEASES: usize = CREATE_PLAIN + 1;
-    /// Refreshes over the heap, and their bytes by class (five: final and
-    /// held, final and not held, inside an open lock, ended by a write of
-    /// ours, never had an event).
-    pub(super) const REFRESHES: usize = RELEASES + 1;
-    pub(super) const REFRESH_BYTES: usize = REFRESHES + 1;
-    /// Refreshes all of whose bytes were final and held; with bytes inside
-    /// an open lock; all of whose bytes never had an event.
-    pub(super) const REFRESHES_HELD: usize = REFRESH_BYTES + 5;
-    pub(super) const REFRESHES_OPEN: usize = REFRESHES_HELD + 1;
-    pub(super) const REFRESHES_NEVER: usize = REFRESHES_OPEN + 1;
-    /// Taken buffers ([`super::taking`]) by class (unordered-access bind
-    /// without initial data, with; copy-destination bind without, with):
-    /// count, then bytes.
-    pub(super) const TAKEN: usize = REFRESHES_NEVER + 1;
-    pub(super) const TAKEN_BYTES: usize = TAKEN + 4;
-    /// Candidates left to the CPU's side, by `Left` ([`LEFTS`]).
-    pub(super) const LEFT: usize = TAKEN_BYTES + 4;
-    /// Takes given back: the creation failed.
-    pub(super) const FAILED: usize = LEFT + LEFTS;
-    /// Candidates the layer registered no resource for.
-    pub(super) const UNREGISTERED: usize = FAILED + 1;
-    /// Registrations of other buffers over a buffer being taken, let go;
-    /// those of them with a host copy made.
-    pub(super) const STALE_ENTRIES: usize = UNREGISTERED + 1;
-    pub(super) const STALE_COPIES: usize = STALE_ENTRIES + 1;
-    /// Write locks opened on taken buffers; closed, sending the buffer up
-    /// (now, or when its copy is made); closed with no taken buffer
-    /// registered (nothing sent).
-    pub(super) const TAKEN_LOCKS: usize = STALE_COPIES + 1;
-    pub(super) const TAKEN_UNLOCKS: usize = TAKEN_LOCKS + 1;
-    pub(super) const TAKEN_UNLOCKS_LOST: usize = TAKEN_UNLOCKS + 1;
-    /// Taken buffers released.
-    pub(super) const TAKEN_RELEASED: usize = TAKEN_UNLOCKS_LOST + 1;
-    /// The asked bytes of the refreshes (inside an open lock, ended by a
-    /// write of ours, never had an event) by the buffer they lie in
-    /// (`Holder`, [`HOLDERS`] x 3), and the refreshes with asked bytes in
-    /// each.
-    pub(super) const HOLDER_BYTES: usize = TAKEN_RELEASED + 1;
-    pub(super) const HOLDER_REFRESHES: usize = HOLDER_BYTES + 3 * HOLDERS;
-    pub(super) const N: usize = HOLDER_REFRESHES + HOLDERS;
-
-    pub(super) static FRAME: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
-
-    pub(super) fn add(what: usize, n: u64) {
-        FRAME[what].fetch_add(n, Relaxed);
-    }
-}
-
-/// The frame lines (diagnostics; `crate::finals::report`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    use crate::finals::Reader;
-    use crate::finals::counts::*;
-    use std::sync::atomic::Ordering::Relaxed;
-    let c = take(Class::WcHeap);
-    let w: [u64; counts::N] = std::array::from_fn(|i| counts::FRAME[i].swap(0, Relaxed));
-    let per = |i: usize| c[i] as f64 / frames;
-    let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let wper = |i: usize| w[i] as f64 / frames;
-    let wmb = |i: usize| w[i] as f64 / 1e6 / frames;
-    let (now, now_bytes) = now(Class::WcHeap);
-    let open = open().len();
-    tracing::debug!(
-        "  write-combined heap: now {} final ranges, {:.1} MB, {} write locks open; per frame \
-         made final: by an unlock {:.1} ({:.2} MB), by a creation with initial data {:.1} ({:.2} MB); {:.1} write \
-         locks opened; unlocks made nothing final: no lock seen {:.1}, another lock still open {:.1}, not a write \
-         lock {:.1}, a texture {:.1}, not a buffer owned in the heap {:.1}; {:.1} creations without initial data, \
-         {:.1} releases",
-        now,
-        now_bytes as f64 / 1e6,
-        open,
-        wper(counts::UNLOCK_FINAL),
-        wmb(counts::UNLOCK_FINAL_BYTES),
-        wper(counts::CREATE_FINAL),
-        wmb(counts::CREATE_FINAL_BYTES),
-        wper(counts::LOCKS),
-        wper(counts::NOT_FINAL + NotFinal::NoLock as usize),
-        wper(counts::NOT_FINAL + NotFinal::StillOpen as usize),
-        wper(counts::NOT_FINAL + NotFinal::NotWrite as usize),
-        wper(counts::NOT_FINAL + NotFinal::Texture as usize),
-        wper(counts::NOT_FINAL + NotFinal::NotOwned as usize),
-        wper(counts::CREATE_PLAIN),
-        wper(counts::RELEASES),
-    );
-    tracing::debug!(
-        "  write-combined heap per frame, final ranges ended by: an event over them {:.1}, a write lock opened {:.1}, \
-         the buffer's release {:.1}, a fresh allocation over them {:.2} (expected 0), a copy-back of shader writes \
-         {:.2}, another write of ours {:.2}; {:.2} remaps of the runtime's over final ranges (nothing ended); since \
-         the start {} ranges ended by copy-backs (final ranges the GPU wrote)",
-        per(ENDED + Ended::Replaced as usize),
-        per(ENDED + Ended::LockOpened as usize),
-        per(ENDED + Ended::BufferReleased as usize),
-        per(ENDED + Ended::Allocated as usize),
-        per(ENDED + Ended::CopiedBack as usize),
-        per(ENDED + Ended::Written as usize),
-        per(REMAPS),
-        copied_back(Class::WcHeap),
-    );
-    tracing::debug!(
-        "  write-combined heap per frame, refreshes of host copies over it: {:.0}, their bytes (where no shader \
-         writes) by class: final and held, passed over {:.2} MB; final, copied once {:.2} MB; inside an open lock \
-         {:.2} MB; ended by a write of ours since their event {:.2} MB; never had an event {:.2} MB; refreshes all \
-         final and held {:.0}, with bytes inside an open lock {:.0}, all never had an event {:.0}; not asked and not \
-         copied because final: buffer refreshes {:.0} pieces {:.2} MB ({:.0} refreshes with nothing else to do), root \
-         views by size {:.0} pieces {:.2} MB; copied once: buffer refreshes {:.0} ({:.2} MB), root views by size {:.0} \
-         ({:.2} MB); read from title memory inside final ranges: buffer refreshes and root views by size {:.2} MB, once per generation {:.2} MB",
-        wper(counts::REFRESHES),
-        wmb(counts::REFRESH_BYTES),
-        wmb(counts::REFRESH_BYTES + 1),
-        wmb(counts::REFRESH_BYTES + 2),
-        wmb(counts::REFRESH_BYTES + 3),
-        wmb(counts::REFRESH_BYTES + 4),
-        wper(counts::REFRESHES_HELD),
-        wper(counts::REFRESHES_OPEN),
-        wper(counts::REFRESHES_NEVER),
-        per(SKIPS),
-        mb(SKIP_BYTES),
-        per(SKIPPED_WHOLE),
-        per(SKIPS + 1),
-        mb(SKIP_BYTES + 1),
-        per(UPLOADS),
-        mb(UPLOAD_BYTES),
-        per(UPLOADS + 1),
-        mb(UPLOAD_BYTES + 1),
-        mb(READ_INSIDE + Reader::Refresh as usize) + mb(READ_INSIDE + Reader::BySize as usize),
-        mb(READ_INSIDE + Reader::Once as usize),
-    );
-    let holder = |h: Holder| {
-        let at = counts::HOLDER_BYTES + 3 * h as usize;
-        format!(
-            "{:.0} refreshes, {:.2} / {:.2} / {:.2} MB",
-            wper(counts::HOLDER_REFRESHES + h as usize),
-            wmb(at),
-            wmb(at + 1),
-            wmb(at + 2)
-        )
-    };
-    tracing::debug!(
-        "  write-combined heap per frame, the bytes those refreshes asked about (inside an open lock / ended by a write \
-         of ours since their event / never had an event) by what they lie in: ring members with a GPU-write bind left \
-         to title memory {}; other ring members {}; buffers that are no ring member {}; no buffer the creation hook saw \
-         {}",
-        holder(Holder::GpuWriteRing),
-        holder(Holder::Ring),
-        holder(Holder::Buffer),
-        holder(Holder::Nothing),
-    );
-    report_taken(frames, &w);
-    crate::bufobj::report(frames);
-}
-
-/// The lines of the buffers the GPU writes.
-#[cfg(feature = "diagnostics")]
-fn report_taken(frames: f64, w: &[u64; counts::N]) {
-    use counts::*;
-    let wper = |i: usize| w[i] as f64 / frames;
-    let wmb = |i: usize| w[i] as f64 / 1e6 / frames;
-    let taken: u64 = (0..4).map(|i| w[TAKEN + i]).sum();
-    let taken_bytes: u64 = (0..4).map(|i| w[TAKEN_BYTES + i]).sum();
-    // The uploads since the start; per frame against the last report.
-    static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
-    let ups: [u64; 5] = std::array::from_fn(|i| crate::shadow::OWNED_UPLOADS[i].load(Relaxed));
-    let up = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let d: [u64; 5] = std::array::from_fn(|i| ups[i] - last[i]);
-        *last = ups;
-        d
-    };
-    let [copies, copy_bytes] = crate::shadow::taken_copies();
-    let [ranges, range_bytes] = crate::regions::taken_now();
-    tracing::debug!(
-        "  write-combined heap, buffers the GPU writes per frame: taken {:.1} ({:.2} MB): \
-         unordered-access bind without initial data {:.1} ({:.2} MB), with {:.1} ({:.2} MB), copy-destination bind \
-         without {:.1} ({:.2} MB), with {:.1} ({:.2} MB); left to title memory: ring members {:.1}, readback rings \
-         {:.1}, over a range the GPU owns already {:.1}; takes given back (creation \
-         failed) {:.1}; candidates with no resource registered {:.1}; found at the take: other buffers' registrations \
-         over it {:.1}, with a host copy made {:.1}; uploads from title memory to the copies: first (initial data, or \
-         a write before the copy) {:.1} ({:.2} MB), at a write lock's close {:.1} ({:.2} MB), with no upload buffer \
-         {:.1}; write locks on taken buffers opened {:.1}, closed {:.1}, closed with no buffer registered {:.1}; \
-         released {:.1}; read locks on taken buffers since the start {} (expected 0); creations over a taken buffer whose release was \
-         not seen since the start {} (expected 0); now {} taken ranges ({:.1} MB), \
-         {} copies holding {:.1} MB of the card's memory (the first uploads, the taken ranges and the copies include \
-         the readback objects of both heaps); ring members of the rings whose members are taken (the \
-         shallow-water rings, the ray-tracing instance rings, ring 14AB1A5A8+0x10, the per-view record writer's ring, ring 1498FB580) \
-         taken since the start {} ({:.2} MB), now {} live",
-        taken as f64 / frames,
-        taken_bytes as f64 / 1e6 / frames,
-        wper(TAKEN),
-        wmb(TAKEN_BYTES),
-        wper(TAKEN + 1),
-        wmb(TAKEN_BYTES + 1),
-        wper(TAKEN + 2),
-        wmb(TAKEN_BYTES + 2),
-        wper(TAKEN + 3),
-        wmb(TAKEN_BYTES + 3),
-        wper(LEFT + Left::Ring as usize),
-        wper(LEFT + Left::Readback as usize),
-        wper(LEFT + Left::Overlap as usize),
-        wper(FAILED),
-        wper(UNREGISTERED),
-        wper(STALE_ENTRIES),
-        wper(STALE_COPIES),
-        up[0] as f64 / frames,
-        up[1] as f64 / 1e6 / frames,
-        up[2] as f64 / frames,
-        up[3] as f64 / 1e6 / frames,
-        up[4] as f64 / frames,
-        wper(TAKEN_LOCKS),
-        wper(TAKEN_UNLOCKS),
-        wper(TAKEN_UNLOCKS_LOST),
-        wper(TAKEN_RELEASED),
-        READ_LOCKS_TAKEN.load(Relaxed),
-        STALE_TAKES.load(Relaxed),
-        ranges,
-        range_bytes as f64 / 1e6,
-        copies,
-        copy_bytes as f64 / 1e6,
-        TAKEN_RINGS.load(Relaxed),
-        TAKEN_RING_BYTES.load(Relaxed) as f64 / 1e6,
-        registry().values().filter(|b| b.taken && b.ring).count(),
-    );
-    // The live taken buffers sent up most at write locks' close.
-    let mut top: Vec<(usize, usize, u16, u64, String)> = registry()
-        .iter()
-        .filter(|(_, b)| b.taken && b.lock_uploads > 0)
-        .map(|(&m, b)| (m, b.len, b.bind, b.lock_uploads, crate::writers::chain_text(&b.chain)))
-        .collect();
-    if !top.is_empty() {
-        top.sort_by(|a, b| b.3.cmp(&a.3));
-        let total = top.len();
-        top.truncate(10);
-        let rows: Vec<String> = top
-            .iter()
-            .map(|(m, len, bind, n, chain)| format!("{m:#x} {len} bytes bind {bind:#x}: {n}, created by {chain}"))
-            .collect();
-        tracing::debug!(
-            "  write-combined heap, taken buffers now live sent up whole at write locks' close since their creation \
-             ({total} buffers; the 10 most): {}",
-            rows.join("; ")
-        );
-    }
-}

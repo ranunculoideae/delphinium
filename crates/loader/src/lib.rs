@@ -38,8 +38,6 @@ pub mod resolve;
 mod threads;
 mod thunks;
 mod tls;
-#[cfg(feature = "diagnostics")]
-mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
 
@@ -55,8 +53,6 @@ pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use threads::disable_thread_calls;
 pub use tls::title_tls_index;
-#[cfg(feature = "diagnostics")]
-pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
     load_title_dlls,

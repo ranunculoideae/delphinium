@@ -33,8 +33,6 @@ static RANGE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// The hooks are about to be placed for this build. Call before them.
 pub fn hooked(table: &'static RainHeightRange) {
     if TABLE.set(table).is_ok() {
-        #[cfg(feature = "diagnostics")]
-        d3d12x::on_report(count::report);
     }
 }
 
@@ -49,8 +47,6 @@ pub unsafe fn prepared(phase: usize) {
     let pair = unsafe { ((phase + table.range_at) as *const [u32; 2]).read_unaligned() };
     RANGE[0].store(pair[0], Relaxed);
     RANGE[1].store(pair[1], Relaxed);
-    #[cfg(feature = "diagnostics")]
-    count::PHASE.store(phase, Relaxed);
 }
 
 /// What the build's two calls of the phase's getter get: an address whose
@@ -58,49 +54,6 @@ pub unsafe fn prepared(phase: usize) {
 /// the bottom of the last prepare.
 pub fn read() -> usize {
     let range_at = TABLE.get().map_or(0, |t| t.range_at);
-    #[cfg(feature = "diagnostics")]
-    count::read(range_at);
     (RANGE.as_ptr() as usize).wrapping_sub(range_at)
 }
 
-/// Diagnostics: how often the copy differed from the phase's own range at
-/// the build's reads, which is how often the title would have read a range
-/// that was not its depth's.
-#[cfg(feature = "diagnostics")]
-mod count {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-
-    /// The phase object, from its prepare.
-    pub(super) static PHASE: AtomicUsize = AtomicUsize::new(0);
-    /// The build's reads (two a frame), and those at which the phase's own
-    /// range was not the copy's.
-    static READS: AtomicU64 = AtomicU64::new(0);
-    static MOVED: AtomicU64 = AtomicU64::new(0);
-
-    pub(super) fn read(range_at: usize) {
-        READS.fetch_add(1, Relaxed);
-        let phase = PHASE.load(Relaxed);
-        if phase == 0 {
-            return;
-        }
-        // SAFETY: two floats of the phase object, which lives as long as
-        // the title's render phases; the tick may be writing them, and
-        // either value is a range it had.
-        let live = unsafe { ((phase + range_at) as *const [u32; 2]).read_volatile() };
-        let copy = [super::RANGE[0].load(Relaxed), super::RANGE[1].load(Relaxed)];
-        MOVED.fetch_add(u64::from(live != copy), Relaxed);
-    }
-
-    /// The report's line, once the build has run.
-    pub(super) fn report() {
-        let reads = READS.swap(0, Relaxed);
-        let moved = MOVED.swap(0, Relaxed);
-        if reads == 0 {
-            return;
-        }
-        tracing::debug!(
-            "rain height range since the last report: read {reads} times by the height map's build from the copy \
-             taken at the phase's prepare, {moved} of them after the phase's own range had moved on"
-        );
-    }
-}

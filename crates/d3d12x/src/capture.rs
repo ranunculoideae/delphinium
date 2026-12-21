@@ -30,7 +30,3 @@ pub fn key() {
         tracing::info!(frame, folder=%dir.display(), "screenshot requested");
     }
 }
-#[cfg(feature = "diagnostics")]
-pub(crate) fn wanted(frame: u64) -> bool {
-    REQUEST.load(Ordering::Acquire) == frame
-}

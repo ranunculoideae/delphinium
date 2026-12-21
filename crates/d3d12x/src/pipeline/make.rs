@@ -55,13 +55,6 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
-    /// Created by the title during its world's load (after the menu's hold,
-    /// before the render phases): made and kept, since the world draws it
-    /// within seconds ([`created`]).
-    /// Draws and dispatches dropped while it was being made: how many, the
-    /// first and the last frame ([`note_dropped`]).
-    #[cfg(feature = "diagnostics")]
-    dropped: Mutex<Option<(u64, u64, u64)>>,
     /// A budgeted wait already dropped a draw or dispatch with this
     /// pipeline: never budget-drop it again (`ready` waits in full), so a
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
@@ -98,8 +91,6 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
-            #[cfg(feature = "diagnostics")]
-            dropped: Mutex::new(None),
             base: None,
         }
     }
@@ -117,8 +108,6 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
-            #[cfg(feature = "diagnostics")]
-            dropped: Mutex::new(None),
             base: Some(base.clone()),
         }
     }
@@ -145,8 +134,6 @@ impl Pending {
                 let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
                 }
                 made
             }
@@ -232,16 +219,6 @@ impl Pending {
             drop(made);
         }
         notify_done();
-        #[cfg(feature = "diagnostics")]
-        if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            tracing::debug!(
-                count,
-                first,
-                last,
-                shaders = %self.named(),
-                "pipeline: made after draws or dispatches with it were dropped while it was being made"
-            );
-        }
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -278,17 +255,6 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
-    /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
-    fn named(&self) -> String {
-        let named: Vec<String> = self
-            .shaders
-            .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
-            .collect();
-        named.join(", ")
-    }
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -314,64 +280,8 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
     key_of_described(shaders, described.as_deref().unwrap_or(""))
 }
 
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
-}
 
-/// A draw or dispatch with `p` was dropped while it was being made
-/// (diagnostics): its first such drop is said at once, with the shaders'
-/// names; how many there were, and in which frames, when it is made. (The
-/// frame lines' counts of drops by reason cover one second in five.)
-#[cfg(feature = "diagnostics")]
-pub(crate) fn note_dropped(p: &Pending) {
-    let frame = crate::frame::current();
-    let mut dropped = p.dropped.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((count, _, last)) = dropped.as_mut() {
-        *count += 1;
-        *last = frame;
-        return;
-    }
-    *dropped = Some((1, frame, frame));
-    drop(dropped);
-    tracing::debug!(
-        frame,
-        lasting = p.lasting(),
-        shaders = %p.named(),
-        "pipeline: a draw or dispatch dropped while it is being made (the first with this pipeline)"
-    );
-}
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn missing(p: &Pending) -> Option<String> {
-    match p.made.get() {
-        Some(Some(_)) => None,
-        None => Some("being made".into()),
-        Some(None) => {
-            let failed: Vec<String> = p
-                .shaders
-                .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
-                .map(|s| format!("{} {}", s.stage, s.hash))
-                .collect();
-            Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
-            } else {
-                failed.join(" + ")
-            })
-        }
-    }
-}
 
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
@@ -490,25 +400,42 @@ fn keep_drawn_pipeline(key: &str) -> bool {
 // Bound the bytes selected and independently check actual memory pressure.
 const PRELOAD_MIN: u64 = 128 * 1024;
 const PRELOAD_BUDGET: u64 = 4 << 30;
+/// Dedicated VRAM reserved for the world's active working set before
+/// speculatively preloading unused graphics PSOs on NVIDIA+Wine.
+const PRELOAD_VRAM_RESERVE: u64 = 7 << 30;
+/// Minimum speculative preload cap on small-VRAM cards so the largest PSOs
+/// still preload without stalling on world entry.
+const PRELOAD_BUDGET_MIN: u64 = 512 << 20;
 static PRELOADED: AtomicU64 = AtomicU64::new(0);
 
-fn reserve_bytes(used: &AtomicU64, bytes: u64, available: u64) -> bool {
+fn preload_budget_for_vram(vram: u64) -> u64 {
+    if vram == 0 {
+        return PRELOAD_BUDGET;
+    }
+    vram.saturating_sub(PRELOAD_VRAM_RESERVE)
+        .clamp(PRELOAD_BUDGET_MIN, PRELOAD_BUDGET)
+}
+
+fn reserve_bytes(used: &AtomicU64, bytes: u64, available: u64, budget: u64) -> bool {
     bytes >= PRELOAD_MIN && available >= 16 << 30
         && used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(bytes).filter(|&total| total <= PRELOAD_BUDGET)
+            n.checked_add(bytes).filter(|&total| total <= budget)
         }).is_ok()
 }
 
 pub(super) fn reserve_preload(bytes: u64) -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static BUDGET: OnceLock<u64> = OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
-    if bytes < PRELOAD_MIN || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
-        || !*ENABLED.get_or_init(|| crate::host::host().is_some_and(|h| h.is_nvidia_wine()))
-    {
+    let budget = *BUDGET.get_or_init(|| {
+        crate::host::host()
+            .filter(|h| h.is_nvidia_wine())
+            .map_or(0, |h| preload_budget_for_vram(h.adapter_memory()))
+    });
+    if bytes < PRELOAD_MIN || budget == 0 || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return false;
     }
     SystemCommit::sample_with_available().is_some_and(|(commit, available)| {
-        reserve_bytes(&USED, bytes, available.min(commit.headroom()))
+        reserve_bytes(&USED, bytes, available.min(commit.headroom()), budget)
     })
 }
 
@@ -1495,8 +1422,6 @@ fn run_with_frame_budget(
             spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
 fn wait(p: &Pending, frame: u64) {
@@ -2124,12 +2049,16 @@ mod tests {
     #[test]
     fn speculative_preloads_respect_size_memory_and_total_budget() {
         let used = AtomicU64::new(PRELOAD_BUDGET - PRELOAD_MIN);
-        assert!(!reserve_bytes(&used, PRELOAD_MIN - 1, 32 << 30));
-        assert!(!reserve_bytes(&used, PRELOAD_MIN, 15 << 30));
-        assert!(!reserve_bytes(&used, u64::MAX, 32 << 30));
-        assert!(reserve_bytes(&used, PRELOAD_MIN, 16 << 30));
-        assert!(!reserve_bytes(&used, PRELOAD_MIN, 32 << 30));
+        assert!(!reserve_bytes(&used, PRELOAD_MIN - 1, 32 << 30, PRELOAD_BUDGET));
+        assert!(!reserve_bytes(&used, PRELOAD_MIN, 15 << 30, PRELOAD_BUDGET));
+        assert!(!reserve_bytes(&used, u64::MAX, 32 << 30, PRELOAD_BUDGET));
+        assert!(reserve_bytes(&used, PRELOAD_MIN, 16 << 30, PRELOAD_BUDGET));
+        assert!(!reserve_bytes(&used, PRELOAD_MIN, 32 << 30, PRELOAD_BUDGET));
         assert_eq!(used.load(Ordering::Relaxed), PRELOAD_BUDGET);
+        assert_eq!(preload_budget_for_vram(6 << 30), PRELOAD_BUDGET_MIN);
+        assert_eq!(preload_budget_for_vram(8 << 30), 1 << 30);
+        assert_eq!(preload_budget_for_vram(10 << 30), 3 << 30);
+        assert_eq!(preload_budget_for_vram(12 << 30), PRELOAD_BUDGET);
     }
 
     #[test]

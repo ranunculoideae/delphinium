@@ -193,9 +193,6 @@ pub(crate) struct Kept {
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
     ran_sent: AtomicU64,
-    /// The frame the check last judged a read of it in, plus one.
-    #[cfg(feature = "diagnostics")]
-    checked: AtomicU64,
 }
 
 /// An item's block.
@@ -211,10 +208,6 @@ struct ItemBlock {
 #[derive(Default)]
 struct Kepts {
     by_resource: HashMap<usize, Arc<Kept>>,
-    /// By the buffer's mapped address: what the check finds a reader's
-    /// pointer in.
-    #[cfg(feature = "diagnostics")]
-    by_data: HashMap<usize, Arc<Kept>>,
     /// Asked for with a host copy already made (a write sent before the
     /// ask), or owed a copy that no list could take: copied once behind
     /// the next submission.
@@ -263,20 +256,9 @@ const ITEMS: usize = FIRST_COPIES + 5;
 const ITEM_COPIES: usize = FIRST_COPIES + 6;
 const ITEM_NOT_COPIED: usize = FIRST_COPIES + 7;
 const ITEMS_FREED: usize = FIRST_COPIES + 8;
-/// The check's reads (diagnostics): judged (once a frame per buffer), by
-/// case; before any copy had run; with a copy sent two frames ago or more
-/// not yet run; at an address of no buffer.
-#[cfg(feature = "diagnostics")]
-const READS_BY: usize = FIRST_COPIES + 9; // + Case
-#[cfg(feature = "diagnostics")]
-const READ_BEFORE_ANY: usize = READS_BY + CASES; // + Case
-#[cfg(feature = "diagnostics")]
-const READ_LATE: usize = READ_BEFORE_ANY + CASES; // + Case
-#[cfg(feature = "diagnostics")]
-const READ_NO_BUFFER: usize = READ_LATE + CASES;
-#[cfg(feature = "diagnostics")]
-const N: usize = READ_NO_BUFFER + 1;
-#[cfg(not(feature = "diagnostics"))]
+ // + Case
+ // + Case
+ // + Case
 const N: usize = FIRST_COPIES + 9;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -389,8 +371,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         footprint,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        checked: AtomicU64::new(0),
     });
     let data = k.data;
     {
@@ -403,8 +383,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
-        #[cfg(feature = "diagnostics")]
-        kepts.by_data.insert(data, k.clone());
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
         }
@@ -432,8 +410,6 @@ pub(crate) fn forget(resource: usize) {
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
-        #[cfg(feature = "diagnostics")]
-        kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
@@ -636,148 +612,6 @@ pub fn item_free(block: usize) -> bool {
 
 // ----- The check (diagnostics) -----
 
-/// The title reads the buffer at `address` (a reader's pointer: a
-/// buffer's start): judged once a frame per buffer, as read before any
-/// copy into it had run, or with a copy sent two frames ago or more not
-/// yet run (the title's rules read two frames or more after the write).
-#[cfg(feature = "diagnostics")]
-pub(super) fn judge_read(address: usize) {
-    if address == 0 {
-        return;
-    }
-    let Some(k) = kept().by_data.get(&address).cloned() else {
-        add(READ_NO_BUFFER, 1);
-        return;
-    };
-    let frame = crate::frame::current();
-    if k.checked.swap(frame + 1, Relaxed) == frame + 1 {
-        return;
-    }
-    let case = k.case as usize;
-    add(READS_BY + case, 1);
-    if k.ran_sent.load(Relaxed) == 0 {
-        add(READ_BEFORE_ANY + case, 1);
-    }
-    let oldest = k.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
-    if oldest.is_some_and(|sent| frame >= sent + 2) {
-        add(READ_LATE + case, 1);
-    }
-}
 
 // ----- The report -----
 
-/// The frame lines (diagnostics; `super::report`).
-#[cfg(feature = "diagnostics")]
-pub(super) fn report(frames: f64) {
-    static LAST: Mutex<[u64; N]> = Mutex::new([0; N]);
-    let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
-    let d: [u64; N] = {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let d = std::array::from_fn(|i| ever[i] - last[i]);
-        *last = ever;
-        d
-    };
-    let per = |i: usize| d[i] as f64 / frames;
-    let mb = |i: usize| d[i] as f64 / 1e6 / frames;
-    let (now, now_bytes, by_case) = {
-        let kepts = kept();
-        let mut by_case = [0u64; CASES];
-        for k in kepts.by_resource.values() {
-            by_case[k.case as usize] += 1;
-        }
-        by_case[Case::Item as usize] = kepts.items.len() as u64;
-        let bytes = kepts.by_resource.values().map(|k| k.size).sum::<u64>()
-            + kepts.items.values().map(|b| b.block.size).sum::<u64>();
-        (by_case.iter().sum::<u64>(), bytes, by_case)
-    };
-    let sum = |at: usize| (0..CASES).map(|c| ever[at + c]).sum::<u64>();
-    tracing::debug!(
-        "  readback buffers of textures the card writes and the CPU reads: now {now} ({:.2} MB): region maps {}, query \
-         targets {}, water set targets {}, item blocks {}, read-Mapped textures {}; made since the start {} ({:.2} MB): \
-         region maps {}, query targets {}, water set targets {}, item blocks {}, read-Mapped textures {}; released {} \
-         ({:.2} MB); asked again {}, refused {}; asked by region views {}, the query step {}, water targets {}, read \
-         Maps {}; premises: rows at another pitch than the console's {} (of read-Mapped textures {}), more than one \
-         subresource {} (of read-Mapped textures {}), an item's pitch the host cannot write {}",
-        now_bytes as f64 / 1e6,
-        by_case[0],
-        by_case[1],
-        by_case[2],
-        by_case[3],
-        by_case[4],
-        ever[MADE],
-        ever[MADE_BYTES] as f64 / 1e6,
-        ever[MADE_BY],
-        ever[MADE_BY + 1],
-        ever[MADE_BY + 2],
-        ever[MADE_BY + 3],
-        ever[MADE_BY + 4],
-        ever[RELEASED],
-        ever[RELEASED_BYTES] as f64 / 1e6,
-        ever[AGAIN],
-        ever[REFUSED],
-        ever[ASKED],
-        ever[ASKED + 1],
-        ever[ASKED + 2],
-        ever[ASKED + 4],
-        sum(PITCH_DIFFERS),
-        ever[PITCH_DIFFERS + Case::ReadMap as usize],
-        sum(MORE_PARTS),
-        ever[MORE_PARTS + Case::ReadMap as usize],
-        ever[ITEM_PITCH],
-    );
-    let ran = d[RAN];
-    tracing::debug!(
-        "  readback buffers' copies per frame: region maps {:.1} ({:.2} MB), query targets {:.1} ({:.2} MB), water \
-         set targets {:.1} ({:.2} MB), read-Mapped textures {:.1} ({:.3} MB), item blocks in the title's lists {:.2} \
-         ({:.2} MB); of them first copies at an ask {:.2}; not recorded (no list behind) {:.2}; run {:.1}, frames from \
-         send to run mean {:.2} (most since the start {}); items given a block since the start {}, their copies {}, \
-         not recorded {}, freed {}",
-        per(COPIES_BY),
-        mb(COPY_BYTES_BY),
-        per(COPIES_BY + 1),
-        mb(COPY_BYTES_BY + 1),
-        per(COPIES_BY + 2),
-        mb(COPY_BYTES_BY + 2),
-        per(COPIES_BY + 4),
-        mb(COPY_BYTES_BY + 4),
-        per(COPIES_BY + 3),
-        mb(COPY_BYTES_BY + 3),
-        per(FIRST_COPIES),
-        per(NOT_RECORDED),
-        per(RAN),
-        if ran > 0 { d[LATENCY_FRAMES] as f64 / ran as f64 } else { 0.0 },
-        ever[LATENCY_MOST],
-        ever[ITEMS],
-        ever[ITEM_COPIES],
-        ever[ITEM_NOT_COPIED],
-        ever[ITEMS_FREED],
-    );
-    tracing::debug!(
-        "  readback buffers' reads checked per frame (the water samplers, the query step \
-         and the read Maps; once a frame per buffer): region maps {:.1}, water set targets {:.1}, query targets \
-         {:.1}, read-Mapped textures {:.1}; of them before any copy had run {:.2} / {:.2} / {:.2} / {:.2}, with a \
-         copy sent two frames ago or more not yet run {:.2} / {:.2} / {:.2} / {:.2}; reads at no buffer {:.2}; \
-         since the start before any copy {} / {} / {} / {}, with a late copy {} / {} / {} / {}",
-        per(READS_BY),
-        per(READS_BY + 2),
-        per(READS_BY + 1),
-        per(READS_BY + 4),
-        per(READ_BEFORE_ANY),
-        per(READ_BEFORE_ANY + 2),
-        per(READ_BEFORE_ANY + 1),
-        per(READ_BEFORE_ANY + 4),
-        per(READ_LATE),
-        per(READ_LATE + 2),
-        per(READ_LATE + 1),
-        per(READ_LATE + 4),
-        per(READ_NO_BUFFER),
-        ever[READ_BEFORE_ANY],
-        ever[READ_BEFORE_ANY + 2],
-        ever[READ_BEFORE_ANY + 1],
-        ever[READ_BEFORE_ANY + 4],
-        ever[READ_LATE],
-        ever[READ_LATE + 2],
-        ever[READ_LATE + 1],
-        ever[READ_LATE + 4],
-    );
-}

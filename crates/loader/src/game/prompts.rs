@@ -11,7 +11,8 @@
 //! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use crate::hle::modules::gameinput::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -25,6 +26,8 @@ mod font;
 pub mod hook;
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+pub(crate) mod live;
 #[cfg(windows)]
 pub use install::{Refused, install};
 mod gfx;
@@ -65,6 +68,97 @@ pub struct PointerOffset(pub u32);
 #[derive(Debug, Clone, Copy)]
 pub struct CodeOffset(pub u32);
 
+/// Prompt preference (`DELPHINIUM_PROMPTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromptPreference {
+    /// Follow the active input device automatically (`KB+M` / `Xbox` / `PlayStation`).
+    Auto = 0,
+    KeyCaps = 1,
+    Xbox = 2,
+    PlayStation = 3,
+}
+
+/// Active input device driving `PromptPreference::Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActiveDevice {
+    Kbm = 0,
+    Xbox = 1,
+    PlayStation = 2,
+}
+
+static PREFERENCE: AtomicU8 = AtomicU8::new(PromptPreference::Auto as u8);
+static ACTIVE_DEVICE: AtomicU8 = AtomicU8::new(ActiveDevice::Kbm as u8);
+static KEYS_REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mark_live_dirty() {
+    #[cfg(windows)]
+    live::mark_dirty();
+}
+
+/// Sets the prompt preference (`Auto` or forced style) and notifies the live swapper.
+pub fn set_preference(pref: PromptPreference) {
+    if PREFERENCE.swap(pref as u8, Ordering::AcqRel) != pref as u8 {
+        mark_live_dirty();
+    }
+}
+
+/// Updates the active input device (`KB+M`, `Xbox`, or `PlayStation`); when
+/// `PromptPreference::Auto` is active, triggers an immediate zero-restart prompt swap.
+pub fn set_active_device(device: ActiveDevice) {
+    if ACTIVE_DEVICE.swap(device as u8, Ordering::AcqRel) != device as u8
+        && PREFERENCE.load(Ordering::Acquire) == PromptPreference::Auto as u8
+    {
+        mark_live_dirty();
+    }
+}
+
+/// Resolves the currently active prompt style (`None` = stock Xbox prompts).
+pub fn active_style() -> Option<Style> {
+    match PREFERENCE.load(Ordering::Acquire) {
+        1 => Some(Style::KeyCaps),
+        2 => None,
+        3 => Some(Style::PlayStation),
+        _ => match ACTIVE_DEVICE.load(Ordering::Acquire) {
+            1 => None,
+            2 => Some(Style::PlayStation),
+            _ => Some(Style::KeyCaps),
+        },
+    }
+}
+
+/// Monotonic revision of [`use_bound_keys`] updates.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn bound_keys_revision() -> u64 {
+    KEYS_REVISION.load(Ordering::Acquire)
+}
+
+/// Scaleform GFx 4 offsets for zero-restart live prompt hot-swapping.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveHookOffsets {
+    pub define_shape_register_call: CodeOffset,
+    pub define_shape_register_callee: CodeOffset,
+    pub tree_shape_update_cache: CodeOffset,
+    pub tree_cache_shape_update_subtree: CodeOffset,
+    pub tree_cache_shape_dtor: CodeOffset,
+    pub build_shape_sort_key: CodeOffset,
+    pub create_mesh_key: CodeOffset,
+    pub renderer2d_display: CodeOffset,
+    pub global_heap_ptr: PointerOffset,
+    pub shape_data_defs_vtable: PointerOffset,
+    pub shape_mesh_provider_ctor: CodeOffset,
+    pub refcount_add_ref: CodeOffset,
+    pub refcount_release: CodeOffset,
+    pub tree_cache_shape_ctor: CodeOffset,
+    pub tree_node_get_data: CodeOffset,
+    pub state_bag_get_state: CodeOffset,
+    pub tree_cache_root_add_to_update: CodeOffset,
+    pub tree_cache_root_flush_updates: CodeOffset,
+    pub tree_cache_root_update_tree_data: CodeOffset,
+}
+
 /// Where a build keeps what the hook needs.
 #[derive(Debug, Clone, Copy)]
 pub struct HookOffsets {
@@ -73,6 +167,8 @@ pub struct HookOffsets {
     pub movie_address_builder: PointerOffset,
     /// The function that assigns C text to a UI runtime string.
     pub string_assign: CodeOffset,
+    /// Optional Scaleform GFx 4 offsets enabling zero-restart live hot-swapping.
+    pub live: Option<LiveHookOffsets>,
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
@@ -240,19 +336,24 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static BOUND_KEYS: RwLock<Option<Vec<(PadControl, Vec<u8>)>>> = RwLock::new(None);
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// instead of the stand-in pad's. Can be called at startup or updated live
+/// when bindings change.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    let mut guard = BOUND_KEYS.write().unwrap_or_else(|e| e.into_inner());
+    let first = guard.is_none();
+    *guard = Some(keys);
+    drop(guard);
+    KEYS_REVISION.fetch_add(1, Ordering::Release);
+    mark_live_dirty();
+    first
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let guard = BOUND_KEYS.read().unwrap_or_else(|e| e.into_inner());
+    labels_for(guard.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -501,11 +602,22 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
-pub(crate) fn key_caps(
+/// Returns all shape character IDs belonging to recognized button icons in `movie`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn icon_shape_ids(movie: &[u8]) -> Option<HashSet<u16>> {
+    let Icons { icons, .. } = read_icons(movie).ok()?;
+    let mut ids = HashSet::new();
+    for (_, shapes) in icons {
+        ids.extend(shapes);
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+pub(crate) fn key_cap_shapes(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
-    let Icons { movie, icons } = read_icons(movie)?;
+) -> Result<Vec<ShapeBody>, Refusal> {
+    let Icons { icons, .. } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
@@ -546,7 +658,16 @@ pub(crate) fn key_caps(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    Ok(bodies)
+}
+
+pub(crate) fn key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie: parsed, .. } = read_icons(movie)?;
+    let bodies = key_cap_shapes(movie, glyph)?;
+    parsed.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].

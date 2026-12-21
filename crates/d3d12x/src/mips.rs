@@ -1422,17 +1422,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                #[cfg(feature = "diagnostics")]
-                let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                #[cfg(feature = "diagnostics")]
-                                {
-                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
-                                }
                             }
                             _ => lacking += 1,
                         }
@@ -1443,8 +1437,6 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 add(CARD_COPIES, subresources.len() as u64);
-                #[cfg(feature = "diagnostics")]
-                add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
                     crate::texevents::precreate(&hosted);
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
@@ -2576,8 +2568,6 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
-#[cfg(feature = "diagnostics")]
-const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;
 const EXCHANGED: usize = 12;
@@ -2615,9 +2605,6 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
-    #[cfg(feature = "diagnostics")]
-    FRAME[i].fetch_add(n, Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
 }
 
@@ -2631,97 +2618,6 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
-    #[cfg(feature = "diagnostics")]
-    {
-        let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
-        let mb = |i: usize| c[i] / 1e6;
-        if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips(|m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()));
-            tracing::debug!(
-                "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
-                 released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
-                 memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
-                c[HANDED_WHOLE],
-                c[HANDED_IN_PLACE],
-                c[GROWN],
-                c[SHRUNK],
-                c[RELEASED],
-                c[READS],
-                mb(READ_BYTES),
-                mb(DETILED_BYTES),
-                c[NO_UPLOAD],
-                c[NOT_DETILED],
-                c[CARD_COPIES],
-                mb(CARD_BYTES),
-                c[VIEWS],
-                c[VIEWS_DEVICE],
-                c[EXCHANGED],
-                c[SLOTS_REMADE],
-                c[OBJECTS_ASKED],
-            );
-            let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
-            tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
-                c[LOADED_HANDED],
-                c[LOADED_RELEASED],
-                c[UNNAMED],
-                mb(LOADED_BYTES),
-                c[OBJECTS_MADE],
-                c[IMAGES_UPLOAD],
-                c[IMAGES_CARD],
-                c[WAIT_US] / 1e3 / images,
-                mb(DISCARDED_BYTES) + mb(RESET_BYTES),
-                mb(DISCARDED_BYTES),
-                mb(RESET_BYTES),
-                mb(SHARED_BYTES),
-                c[OUTSIDE_ARENA],
-                mb(OUTSIDE_BYTES),
-                c[NOTES_UNUSED],
-            );
-        }
-        let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
-        let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED];
-        if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
-            let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
-                let heaps = crate::texheap::bytes().map_or(String::new(), |[heaps, taken]| {
-                    format!(
-                        "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
-                        heaps >> 20,
-                        heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
-                    )
-                });
-                format!(
-                    "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
-                    f.used >> 20,
-                    f.target() >> 20,
-                    f.budget >> 20,
-                    f.reserve() >> 20
-                )
-            });
-            tracing::debug!(
-                "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
-                 found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
-                 MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
-                 (not indexed) {:.2}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
-                c[FROM_SHOWN],
-                c[FROM_KEPT],
-                c[NOT_FOUND],
-                c[READS_SAVED],
-                mb(READ_BYTES_SAVED),
-                c[KEPT_ENTERED],
-                c[DROPPED],
-                mb(DROPPED_BYTES),
-                c[SUPERSEDED],
-                c[NOT_INDEXED],
-                kept_bytes as f64 / 1e6,
-                stored - kept,
-            );
-        }
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.

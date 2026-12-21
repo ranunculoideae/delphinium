@@ -62,15 +62,23 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
-/// Empty heaps retained per pool before releasing extras: one for scarce card
-/// VRAM (trimmed further after 120 idle frames under pressure), three for
-/// plentiful PC/shared memory so upload/readback bursts do not thrash 128 MiB
-/// `CreateHeap` calls every few seconds.
-const CARD_SPARES: usize = 1;
+/// Empty heaps retained per pool before releasing extras: one for card VRAM
+/// under pressure (trimmed further after 120 idle frames), four (512 MiB) when
+/// VRAM has headroom so RT/BVH and streaming bursts do not thrash 128 MiB
+/// `CreateHeap` / `Release` kernel paging calls, and three for PC/shared memory.
+const CARD_SPARES: usize = 4;
 const PC_SPARES: usize = 3;
 
 fn max_spares(kind: usize) -> usize {
-    if kind == Kind::Card as usize { CARD_SPARES } else { PC_SPARES }
+    if kind == Kind::Card as usize {
+        if crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+            1
+        } else {
+            CARD_SPARES
+        }
+    } else {
+        PC_SPARES
+    }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -304,7 +312,6 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
             return None;
         };
-        crate::made::at("heap of placed buffers", HEAP);
         crate::hostmem::heap_of_pieces(kind.place(), HEAP);
         crate::residency::set_heap(
             device,
@@ -326,9 +333,12 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    // Compute `spares` before locking `POOLS[kind]`: `cardmem::figures()` may
+    // call `trim_card()` which also locks `POOLS[Kind::Card]`.
+    let spares = max_spares(kind);
     let released = {
         let mut pool = pool_of(kind);
-        put_back_from(&mut pool, heap, at, len, max_spares(kind))
+        put_back_from(&mut pool, heap, at, len, spares)
     };
     release(kind, released);
 }
@@ -547,19 +557,6 @@ pub(crate) fn largest_card_gap() -> Option<u64> {
     Some(pool.heaps.iter().flatten().flat_map(|h| h.free.values()).copied().max().unwrap_or(0))
 }
 
-/// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
-pub(crate) fn counts() -> [u64; 5] {
-    let heaps = (0..4).map(|k| pool_of(k).heaps.iter().flatten().count() as u64).sum();
-    [
-        COUNT[0].load(Ordering::Relaxed),
-        COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
-        heaps,
-        COUNT[3].load(Ordering::Relaxed),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,16 +640,16 @@ mod tests {
         let burst = [take_whole(), take_whole(), take_whole()];
         assert_eq!(created.load(Ordering::Relaxed), 4, "3-heap burst should not recreate heaps");
 
-        // Card pools still keep only 1 spare to preserve scarce VRAM.
+        // Card pools under pressure keep only 1 spare to preserve scarce VRAM.
         let mut released_card = 0usize;
         {
             let mut p = pool.lock().unwrap();
             for (_, idx, at) in burst {
-                if put_back_from(&mut p, idx, at, HEAP, max_spares(Kind::Card as usize)).is_some() {
+                if put_back_from(&mut p, idx, at, HEAP, 1).is_some() {
                     released_card += 1;
                 }
             }
-            assert_eq!(p.heaps.iter().flatten().count(), CARD_SPARES);
+            assert_eq!(p.heaps.iter().flatten().count(), 1);
         }
         assert_eq!(released_card, 2);
     }

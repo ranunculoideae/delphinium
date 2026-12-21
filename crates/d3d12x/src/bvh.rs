@@ -15,8 +15,6 @@
 //! or not at all (`apps/delphinium` `bvh_builder`); without them nothing builds the title's
 //! structures, and the builder's own programs never run (`crate::pipeline`, `of_builder`).
 
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
@@ -224,74 +222,10 @@ pub(crate) fn in_arena(at: u64) -> bool {
     owns(arena, at) != 0
 }
 
-/// The title's count of failed allocations of structure memory since its start (the larger of
-/// its two qwords: `rt_scene_render_update` copies the one into the other at each update and
-/// the allocators add to one); `None` where not known for this build.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn alloc_failures() -> Option<u64> {
-    let at = FAILURES.load(Ordering::Acquire) as u64;
-    if at == 0 {
-        return None;
-    }
-    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
-}
 
-/// Binds since the last report of each program that walks structures ([`walker_bound`]).
-#[cfg(feature = "diagnostics")]
-static WALKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
-/// A compute program that reads title memory by address, or traces a host structure, is bound for a dispatch (diagnostics): one of the title's programs with a node
-/// test, the only ones that do either (64 of them; [`WALKERS`] names the 13 read so far).
-/// Counted by program for the report.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn walker_bound(hash: &str) {
-    let mut w = WALKS.lock().unwrap_or_else(|e| e.into_inner());
-    match w.iter_mut().find(|e| e.0 == hash) {
-        Some(e) => e.1 += 1,
-        None => w.push((hash.to_owned(), 1)),
-    }
-}
 
-/// The frame line (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    let mut walks = std::mem::take(&mut *WALKS.lock().unwrap_or_else(|e| e.into_inner()));
-    if !walks.is_empty() {
-        walks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let text: Vec<String> = walks
-            .iter()
-            .map(|(hash, n)| {
-                let name = WALKERS.iter().find(|w| w.0 == hash).map_or("", |w| w.1);
-                format!("{hash} {name} {:.2}", *n as f64 / frames)
-            })
-            .collect();
-        tracing::debug!(
-            "  programs that walk structures, binds for a dispatch per frame ({} programs): {}",
-            walks.len(),
-            text.join(", ")
-        );
-    }
-    crate::memory::report(frames);
-}
 
-/// The title's programs that walk structures (`image_bvh*`): delphinium hash,
-/// name.
-#[cfg(feature = "diagnostics")]
-const WALKERS: [(&str, &str); 13] = [
-    ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
-    ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
-    ("32ed072b9f845048", "LaserLightShadowRaytracing"),
-    ("3592426e3e9142d8", "Primary_GatherVBuffer_WithFar"),
-    ("36f04a4ed0ad1d9b", "GatherAlphaVBuffer_WithFar"),
-    ("559d9f0184e15fe3", "TraceShadowRays_Checkerboard"),
-    ("6d7fe7745ab9c6d8", "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
-    ("a1b20bc47e3c9597", "RTDistantShadowTrace32_Tiled"),
-    ("afeea48bbb9913ad", "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled"),
-    ("b58eb3ca6ee46427", "IrradianceCache_GatherVBuffer_WithFar"),
-    ("e8c962358d862e3f", "RTDistantShadowTraceLeakPlug32_Tiled"),
-    ("f22a76fcb967ee59", "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar"),
-    ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
-];
 
 #[cfg(test)]
 mod tests {

@@ -1046,13 +1046,7 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
 /// to 64 KiB; a handle is kept as it is). The view as the title's.
 extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
-    #[cfg(feature = "diagnostics")]
-    let w = entry.wanted();
     swap_levels(at(), texinfo, entry);
-    #[cfg(feature = "diagnostics")]
-    if texinfo != 0 {
-        d3d12x::texevents::mips::swapped(texinfo, w as u8);
-    }
     0
 }
 

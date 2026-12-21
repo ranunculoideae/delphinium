@@ -55,28 +55,9 @@
 //! exploded triangles"); the sizes seen so far reach 0.58 MB.
 
 use std::cell::Cell;
-#[cfg(feature = "diagnostics")]
-use std::collections::{BTreeMap, HashMap};
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
-#[cfg(feature = "diagnostics")]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
-/// Diagnostics: sizes by address, the last one stored for each: only to
-/// count the binds the old rule would have given a size and the carried
-/// one does not.
-#[cfg(feature = "diagnostics")]
-static SIZES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
-#[cfg(feature = "diagnostics")]
-static LEARNED: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: sizes stored by a setter and never taken by a bind
-/// (another stored over them first).
-#[cfg(feature = "diagnostics")]
-static UNCONSUMED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "diagnostics")]
-static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 
 thread_local! {
     /// What the setters of each kind (graphics, compute) last stored on
@@ -85,51 +66,8 @@ thread_local! {
     static SET: [Cell<(u64, u64, u64)>; 2] = const { [Cell::new((0, 0, 0)), Cell::new((0, 0, 0))] };
 }
 
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Tally {
-    /// By (compute, unordered access, root parameter).
-    binds: BTreeMap<(bool, bool, u32), Binds>,
-    /// Shader resource views, then unordered access views.
-    uses: [Uses; 2],
-    past: u64,
-    /// The view reaching furthest past its buffer's end: address, size and
-    /// the bytes left there.
-    worst: Option<(u64, u64, u64)>,
-    /// Ranges brought up to date by size, their bytes,
-    /// the bytes of them left alone under shader writes, the time.
-    exact: u64,
-    exact_bytes: u64,
-    exact_busy: u64,
-    exact_us: u64,
-}
 
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Binds {
-    sized: u64,
-    unknown: u64,
-    null: u64,
-    /// Of `unknown`, those the old rule (any size ever stored for the
-    /// address) would have given a size.
-    by_address: u64,
-}
 
-/// Views made ready for a draw or a dispatch.
-#[cfg(feature = "diagnostics")]
-#[derive(Default)]
-struct Uses {
-    sized: u64,
-    /// Bytes of the sized ones by the engine's sizes, and as taken (by
-    /// size for a shader resource view, else all that is left of the
-    /// buffer).
-    engine: u64,
-    taken: u64,
-    smallest: u64,
-    largest: u64,
-    unknown: u64,
-    unknown_taken: u64,
-}
 
 /// The setters are replaced: binds take the sizes they store from here on
 /// (and binds and uses are counted, diagnostics).
@@ -146,24 +84,9 @@ pub fn learned(compute: bool, address: u64, size: u64) {
     }
     let frame = crate::frame::current();
     let before = SET.with(|set| set[usize::from(compute)].replace((address, size, frame)));
-    #[cfg(feature = "diagnostics")]
-    {
-        LEARNED.fetch_add(1, Relaxed);
-        if before.0 != 0 {
-            UNCONSUMED.fetch_add(1, Relaxed);
-        }
-        let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-        sizes.get_or_insert_with(HashMap::new).insert(address, size);
-    }
-    #[cfg(not(feature = "diagnostics"))]
     let _ = before;
 }
 
-#[cfg(feature = "diagnostics")]
-fn size_of_view(address: u64) -> Option<u64> {
-    let sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
-    sizes.as_ref()?.get(&address).copied()
-}
 
 /// The title bound a root shader resource view (or, with `uav`, an
 /// unordered access view) at `address` at root parameter `slot`, on this
@@ -188,131 +111,10 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
         })
         .filter(|&size| size > 0)
     };
-    #[cfg(feature = "diagnostics")]
-    tally_bind(compute, uav, slot, address, size);
-    #[cfg(not(feature = "diagnostics"))]
     let _ = slot;
     size
 }
 
-/// Diagnostics: a bind as [`bound`] answered it, counted.
-#[cfg(feature = "diagnostics")]
-fn tally_bind(compute: bool, uav: bool, slot: u32, address: u64, size: Option<u64>) {
-    let by_address = address != 0 && size.is_none() && size_of_view(address).is_some();
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let binds = tally.get_or_insert_with(Tally::default).binds.entry((compute, uav, slot)).or_default();
-    match (address, size) {
-        (0, _) => binds.null += 1,
-        (_, Some(_)) => binds.sized += 1,
-        (_, None) => {
-            binds.unknown += 1;
-            binds.by_address += u64::from(by_address);
-        }
-    }
-}
 
-/// A draw or a dispatch reads (or, with `uav`, writes) the root view at
-/// `address`, bound with the engine's `size` (0: none): `taken` bytes are
-/// brought up to date for it, of the `left` that our copy of its buffer
-/// holds from there on (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn used(uav: bool, address: u64, size: u64, taken: u64, left: u64) {
-    if !HOOKED.load(Relaxed) {
-        return;
-    }
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let tally = tally.get_or_insert_with(Tally::default);
-    let uses = &mut tally.uses[usize::from(uav)];
-    if size == 0 {
-        uses.unknown += 1;
-        uses.unknown_taken += taken;
-        return;
-    }
-    if uses.sized == 0 {
-        uses.smallest = size;
-    }
-    uses.sized += 1;
-    uses.engine += size;
-    uses.taken += taken;
-    uses.smallest = uses.smallest.min(size);
-    uses.largest = uses.largest.max(size);
-    if size > left {
-        tally.past += 1;
-        if tally.worst.is_none_or(|(_, s, l)| size - left > s - l) {
-            tally.worst = Some((address, size, left));
-        }
-    }
-}
 
-/// Diagnostics: a submission brought `ranges` ranges of a copy up to date
-/// by size, `bytes` of them copied and `busy` left alone under shader
-/// writes, in `us`.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn taken_exact(ranges: usize, bytes: u64, busy: u64, us: u64) {
-    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-    let tally = tally.get_or_insert_with(Tally::default);
-    tally.exact += ranges as u64;
-    tally.exact_bytes += bytes;
-    tally.exact_busy += busy;
-    tally.exact_us += us;
-}
 
-/// Logs what was counted since the last report, per frame, and starts
-/// over. Nothing without the hooks (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    if !HOOKED.load(Relaxed) {
-        return;
-    }
-    let held = SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
-    let tally = TALLY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    tracing::debug!(
-        "  root view sizes: used, sized views by size; {:.0} a frame stored by the engine's setters, {:.1} a frame \
-         stored over before a bind took them; {held} addresses seen",
-        LEARNED.swap(0, Relaxed) as f64 / frames,
-        UNCONSUMED.swap(0, Relaxed) as f64 / frames
-    );
-    for ((compute, uav, slot), b) in &tally.binds {
-        tracing::debug!(
-            "  root view binds, {} {} slot {slot}: {:.1} a frame with a size carried from the setter on the bind's \
-             thread, {:.1} without ({:.1} of them with a size by address alone), {:.1} null",
-            if *compute { "compute" } else { "graphics" },
-            if *uav { "UAV" } else { "SRV" },
-            b.sized as f64 / frames,
-            b.unknown as f64 / frames,
-            b.by_address as f64 / frames,
-            b.null as f64 / frames
-        );
-    }
-    let mb = |bytes: u64| bytes as f64 / 1e6 / frames;
-    for (kind, u) in ["SRV", "UAV"].iter().zip(&tally.uses) {
-        tracing::debug!(
-            "  root view uses, {kind}: {:.1} a frame with a size, {:.3} MB a frame by the engine's sizes \
-             ({}..={} bytes) and {:.3} MB as taken; {:.1} without (fallbacks: all that is left of the buffer), \
-             {:.3} MB as taken",
-            u.sized as f64 / frames,
-            mb(u.engine),
-            u.smallest,
-            u.largest,
-            mb(u.taken),
-            u.unknown as f64 / frames,
-            mb(u.unknown_taken)
-        );
-    }
-    tracing::debug!(
-        "  root view sizes used: per frame {:.1} ranges brought up to date by size after joining, {:.3} MB copied \
-         whole from title memory in {:.2} ms, {:.3} MB left alone under shader writes",
-        tally.exact as f64 / frames,
-        mb(tally.exact_bytes),
-        tally.exact_us as f64 / 1e3 / frames,
-        mb(tally.exact_busy)
-    );
-    match tally.worst {
-        Some((address, size, left)) => tracing::debug!(
-            "  root view sizes past the end of our copy of the buffer: {} uses; the furthest {size:#x} \
-             bytes at {address:#x}, where {left:#x} are left",
-            tally.past
-        ),
-        None => tracing::debug!("  root view sizes past the end of our copy of the buffer: none"),
-    }
-}

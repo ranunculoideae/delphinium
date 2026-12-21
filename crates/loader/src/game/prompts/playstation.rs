@@ -731,10 +731,10 @@ fn redrawn(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws the symbols")
 )]
-pub(crate) fn playstation(
+pub(crate) fn playstation_shapes(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<ShapeBody>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     let glyphs: HashMap<char, Glyph> = "LR123"
         .chars()
@@ -755,17 +755,6 @@ pub(crate) fn playstation(
         .iter()
         .filter_map(|(number, shapes)| {
             let redraw = redraw(controls(*number)?)?;
-            // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
-            tracing::info!(
-                icon = number,
-                ?redraw,
-                shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
-            );
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })
         .flatten()
@@ -773,7 +762,16 @@ pub(crate) fn playstation(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    Ok(bodies)
+}
+
+pub(crate) fn playstation(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie: parsed, .. } = read_icons(movie)?;
+    let bodies = playstation_shapes(movie, glyph)?;
+    parsed.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 
 #[cfg(test)]

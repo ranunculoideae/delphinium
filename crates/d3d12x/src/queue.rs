@@ -525,10 +525,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) -> bool {
                             |wait| log_unmet_value_at_present(q, wait),
                         );
                         crate::host::prof::coalesced(merged);
-                        #[cfg(feature = "diagnostics")]
-                        if merged > 0 {
-                            crate::copystat::add(crate::copystat::C::PartsTogether, merged);
-                        }
                         if let Some(host) = crate::host::host() {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
@@ -538,8 +534,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) -> bool {
                         }
                         if all {
                             forced_run = true;
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
@@ -843,12 +837,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        #[cfg(feature = "diagnostics")]
-        crate::passes::submitted(
-            this as usize,
-            if this.is_null() { u32::MAX } else { queue(this).kind },
-            lists.iter().flat_map(|&l| crate::list::host_parts(l)),
-        );
         if !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -1158,8 +1146,6 @@ impl Written {
         }
         // Into a live piece's system copy: the piece does not see it
         // (counted).
-        #[cfg(feature = "diagnostics")]
-        crate::pieces::ours(at as usize, bytes, crate::pieces::Ours::BottomOfPipe);
         // Into the heap fed in the card's memory: likewise.
         crate::heapfeed::layer_wrote(at as usize, bytes);
     }
@@ -1224,10 +1210,6 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::present_begins();
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::present_begins();
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced. Both the
@@ -1253,7 +1235,7 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
+    if false && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         tracing::debug!(frame, draws, dispatches, "present: draws and dispatches since the last line");
         if frame >= 256 {
@@ -1286,10 +1268,6 @@ extern "system" fn present(
         && let Some((texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
-        #[cfg(feature = "diagnostics")]
-        if crate::capture::wanted(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
-        }
         // The planes other than the base, in their order, each by its first
         // resource.
         let over: Vec<_> = all
@@ -1301,9 +1279,6 @@ extern "system" fn present(
             .collect();
         let _ = host.present(&texture, &over, frame);
     }
-    // Diagnostics: the pass recorder's frame, triggers and saves.
-    #[cfg(feature = "diagnostics")]
-    crate::passrec::presented(frame);
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }

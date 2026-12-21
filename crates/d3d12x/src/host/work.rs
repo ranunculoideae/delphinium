@@ -162,7 +162,7 @@ pub(crate) struct Sampled {
 /// returns once it is recorded.
 #[inline]
 pub(crate) fn begin(list: &super::HostList, pipeline: usize, groups: Option<[u32; 3]>) -> Option<Sampled> {
-    if !super::prof::on() {
+    if !super::prof::gpu_timings() {
         return None;
     }
     let e = entry(crate::pipeline::host_pipeline(pipeline as crate::object::This)?);
@@ -425,7 +425,6 @@ pub(crate) fn report(frames: f64) {
         }
     }
     crate::rt::profile(frames);
-    crate::barriers::undefined::profile(frames);
 }
 
 /// The report of `rows` (each program's counts over `frames` frames): the

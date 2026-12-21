@@ -6,7 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static START: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub(crate) fn set_active(on: bool) {
-    START.store(if on { crate::frame::current() } else { u64::MAX }, Relaxed);
+    if on {
+        let _ = START.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
+    } else {
+        START.store(u64::MAX, Relaxed);
+    }
 }
 
 // Each frame has its own sequence of submitted lists. Saturating merges
@@ -115,8 +119,8 @@ pub(crate) fn sample() -> Option<Report> {
     let mut report = Report { idle: WINDOWS.map(|n| (age > n).then_some(0)), ..Default::default() };
     let mut spans = Spans::default();
     let mut largest = Vec::new();
-    let mut skipped = 0;
-    let objects = TEXTURES.try_lock().ok()?;
+    let skipped = 0u32;
+    let objects = TEXTURES.try_read().ok()?;
     for &at in objects.iter() {
         // SAFETY: Resource::drop removes the object under this lock before freeing it.
         let r = unsafe { &*(at as *const Resource) };
@@ -149,10 +153,9 @@ pub(crate) fn sample() -> Option<Report> {
             report.twins += t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes);
             report.scratch += t.through_bytes;
         }
-        if let Ok(copy) = host.alias_copy.try_lock() {
-            report.scratch += copy.as_ref().map_or(0, |c| c.bytes.next_multiple_of(KIB_64));
-        } else {
-            skipped += 1;
+        let alias_bytes = host.alias_copy_bytes.load(Relaxed);
+        if alias_bytes != 0 {
+            report.scratch += alias_bytes.next_multiple_of(KIB_64);
         }
         let stamps = host.history.0.each_ref().map(|s| s.load(Relaxed));
         let last = (stamps[0].max(stamps[1]) >> 32).max(host.created).max(start);

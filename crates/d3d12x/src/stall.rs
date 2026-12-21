@@ -84,10 +84,6 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
-    /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
-    /// (diagnostics; only the thread itself counts, with a plain store).
-    #[cfg(feature = "diagnostics")]
-    counts: [AtomicU64; 2],
 }
 
 static SLOT: [Slot; SLOTS] = [const {
@@ -96,8 +92,6 @@ static SLOT: [Slot; SLOTS] = [const {
         what: AtomicU32::new(0),
         arg: AtomicU64::new(0),
         since: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        counts: [const { AtomicU64::new(0) }; 2],
     }
 }; SLOTS];
 
@@ -168,8 +162,6 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let Some(s) = slot() else {
         return Noted { before: None };
     };
-    #[cfg(feature = "diagnostics")]
-    s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
@@ -177,17 +169,6 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     Noted { before: Some(before) }
 }
 
-/// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
-/// the last call, all threads: summed from the slots.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn notes() -> [u64; 2] {
-    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
-    std::array::from_fn(|i| {
-        let all: u64 = SLOT[..taken].iter().map(|s| s.counts[i].load(Relaxed)).sum();
-        all.saturating_sub(LAST[i].swap(all, Relaxed))
-    })
-}
 
 /// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
 /// the journal's), and when ([`COARSE`]).
@@ -197,10 +178,6 @@ pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
 pub(crate) fn took(which: usize) {
-    #[cfg(feature = "diagnostics")]
-    if let Some(s) = slot() {
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
-    }
     let (thread, at) = (u64::from(thread_id()), coarse());
     if TAKER[which][0].load(Relaxed) != thread {
         TAKER[which][0].store(thread, Relaxed);

@@ -91,7 +91,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
-        out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
+        out.push(entry(MENU_SECTION, "console", menu::chosen_console_in(s).slug()));
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
@@ -187,7 +187,7 @@ pub(super) enum MenuSet {
     Style { classic: bool },
     See(u8),
     Text(&'static str),
-    Console { series_s: bool },
+    Console(d3d12x::console::Console),
 }
 
 /// What an import will do, checked: nothing here is applied yet.
@@ -274,10 +274,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(t) => plan.menu.push(MenuSet::Text(t)),
                     None => bad(&mut plan),
                 },
-                "console" => match l.value.to_ascii_lowercase().as_str() {
-                    "series-s" => plan.menu.push(MenuSet::Console { series_s: true }),
-                    "series-x" => plan.menu.push(MenuSet::Console { series_s: false }),
-                    _ => bad(&mut plan),
+                "console" => match d3d12x::console::Console::parse(&l.value) {
+                    Some(console) => plan.menu.push(MenuSet::Console(console)),
+                    None => bad(&mut plan),
                 },
                 key => match STARTS.iter().position(|st| st.key == key && st.store == Store::Menu && !not_kept(key)) {
                     None => plan.ignored.push(name),
@@ -398,13 +397,13 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             }
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
-            MenuSet::Console { series_s } => {
+            MenuSet::Console(console) => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
                     continue;
                 }
-                if menu::series_s(s) != series_s {
-                    menu::switch_console(s);
+                if menu::chosen_console_in(s) != console {
+                    menu::set_console(s, console);
                     restart = true;
                 }
             }
@@ -840,7 +839,7 @@ mod tests {
             assert!(!excluded(def.key), "{} would never be exported", def.key);
         }
         for st in STARTS {
-            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget"), "{}", st.key);
+            assert_eq!(excluded(st.key), matches!(st.key, "stream_budget" | "card_budget" | "window_size"), "{}", st.key);
         }
         for m in mouse::CONTROLS {
             assert!(!excluded(m.key), "{} would never be exported", m.key);
@@ -884,7 +883,7 @@ mod tests {
             file: super::super::file::File::parse(&super::super::file::default_text()),
             opts: SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, profile_base: None })
                 .collect(),
             menu: Default::default(),
             manager: None,

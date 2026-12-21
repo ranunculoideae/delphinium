@@ -530,46 +530,7 @@ pub(crate) fn forget_heap(host: &HostHeap) {
     drop(gone);
 }
 
-/// Copies numbered now, of them named in the last [`IDLE_FRAMES`] frames,
-/// how many can be, and since the last call: numbers given back, pages
-/// left without a copy for want of a number (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (now, recent) = memory_read().as_ref().map_or((0, 0), |m| {
-        let now = crate::frame::current();
-        let live = m.copies.iter().flatten();
-        (live.clone().count(), live.filter(|c| c.used.load(Relaxed) + IDLE_FRAMES > now).count())
-    });
-    (now, recent, COPIES, GIVEN_BACK.swap(0, Relaxed), NO_NUMBER.swap(0, Relaxed))
-}
 
-/// The report's line of title memory by address (diagnostics): the numbered copies and what
-/// the lists of shaders that read it asked of the refreshes ([`WHOLE`]) since the last call.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if memory_read().is_none() {
-        return;
-    }
-    let (copies, recent, cap, given_back, no_number) = numbered();
-    let w: [u64; 5] = std::array::from_fn(|i| WHOLE[i].swap(0, Relaxed));
-    let per = |v: u64| v as f64 / frames;
-    let mb = |v: u64| v as f64 / frames / (1 << 20) as f64;
-    tracing::debug!(
-        "  title memory by address: numbered copies {copies} of {cap}, {recent} of them named in the last \
-         {IDLE_FRAMES} frames; per frame {:.1} numbers given back, {:.1} pages left without a copy for want of a \
-         number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
-         out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB)",
-        per(given_back),
-        per(no_number),
-        per(w[W_LISTS]),
-        per(w[W_REFRESHED]),
-        mb(w[W_REFRESHED + 1]),
-        per(w[W_IDLE]),
-        mb(w[W_IDLE + 1]),
-    );
-}
 
 fn finish_ready(m: &Memory, list: &HostList, base: u32, writes: bool, now: u64) -> Ready {
     const READ: usize = usize::MAX - 0x6d;
