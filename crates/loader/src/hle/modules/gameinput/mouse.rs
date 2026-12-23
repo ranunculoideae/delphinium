@@ -1177,7 +1177,10 @@ fn live_store(path: PathBuf, text: String) -> LiveStore {
         .filter(|v| v.is_finite())
         .unwrap_or(DEFAULT_DRAG_RANGE)
         .clamp(50.0, 5000.0);
+    // On by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
+    let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
     FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+    WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
     DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
     LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
     ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
@@ -3116,6 +3119,82 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
+/// `wheel_phone_back` (on by default): at the wheel, after the phone key
+/// (D-pad Up), a lean key that is also bound to B (Classic PC: Ctrl) sends B,
+/// the phone's back / put-away prompt, instead of leaning.
+static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
+
+/// How long after the last phone input (D-pad, A or B) the phone counts as open
+/// at the wheel. Past it a lean key leans again, as before.
+const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WheelPhone {
+    up_was_held: bool,
+    last_input: Option<Instant>,
+}
+
+impl WheelPhone {
+    fn step(&mut self, now: Instant, at_wheel: bool, up_held: bool, phone_input: bool) -> bool {
+        if !at_wheel {
+            *self = Self::default();
+            return false;
+        }
+        if up_held && !self.up_was_held {
+            self.last_input = Some(now);
+        }
+        self.up_was_held = up_held;
+        match self.last_input {
+            Some(t) if now.duration_since(t) < WHEEL_PHONE_IDLE => {
+                if phone_input {
+                    self.last_input = Some(now);
+                }
+                true
+            }
+            _ => {
+                self.last_input = None;
+                false
+            }
+        }
+    }
+}
+
+static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone { up_was_held: false, last_input: None });
+
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+fn lean_side(vk: u8) -> u8 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => 0x10,
+        _ => 0x11,
+    }
+}
+
+fn apply_wheel_phone_back(cfg: &Bindings, keys: &[KeyState], phone_open: bool, buttons: &mut u32, left_y: &mut f32) {
+    if !phone_open {
+        return;
+    }
+    let is_b = |side: u8| cfg.buttons.iter().any(|&(vk, bit)| bit == B && is_lean_key(vk) && lean_side(vk) == side);
+    let (shift_b, ctrl_b) = (is_b(0x10), is_b(0x11));
+    let (shift, ctrl) = (key_held(keys, 0x10), key_held(keys, 0x11));
+    if (shift_b && shift) || (ctrl_b && ctrl) {
+        *buttons |= B;
+    }
+    let lean = |held: bool, is_b: bool| if held && !is_b { 1.0 } else { 0.0 };
+    *left_y = lean(shift, shift_b) - lean(ctrl, ctrl_b);
+}
+
+fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons.iter().any(|&(vk, bit)| {
+        bit & (UP | DOWN | LEFT | RIGHT | A | B) != 0
+            && vk != cfg.handbrake_vk
+            && !cfg.radio_vks.contains(&vk)
+            && bound_vk_held(keys, mb, vk)
+    })
+}
+
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
@@ -3333,6 +3412,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::hle::vehicle::is_cinematic_camera_active();
+    if !driving {
+        WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false);
+    }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
@@ -3390,6 +3472,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        let up_held = cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
+        let phone_open = WHEEL_PHONE_BACK.load(Ordering::Relaxed)
+            && !cinematic
+            && WHEEL_PHONE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .step(Instant::now(), true, up_held, phone_input_held(&cfg, keys, mb));
+        apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(
             &cfg,
@@ -4165,6 +4258,49 @@ mod tests {
         mb_cfg.handbrake_vk = 0x05;
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+    }
+
+    #[test]
+    fn wheel_phone_ctrl_presses_b_only_while_the_phone_is_open() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0xA2)];
+        let run = |open: bool, keys: &[KeyState]| {
+            let mut buttons = eval_buttons(&b, keys, 0, true, false, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&b, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            apply_wheel_phone_back(&b, keys, open, &mut buttons, &mut ly);
+            (buttons, ly)
+        };
+        assert_eq!(run(false, &ctrl), (0, -1.0));
+        assert_eq!(run(true, &ctrl), (B, 0.0));
+        assert_eq!(run(true, &[ks(0xA0)]), (0, 1.0));
+        assert_eq!(run(true, &[ks(0xA0), ks(0xA3)]), (B, 1.0));
+        let m = build_bindings(&HashMap::new());
+        let (mut buttons, mut ly) = (0u32, -1.0f32);
+        apply_wheel_phone_back(&m, &ctrl, true, &mut buttons, &mut ly);
+        assert_eq!((buttons, ly), (0, -1.0));
+    }
+
+    #[test]
+    fn wheel_phone_opens_on_the_phone_key_and_closes_when_idle_or_off_the_wheel() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut p = WheelPhone::default();
+        assert!(!p.step(at(0), true, false, false), "closed until the phone key");
+        assert!(p.step(at(10), true, true, false), "D-pad Up opens it");
+        assert!(p.step(at(20), true, true, false), "held, still open");
+        assert!(p.step(at(7_000), true, false, true), "phone input keeps it open");
+        assert!(p.step(at(14_000), true, false, false), "8 s after the last input");
+        assert!(!p.step(at(15_100), true, false, false), "idle 8 s: closed");
+        assert!(!p.step(at(15_200), true, false, true), "other input does not reopen it");
+        assert!(p.step(at(15_300), true, true, false), "a new press does");
+        assert!(!p.step(at(15_400), false, false, false), "leaving the wheel closes it");
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        assert!(!phone_input_held(&b, &[ks(0x20)], 0));
+        assert!(!phone_input_held(&b, &[ks(b'Q')], 0));
+        assert!(phone_input_held(&b, &[ks(0x26)], 0));
+        assert!(phone_input_held(&b, &[ks(0x0D)], 0));
+        assert!(phone_input_held(&b, &[ks(0x08)], 0));
     }
 
     #[test]

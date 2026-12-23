@@ -418,7 +418,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 menu::set_see(s, to);
             }
             Some(Item::Console) if menu::console_fixed() => {
-                s.menu.note = Some("Fixed by --console on the command line: the menu's choice is not used.".to_owned());
+                s.menu.note = Some("Fixed by --profile on the command line: the menu's choice is not used.".to_owned());
             }
             Some(Item::Console) => {
                 let all = d3d12x::console::Console::ALL;
@@ -648,7 +648,7 @@ fn view(s: &State) -> View {
                     let pending = !menu::console_fixed() && chosen != running;
                     pending_any |= pending;
                     Line::Row {
-                        label: "Console".to_owned(),
+                        label: "Profile".to_owned(),
                         value: chosen.name().to_owned(),
                         values: console_words.clone(),
                         control: Control::Choice,
@@ -785,12 +785,12 @@ fn view(s: &State) -> View {
             let running = d3d12x::console::current();
             let mut notes = vec!["Takes effect at the next start.".to_owned()];
             if menu::console_fixed() {
-                notes.push("Fixed by --console on the command line: the menu's choice is not used.".to_owned());
+                notes.push("Fixed by --profile on the command line: the menu's choice is not used.".to_owned());
             }
             notes.push(format!("\t{}", format!("This run: {}.", running.name())));
             (
-                "Console".to_owned(),
-                "The console profile to run as (Series X, Series S, PS5, or PS5 Pro with ray-traced shadows and upgraded RTGI/BVH). Taken at the next start; --console on the command line goes first.".to_owned(),
+                "Profile".to_owned(),
+                "The graphics/console profile to run as (Series X, Series S, PS5, PS5 Pro with ray-traced shadows and upgraded RTGI/BVH, or Max with all detail settings maxed out). Taken at the next start; --profile on the command line goes first.".to_owned(),
                 d3d12x::console::Console::ALL
                     .iter()
                     .map(|&c| (c.name().to_owned(), c == chosen))

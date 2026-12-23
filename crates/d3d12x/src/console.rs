@@ -13,13 +13,14 @@ pub enum Console {
     SeriesS = 1,
     Ps5 = 2,
     Ps5Pro = 3,
+    Max = 4,
 }
 
 impl Console {
-    pub const ALL: [Self; 4] = [Self::SeriesX, Self::SeriesS, Self::Ps5, Self::Ps5Pro];
+    pub const ALL: [Self; 5] = [Self::SeriesX, Self::SeriesS, Self::Ps5, Self::Ps5Pro, Self::Max];
 
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
-    /// advanced configuration (also used for PS5 and PS5 Pro profiles);
+    /// advanced configuration (also used for PS5, PS5 Pro, and Max profiles);
     /// Series S has one range, counted as standard (7,776 MiB, the published
     /// console-mode figure).
     // shortcut: later system updates gave Series S titles more (amount not
@@ -27,7 +28,7 @@ impl Console {
     // (it goes by the device type), so update it if a title does.
     pub const fn title_memory(self) -> (usize, usize) {
         match self {
-            Console::SeriesX | Console::Ps5 | Console::Ps5Pro => (10 * GIB, 7 * GIB / 2),
+            Console::SeriesX | Console::Ps5 | Console::Ps5Pro | Console::Max => (10 * GIB, 7 * GIB / 2),
             Console::SeriesS => (0, 7_776 << 20),
         }
     }
@@ -38,16 +39,17 @@ impl Console {
             Console::SeriesS => "Xbox Series S",
             Console::Ps5 => "PlayStation 5",
             Console::Ps5Pro => "PlayStation 5 Pro",
+            Console::Max => "Max",
         }
     }
 
     /// The Xbox platform form string reported to the Xbox title via
-    /// `XSystemGetAnalyticsInfo`: PS5 and PS5 Pro run on the Series X
-    /// platform identity with console-specific graphics/upscaler defaults.
+    /// `XSystemGetAnalyticsInfo`: PS5, PS5 Pro, and Max run on the Series X
+    /// platform identity with profile-specific graphics/upscaler defaults.
     pub const fn xbox_form(self) -> &'static str {
         match self {
             Console::SeriesS => "Xbox Series S",
-            Console::SeriesX | Console::Ps5 | Console::Ps5Pro => "Xbox Series X",
+            Console::SeriesX | Console::Ps5 | Console::Ps5Pro | Console::Max => "Xbox Series X",
         }
     }
 
@@ -57,6 +59,7 @@ impl Console {
             Console::SeriesS => "series-s",
             Console::Ps5 => "ps5",
             Console::Ps5Pro => "ps5-pro",
+            Console::Max => "max",
         }
     }
 
@@ -66,6 +69,7 @@ impl Console {
             "series-s" => Some(Self::SeriesS),
             "ps5" => Some(Self::Ps5),
             "ps5-pro" => Some(Self::Ps5Pro),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -79,6 +83,7 @@ impl Console {
             1 => Self::SeriesS,
             2 => Self::Ps5,
             3 => Self::Ps5Pro,
+            4 => Self::Max,
             _ => Self::SeriesX,
         }
     }

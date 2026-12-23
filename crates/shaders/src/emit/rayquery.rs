@@ -193,7 +193,8 @@ impl<'a> Lower<'a> {
         let ahead = self.s.m.cmp(c, pred::OLE, zero, tmax);
         valid = self.s.m.bin(c, Bin::And, valid, ahead);
         for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
+            // Test in integer arithmetic so fast-math drivers (NVIDIA) cannot fold `fcmp ord` away.
+            let ordered = self.is_ordered_f32(v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
         (valid, self.max_min(true, tmin, zero))
@@ -276,13 +277,23 @@ impl<'a> Lower<'a> {
 
     /// The field registers' values from the query's getters (`committed`: the committed
     /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+    /// Whether the SSA value written to `reg` by `inst` is read anywhere in the program.
+    fn field_used(&self, inst: &Inst, reg: Reg) -> bool {
+        inst.write(reg).is_some_and(|v| {
+            self.readers.insts.contains_key(&v) || self.readers.phis.contains_key(&v)
+        })
+    }
+
+    fn query_fields(&mut self, c: usize, rq: V, committed: bool, needed: [bool; 5]) -> [Option<V>; 5] {
         let i32t = self.s.t.i32;
         // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
         // InstanceIndex, GeometryIndex, PrimitiveIndex)
         let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
-        let mut out = Vec::with_capacity(ops.len());
+        let mut out = [None; 5];
         for (slot, &(candidate, commit)) in ops.iter().enumerate() {
+            if !needed[slot] {
+                continue;
+            }
             let op = if committed { commit } else { candidate };
             let mut v = self.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
             if slot == 3 {
@@ -290,7 +301,7 @@ impl<'a> Lower<'a> {
                 let eight = self.s.m.i32(8);
                 v = self.s.m.bin(c, Bin::Shl, v, eight);
             }
-            out.push(v);
+            out[slot] = Some(v);
         }
         out
     }
@@ -317,22 +328,23 @@ impl<'a> Lower<'a> {
         let (rq, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
+        let cand_fields = s.candidate_fields();
+        let needed_fields: [bool; 5] = std::array::from_fn(|k| self.field_used(inst, cand_fields[k]));
+        let needs_t = body.candidates.iter().any(|o| o.1 == Meaning::T);
+        let needs_front = body.candidates.iter().any(|o| o.1 == Meaning::HitKind);
+        let needs_bary = body.candidates.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
-        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
-        let bary = body
-            .candidates
-            .iter()
-            .any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ))
-            .then(|| self.query_barycentrics(c, rq, false));
+        let t = needs_t.then(|| self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]));
+        let front = needs_front.then(|| self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]));
+        let bary = needs_bary.then(|| self.query_barycentrics(c, rq, false));
         let mut regs = Vec::new();
         let mut values = Vec::new();
         for &(reg, meaning) in &body.candidates {
             let v = match meaning {
-                Meaning::T => self.as_int(t),
-                Meaning::HitKind => self.hit_kind(c, front),
+                Meaning::T => self.as_int(t.ok_or("candidate t not read")?),
+                Meaning::HitKind => self.hit_kind(c, front.ok_or("candidate front not read")?),
                 Meaning::Hit | Meaning::Instance => self.s.m.i32(1),
                 Meaning::BaryI | Meaning::BaryJ => {
                     let [bi, bj] = bary.ok_or("barycentrics not read")?;
@@ -344,13 +356,20 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
-            regs.push(reg);
-            values.push((v, zero));
+        for (reg, v) in cand_fields.iter().copied().zip(self.query_fields(c, rq, false, needed_fields)) {
+            if let Some(v) = v {
+                regs.push(reg);
+                values.push((v, zero));
+            }
         }
         let out = self.end_guarded(gate, &values);
         for (reg, v) in regs.into_iter().zip(out) {
             self.write_placed(inst, reg, v, guard);
+        }
+        for (reg, used) in cand_fields.into_iter().zip(needed_fields) {
+            if !used {
+                self.write_placed(inst, reg, zero, guard);
+            }
         }
         Ok(())
     }
@@ -389,6 +408,11 @@ impl<'a> Lower<'a> {
         let (rq, traced) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;
+        let comm_fields = s.committed_fields();
+        let needed_fields: [bool; 5] = std::array::from_fn(|k| self.field_used(inst, comm_fields[k]));
+        let needs_t = site.outputs.iter().any(|o| o.1 == Meaning::CommittedTOrEntry);
+        let needs_front = site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
+        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
         let c = self.cur;
         let run = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, traced),
@@ -400,21 +424,49 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
-        let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
+        let t = needs_t.then(|| self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+        let front = needs_front.then(|| self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]));
         let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
+        let fields = self.query_fields(d, rq, true, needed_fields);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
-        let mut values = vec![(hit, fls), (t, no_t), (front, fls)];
+        let mut values = vec![(hit, fls)];
+        if let Some(t) = t {
+            values.push((t, no_t));
+        }
+        if let Some(front) = front {
+            values.push((front, fls));
+        }
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
-        values.extend(fields.iter().map(|&v| (v, zero)));
+        values.extend(fields.iter().flatten().map(|&v| (v, zero)));
         let out = self.end_guarded(gate, &values);
         let j = self.cur;
-        let (hit, t, front) = (out[0], self.as_int(out[1]), out[2]);
-        let bary: Vec<V> = out[3..3 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[3 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
-        let kind = self.hit_kind(j, front);
+        let mut idx = 0usize;
+        let hit = out[idx];
+        idx += 1;
+        let t = needs_t.then(|| {
+            let v = self.as_int(out[idx]);
+            idx += 1;
+            v
+        });
+        let kind = needs_front.then(|| {
+            let v = self.hit_kind(j, out[idx]);
+            idx += 1;
+            v
+        });
+        let bary: Vec<V> = if needs_bary {
+            let b = out[idx..idx + 2].iter().map(|&v| self.as_int(v)).collect();
+            idx += 2;
+            b
+        } else {
+            Vec::new()
+        };
+        let mut field_vals = [zero; 5];
+        for k in 0..5 {
+            if needed_fields[k] {
+                field_vals[k] = self.s.m.select(j, hit, out[idx], zero);
+                idx += 1;
+            }
+        }
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in &site.outputs {
             let at_e = |l: &mut Self| -> Result<V, Why> {
@@ -426,11 +478,11 @@ impl<'a> Lower<'a> {
                 Meaning::Zero => zero,
                 Meaning::CommittedTOrEntry => {
                     let e = at_e(self)?;
-                    self.s.m.select(j, hit, t, e)
+                    self.s.m.select(j, hit, t.ok_or("committed t not read")?, e)
                 }
                 Meaning::HitKind => {
                     let e = at_e(self)?;
-                    self.s.m.select(j, hit, kind, e)
+                    self.s.m.select(j, hit, kind.ok_or("committed kind not read")?, e)
                 }
                 Meaning::BaryI | Meaning::BaryJ => {
                     let e = at_e(self)?;
@@ -442,8 +494,8 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             vals.push(v);
         }
-        regs.extend(s.committed_fields());
-        vals.extend(fields.iter().copied());
+        regs.extend(comm_fields);
+        vals.extend(field_vals);
         for (reg, v) in regs.into_iter().zip(vals) {
             self.write_placed(inst, reg, v, guard);
         }

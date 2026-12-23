@@ -375,6 +375,38 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
+    /// Per-block: true if any UAV store/atomic in a predecessor (or loop back-edge) can reach the entry of block `b`.
+    uav_write_reaches: Vec<bool>,
+}
+
+fn is_uav_write(i: &crate::ir::Inst) -> bool {
+    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+        && (i.name().contains("store") || i.name().contains("atomic"))
+}
+
+fn uav_write_reaches_blocks(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut reaches = vec![false; n];
+    let mut stack = Vec::new();
+    for block in &p.blocks {
+        if block.insts.iter().any(is_uav_write) {
+            for succ in block.exit.successors() {
+                if !reaches[succ] {
+                    reaches[succ] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for succ in p.blocks[b].exit.successors() {
+            if !reaches[succ] {
+                reaches[succ] = true;
+                stack.push(succ);
+            }
+        }
+    }
+    reaches
 }
 
 impl<'a> Fixed<'a> {
@@ -437,10 +469,8 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
-            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                    && (i.name().contains("store") || i.name().contains("atomic"))
-            }),
+            writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(is_uav_write),
+            uav_write_reaches: uav_write_reaches_blocks(p),
         }
     }
 
@@ -654,8 +684,9 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
+    /// The program writes UAVs: barriers fence them too when a UAV write can reach them.
     writes_uavs: bool,
+    uav_write_reaches: &'a [bool],
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3325,7 +3356,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -3643,6 +3674,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            uav_write_reaches: &fixed.uav_write_reaches,
             src0: None,
             console_lanes,
             split_lds,
@@ -4228,15 +4260,33 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi]);
         let (k0, k0b) = (self.s.m.i8(0), self.s.m.i8(0));
-        let sum = self
-            .s
-            .op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[arg, k0, k0b]);
+        // With `upper` (console wave32 inside host wave64), sum each 32-lane
+        // half separately with +0.0 in the other half, matching `shape()`.
+        let sum = match self.upper(c) {
+            Some(up) => {
+                let zf = self
+                    .s
+                    .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[z, z]);
+                let lo_arg = self.s.m.select(c, up, zf, arg);
+                let hi_arg = self.s.m.select(c, up, arg, zf);
+                let lo_sum = self
+                    .s
+                    .op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[lo_arg, k0, k0b]);
+                let hi_sum = self
+                    .s
+                    .op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[hi_arg, k0, k0b]);
+                self.s.m.select(c, up, hi_sum, lo_sum)
+            }
+            None => self
+                .s
+                .op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[arg, k0, k0b]),
+        };
         let split = self
             .s
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
-        if self.exchange.is_some() {
+        if !self.local && self.exchange.as_ref().is_some_and(|e| !e.1) {
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
@@ -5362,18 +5412,21 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // Compute the fault-ring slot (including the non-power-of-two URem)
+        // only on the cold missing-page path, not on every global access.
+        let fc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(fc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(fc, Bin::Shl, place, k2);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
         self.s.op(
-            self.cur,
+            fc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -6405,6 +6458,17 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Whether an f32 value is ordered (not NaN), tested in integer arithmetic
+    /// so host drivers do not fold `fcmp ord` away under fast-math.
+    pub(super) fn is_ordered_f32(&mut self, f: V) -> V {
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        self.s.m.cmp(c, pred::IULE, abs, inf)
     }
 
     /// Direct bit-range test for `v_cmp_class_f32`/`f16` when `src1` is a constant mask
@@ -8720,7 +8784,7 @@ impl<'a> Lower<'a> {
                 return None;
             }
             let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+            if bytes % 4 != 0 || bytes / 4 >= super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4 {
                 return None;
             }
             out.push((bytes, constant(data.get(e)?)?));
@@ -9179,16 +9243,19 @@ impl<'a> Lower<'a> {
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
-        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        let (lp, do_cas, exit) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(pre, Term::Br(lp));
         let i32t = self.s.t.i32;
         let old = self.s.m.phi(lp, i32t);
         self.cur = lp;
         let new = self.lds_float_pick(old, data, max);
-        let prev = self.s.m.cmpxchg(lp, p, old, new);
-        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
-        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
-        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        // Skip the atomic RMW when this lane's value does not change the extremum.
+        let same = self.s.m.cmp(lp, pred::EQ, new, old);
+        self.s.m.terminate(lp, Term::CondBr(same, exit, do_cas));
+        let prev = self.s.m.cmpxchg(do_cas, p, old, new);
+        let done = self.s.m.cmp(do_cas, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, do_cas)]);
+        self.s.m.terminate(do_cas, Term::CondBr(done, exit, lp));
         self.cur = exit;
         old
     }
@@ -9349,14 +9416,13 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                // Every one waits for the group (bit 0). A wait that some
-                // thread of the group never reaches is undefined on the
-                // host, and NVIDIA's waits for every thread; the console's
-                // barrier is the wave's, and a wave that ended is not
-                // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // fence only when a UAV store/atomic can reach this barrier
+                // (omitting the global L2 flush on LDS-only reduction barriers
+                // that precede final UAV output writes).
+                let needs_uav_fence = self.writes_uavs
+                    && (self.uav_write_reaches[b]
+                        || self.x.p.blocks[b].insts[..i].iter().any(is_uav_write));
+                let mode = if needs_uav_fence { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -10271,14 +10337,8 @@ impl<'a> Lower<'a> {
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            let cbuf = self.cbuffer_dwords(h, addr, count);
+            let both: Vec<_> = cbuf.into_iter().zip(raw).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -10325,36 +10385,33 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
-                }
-            };
-            self.write(inst, Reg::S(code + k as u8), x, None);
+        if let Some(base) = constant {
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let byte = base + 4 * k;
+                let row = match rows.get(&(byte >> 4)) {
+                    Some(&r) => r,
+                    None => {
+                        let ri = self.s.m.i32(byte >> 4);
+                        let r = self.s.op(
+                            c,
+                            "cbufferLoadLegacy.i32",
+                            Attr::ReadOnly,
+                            self.s.t.cbuf_ret,
+                            59,
+                            &[h, ri],
+                        );
+                        rows.insert(byte >> 4, r);
+                        r
+                    }
+                };
+                let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+        } else {
+            for (k, x) in self.cbuffer_dwords(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
         }
         Ok(())
     }
@@ -10691,6 +10748,56 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// `count` consecutive dwords at a computed byte address of a constant
+    /// buffer. When `addr & 15` is statically known and 4-byte aligned, loads
+    /// each 16-byte row once and extracts lanes directly without dynamic
+    /// component selects.
+    fn cbuffer_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        if let Some(rem) = self.s.m.known_mod16(addr, 8)
+            && rem & 3 == 0
+        {
+            let c = self.cur;
+            let comp0 = rem >> 2;
+            let four = self.s.m.i32(4);
+            let row0 = self.s.m.bin(c, Bin::LShr, addr, four);
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut out = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let row_delta = (comp0 + k) >> 2;
+                let comp = (comp0 + k) & 3;
+                let row = *rows.entry(row_delta).or_insert_with(|| {
+                    let ri = if row_delta == 0 {
+                        row0
+                    } else {
+                        let d = self.s.m.i32(row_delta);
+                        self.s.m.bin(c, Bin::Add, row0, d)
+                    };
+                    self.s.op(
+                        c,
+                        "cbufferLoadLegacy.i32",
+                        Attr::ReadOnly,
+                        self.s.t.cbuf_ret,
+                        59,
+                        &[h, ri],
+                    )
+                });
+                out.push(self.s.m.extract(c, row, comp));
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let a = if k == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(self.cur, Bin::Add, addr, off)
+            };
+            out.push(self.cbuffer_dword(h, a));
+        }
+        out
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -15355,6 +15462,16 @@ impl<'a> Lower<'a> {
                     } else {
                         self.s.m.cmp(c, if op == "eq" { pred::IULT } else { pred::IUGE }, mag, low)
                     }
+                } else if ty == "f32" && op == "o" {
+                    // Integer NaN test so fast-math drivers (NVIDIA) do not fold `fcmp ord` away.
+                    let oa = self.is_ordered_f32(a);
+                    let ob = self.is_ordered_f32(b);
+                    self.s.m.bin(c, Bin::And, oa, ob)
+                } else if ty == "f32" && op == "u" {
+                    // Integer NaN test so fast-math drivers (NVIDIA) do not fold `fcmp uno` away.
+                    let na = self.is_nan_f32(a);
+                    let nb = self.is_nan_f32(b);
+                    self.s.m.bin(c, Bin::Or, na, nb)
                 } else if op == "lg" {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
@@ -16941,14 +17058,7 @@ impl<'a> Lower<'a> {
                 Some((h, at)) => self.unaligned_words(byte, count, |l, byte, n| l.constants_dwords(h, at, byte, n)),
                 None => {
                     let h = self.handle(site, src, false, (13, 0x1_0000))?;
-                    self.unaligned_words(byte, count, |l, byte, n| {
-                        let dword = |k| {
-                            let four = l.s.m.i32(4 * k);
-                            let a = l.s.m.bin(l.cur, Bin::Add, byte, four);
-                            l.cbuffer_dword(h, a)
-                        };
-                        (0..n).map(dword).collect()
-                    })
+                    self.unaligned_words(byte, count, |l, byte, n| l.cbuffer_dwords(h, byte, n))
                 }
             };
             for (k, x) in words.into_iter().enumerate() {
@@ -17009,10 +17119,12 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.i32(0);
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
+            let even = self.s.m.known_zero_bits(byte, 8) & 1 != 0;
             if !store {
                 let low = self.raw_load_dword(h, aligned);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
+                // A 2-byte aligned offset (`within` is 0 or 2) never straddles a dword boundary.
+                if bits == 16 && !even {
                     let high = self.raw_load_dword(h, next);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
@@ -19690,6 +19802,74 @@ mod native_alu_gpu_tests {
                 assert_eq!(got[0], want, "{backend} v_cmp_class_f32 mask={mask:#x} class={}", samples[i].1);
             });
         }
+    }
+
+    #[test]
+    fn cmp_ordered_and_unordered_f32_match_ieee_on_gpu() {
+        let cases: &[[u32; 4]] = &[
+            [0x3F80_0000, 0xBF80_0000, 0, 0], // +1.0, -1.0 -> ordered
+            [0x0000_0000, 0x8000_0000, 0, 0], // +0.0, -0.0 -> ordered
+            [0x7F80_0000, 0xFF80_0000, 0, 0], // +inf, -inf -> ordered
+            [0x7FC0_0000, 0x3F80_0000, 0, 0], // qNaN, +1.0 -> unordered
+            [0x3F80_0000, 0x7F80_0001, 0, 0], // +1.0, sNaN -> unordered
+            [0x7FC0_0000, 0xFFC0_0001, 0, 0], // qNaN, -qNaN -> unordered
+        ];
+        // VOP3 v_cmp_o_f32 = 0x007, v_cmp_u_f32 = 0x008
+        for (op, is_unordered) in [(0x007u16, false), (0x008u16, true)] {
+            let mut body = vop3(op, 106, vgpr(1), vgpr(2), 0).to_vec();
+            body.extend_from_slice(&vop3(0x101, 0, 128, 129, 106)); // v_cndmask_b32 v0, 0, 1, vcc
+            let shader = build_valu_cs(&body);
+            run_dwords_cases(&shader, cases, 1, |backend, i, got| {
+                let a = f32::from_bits(cases[i][0]);
+                let b = f32::from_bits(cases[i][1]);
+                let want = u32::from(if is_unordered { a.is_nan() || b.is_nan() } else { !a.is_nan() && !b.is_nan() });
+                assert_eq!(got[0], want, "{backend} op={op:#x} case={i}");
+            });
+        }
+    }
+
+    #[test]
+    fn uav_write_reaches_blocks_only_after_uav_store_or_loop_backedge() {
+        use crate::emit::lower::uav_write_reaches_blocks;
+        use crate::gfx10::{Encoding, Instruction, Words};
+        use crate::ir::{Block, Exit, Inst, Program};
+        // Real MUBUF buffer_store_dword instruction (opcode 24).
+        let store_inst = || {
+            let machine = Instruction {
+                offset: 0,
+                encoding: Encoding::Mubuf,
+                opcode: 24,
+                words: Words::from_slice(&[0xE060_0000, 0x0000_0000]),
+            };
+            let fields = machine.fields(false);
+            Inst { machine, fields, reads: Vec::new(), writes: Vec::new() }
+        };
+        // Straight line: B0 (no store) -> B1 (no store) -> B2 (buffer_store) -> B3 (no store)
+        let straight = Program {
+            blocks: vec![
+                Block { offset: 0, phis: vec![], insts: vec![], exit: Exit::Jump(1), preds: vec![] },
+                Block { offset: 4, phis: vec![], insts: vec![], exit: Exit::Jump(2), preds: vec![0] },
+                Block { offset: 8, phis: vec![], insts: vec![store_inst()], exit: Exit::Jump(3), preds: vec![1] },
+                Block { offset: 12, phis: vec![], insts: vec![], exit: Exit::End, preds: vec![2] },
+            ],
+            wave64: false,
+            vgprs: 8,
+            inputs: vec![],
+        };
+        assert_eq!(uav_write_reaches_blocks(&straight), vec![false, false, false, true]);
+
+        // Loop: B0 -> B1 (barrier) -> B2 (buffer_store) -> B1 (back-edge)
+        let looped = Program {
+            blocks: vec![
+                Block { offset: 0, phis: vec![], insts: vec![], exit: Exit::Jump(1), preds: vec![] },
+                Block { offset: 4, phis: vec![], insts: vec![], exit: Exit::Jump(2), preds: vec![0, 2] },
+                Block { offset: 8, phis: vec![], insts: vec![store_inst()], exit: Exit::Jump(1), preds: vec![1] },
+            ],
+            wave64: false,
+            vgprs: 8,
+            inputs: vec![],
+        };
+        assert_eq!(uav_write_reaches_blocks(&looped), vec![false, true, true]);
     }
 }
 

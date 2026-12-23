@@ -115,10 +115,11 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series X.
-        #[arg(long, value_enum)]
-        console: Option<Console>,
+        /// The graphics/console profile to run as (device type, memory, and
+        /// detail defaults). Without it, the one chosen in the settings menu,
+        /// else Series X.
+        #[arg(long, alias = "console", value_enum)]
+        profile: Option<Profile>,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
@@ -157,11 +158,12 @@ enum Command {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Console {
+enum Profile {
     SeriesX,
     SeriesS,
     Ps5,
     Ps5Pro,
+    Max,
 }
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
@@ -202,7 +204,7 @@ fn main() -> Result<()> {
             exe,
             strict,
             execute,
-            console,
+            profile,
             stream_budget,
             card_budget,
             title_args,
@@ -232,7 +234,7 @@ fn main() -> Result<()> {
                 &exe,
                 strict,
                 execute,
-                console,
+                profile,
                 stream_budget,
                 card_budget,
                 &title_args,
@@ -286,10 +288,14 @@ mod tests {
             "1"
         ])
         .is_ok());
-        for console in ["series-x", "series-s", "ps5", "ps5-pro"] {
+        for profile in ["series-x", "series-s", "ps5", "ps5-pro", "max"] {
             assert!(
-                Cli::try_parse_from(["delphinium", "run", "game.exe", "--console", console]).is_ok(),
-                "--console {console} should be accepted"
+                Cli::try_parse_from(["delphinium", "run", "game.exe", "--profile", profile]).is_ok(),
+                "--profile {profile} should be accepted"
+            );
+            assert!(
+                Cli::try_parse_from(["delphinium", "run", "game.exe", "--console", profile]).is_ok(),
+                "--console {profile} alias should be accepted"
             );
         }
     }

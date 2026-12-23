@@ -2,13 +2,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::Console;
+use crate::Profile;
 
 pub fn run(
     exe: &Path,
     strict: bool,
     execute: bool,
-    console: Option<Console>,
+    console: Option<Profile>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
@@ -91,15 +91,16 @@ pub fn run(
     loader::hle::settings::console_from_command_line(console.is_some());
     let console = console
         .map(|c| match c {
-            Console::SeriesX => d3d12x::console::Console::SeriesX,
-            Console::SeriesS => d3d12x::console::Console::SeriesS,
-            Console::Ps5 => d3d12x::console::Console::Ps5,
-            Console::Ps5Pro => d3d12x::console::Console::Ps5Pro,
+            Profile::SeriesX => d3d12x::console::Console::SeriesX,
+            Profile::SeriesS => d3d12x::console::Console::SeriesS,
+            Profile::Ps5 => d3d12x::console::Console::Ps5,
+            Profile::Ps5Pro => d3d12x::console::Console::Ps5Pro,
+            Profile::Max => d3d12x::console::Console::Max,
         })
         .or(chosen)
         .unwrap_or(d3d12x::console::Console::SeriesX);
     d3d12x::console::set(console);
-    println!("console        {}", d3d12x::console::current().name());
+    println!("profile        {}", d3d12x::console::current().name());
     d3d12x::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {

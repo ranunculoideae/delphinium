@@ -231,6 +231,88 @@ pub const PS5_PRO_BASE_DIALS: &[(&str, f64)] = &[
 /// nor `motion_blur_scale` is explicitly overridden by the user.
 pub const PS5_PRO_MOTION_BLUR_SCALE: f64 = 1.5;
 
+/// Graphics dial defaults for the `Max` profile: maxes out every detail,
+/// quality, ray-tracing, shadow, water, volumetric, hair/fur, foliage, and
+/// distance setting while leaving display/timing/preference dials alone.
+pub const MAX_BASE_DIALS: &[(&str, f64)] = &[
+    // Quality levels (3.0 = ultra)
+    ("directional_shadow_quality", 3.0),
+    ("global_illumination_quality", 3.0),
+    ("lighting_quality", 3.0),
+    ("local_shadow_quality", 3.0),
+    ("mirror_quality", 3.0),
+    ("particle_quality", 3.0),
+    ("reflection_quality", 3.0),
+    ("subsurface_scatter_quality", 3.0),
+    ("tessellation", 3.0),
+    ("texture_quality", 3.0),
+    ("alpha_transmission", 3.0),
+    ("bvh_quality", 3.0),
+    ("decal_quality", 3.0),
+    ("deepsurface_quality", 3.0),
+    ("fur_display_quality", 3.0),
+    ("hair_gpu_memory_budget", 3.0),
+    ("hair_simulation_quality", 3.0),
+    ("texture_streaming_quality", 3.0),
+    ("people_texture_limit", 3.0),
+    ("people_props_texture_limit", 3.0),
+    ("pom_quality", 3.0),
+    ("rt_directional_shadows", 3.0),
+    ("rt_local_shadows", 3.0),
+    ("shadow_alpha_shadow_quality", 3.0),
+    ("shadow_grass_shadows", 3.0),
+    ("shadow_soft_shadows", 3.0),
+    ("tree_quality", 3.0),
+    ("imposter_quality", 3.0),
+    ("vehicle_texture_limit", 3.0),
+    ("volumetrics_lighting_quality", 3.0),
+    ("water_lighting_quality", 3.0),
+    ("water_simulation_quality", 3.0),
+    ("water_surface_wave_sim_quality", 3.0),
+    ("water_tessellation_quality", 3.0),
+    ("weapon_texture_limit", 3.0),
+    ("timecycle_quality", 3.0),
+    // Resolution, sample counts, and culling
+    ("directional_screen_space_shadow_quality", 3.0),
+    ("world_height_shadow_quality", 3.0),
+    ("ssro_sample_count", 8.0),
+    ("decoration_texture_shift", 0.0),
+    ("lens_flares_screen_res_div_exponent", 0.0),
+    ("water_reflection_res_x", 2048.0),
+    ("water_reflection_res_y", 1024.0),
+    ("vehicle_hd_count", 8.0),
+    ("texture_upgrades_a_frame", 40.0),
+    ("small_cull_threshold", 0.0),
+    // Detail/feature switches
+    ("damage_models_enabled", 1.0),
+    ("rt_lod_light_shadows", 1.0),
+    ("rt_dynamic_shadows", 1.0),
+    ("shadow_alpha_tinted_shadows", 1.0),
+    ("shadow_long_shadows", 1.0),
+    ("shadow_particle_shadows", 1.0),
+    ("tree_tessellation_enabled", 1.0),
+    ("volumetrics_raymarch_resolution_unclamped", 1.0),
+    ("water_reflection_ssr", 1.0),
+    ("map_msaa", 1.0),
+    ("vrs_enabled", 0.0),
+    // Distance / LOD scales
+    ("grass_lod", 4.0),
+    ("object_detail_distance", 4.0),
+    ("texture_distance_all", 4.0),
+    ("texture_distance_high_mat", 1.0),
+    ("texture_distance_medium_mat", 2.0),
+    ("texture_distance_low_mat", 4.0),
+    ("texture_distance_buildings", 4.0),
+    ("texture_distance_objects", 4.0),
+    ("texture_distance_hd_models", 4.0),
+    ("texture_distance_lone_hd", 4.0),
+    ("texture_distance_distant", 8.0),
+    ("texture_distance_far_1", 16.0),
+    ("texture_distance_far_2", 32.0),
+    ("texture_distance_far_3", 64.0),
+    ("texture_distance_far_4", 128.0),
+];
+
 /// Keys of options renamed so that the file's key spells the menu's label
 /// (old key, current key). A settings file with an old key still loads: the
 /// line is read, and saved again, under the current key.
@@ -601,5 +683,19 @@ mod size_tests {
         let mb = SETTINGS.iter().find(|s| s.key == "motion_blur_scale").unwrap();
         assert_eq!(mb.target, Target::Field { at: 0x574, kind: Kind::F32 });
         assert!(mb.choices.iter().any(|c| (c.value - PS5_PRO_MOTION_BLUR_SCALE).abs() < 1e-4));
+    }
+
+    #[test]
+    fn max_base_dials_match_settings_table() {
+        use super::{MAX_BASE_DIALS, SETTINGS};
+        let mut seen = std::collections::HashSet::new();
+        for &(key, val) in MAX_BASE_DIALS {
+            assert!(seen.insert(key), "duplicate key {key} in MAX_BASE_DIALS");
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(
+                s.choices.iter().any(|c| (c.value - val).abs() < 1e-4),
+                "{key} missing choice {val}"
+            );
+        }
     }
 }

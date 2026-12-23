@@ -83,6 +83,31 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Compute programs that get more LDS than their header allocates
+/// (`native::ComputeIo::lds_bytes`): (the length and the FNV-1a of the program's code as
+/// stored, the bytes of thread-group shared memory the program has on the host).
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// [`LDS_BYTES`]' entry for a program's code as stored.
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    let len = code.len();
+    if !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    lds_rule_for_key(len, code_key(code))
+}
+
+/// [`lds_rule`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
+fn lds_rule_for_key(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
+/// its header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -1051,6 +1076,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
+        any = true;
+    }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = program.as_ref().and_then(|p| lds_rule(&p.code)) {
+        f.u64(9);
+        f.u32(bytes);
         any = true;
     }
     if let Some((header, limit)) = program.as_ref()
@@ -2088,5 +2119,25 @@ mod tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    #[test]
+    fn lds_bytes_go_with_replaced_code() {
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(
+                CODE.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
+                "{len} bytes, {fnv:#018x}: LDS for code no rule of CODE replaces on every host"
+            );
+            assert!(
+                bytes.is_multiple_of(512) && bytes <= 32 * 1024,
+                "{fnv:#018x}: {bytes} bytes of LDS"
+            );
+            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
+            assert_eq!(lds_rule_for_key(len, fnv), Some(bytes));
+        }
+        let s_endpgm_s_nop = [0x00, 0x00, 0x81, 0xBF, 0x00, 0x00, 0x80, 0xBF];
+        assert_eq!(lds_rule(&s_endpgm_s_nop), None);
+        let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
+        assert_eq!(lds_bytes(&s_endpgm_s_nop, &header), 1536);
     }
 }

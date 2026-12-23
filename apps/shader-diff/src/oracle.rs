@@ -48,12 +48,12 @@ pub fn asked() -> u64 {
 /// [`interp::Memory::sample`] by the process's sampler, of the image whose
 /// bytes are `image`: `None` if there is none.
 pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, String>> {
-    let mut guard = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
-    let (sampler, asked, known) = guard.as_mut()?;
     if s.lanes.is_empty() {
-        return Some(Ok(Vec::new()));
+        let guard = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
+        return guard.as_ref().map(|_| Ok(Vec::new()));
     }
-    *asked += 1;
+    // Hash outside the global lock so parallel interpreter workers do not
+    // serialize on BLAKE3 over full texture buffers.
     let mut h = blake3::Hasher::new();
     let words = interp::encode_image_descriptor(&s.image).into_iter().chain(interp::encode_sampler_descriptor(&s.sampler));
     h.update(&[u8::from(s.lod), s.gather.map_or(0, |c| c + 1), u8::from(s.compare), u8::from(s.implicit), u8::from(s.explicit_level)]);
@@ -64,6 +64,10 @@ pub fn sample(s: &interp::Sample, image: &[u8]) -> Option<Result<Vec<[f32; 4]>, 
     }
     h.update(image);
     let key = *h.finalize().as_bytes();
+
+    let mut guard = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
+    let (sampler, asked, known) = guard.as_mut()?;
+    *asked += 1;
     if let Some(v) = known.get(&key) {
         return Some(Ok(v.clone()));
     }
@@ -516,5 +520,61 @@ mod tests {
             let got = on(true)(&interp::Sample { explicit_level: false, texel_offset: [0; 3], image, sampler, lanes, implicit: false, lod: false, gather: None, compare: false }, &texels).unwrap();
             assert_eq!(got.iter().map(|v| v[0]).collect::<Vec<_>>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|f| f + plus), "change {change}");
         }
+    }
+
+    #[test]
+    fn concurrent_samples_hash_outside_lock_and_share_cache() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let _one = shaders::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        set(Some(Box::new(move |s, image| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            let sum = image.iter().map(|&b| f32::from(b)).sum::<f32>();
+            Ok(s.lanes.iter().map(|l| [l.at[0] + sum, 0.0, 0.0, 1.0]).collect())
+        })));
+        let empty = interp::Sample {
+            image: interp::ImageDescriptor::default(),
+            sampler: interp::SamplerDescriptor::default(),
+            lanes: Vec::new(),
+            implicit: false,
+            explicit_level: false,
+            texel_offset: [0; 3],
+            lod: false,
+            gather: None,
+            compare: false,
+        };
+        assert_eq!(sample(&empty, &[]).unwrap().unwrap(), Vec::<[f32; 4]>::new());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let image = Arc::new(vec![1u8; 4096]);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let img = image.clone();
+                std::thread::spawn(move || {
+                    for k in 0..2 {
+                        let q = interp::Sample {
+                            image: interp::ImageDescriptor::default(),
+                            sampler: interp::SamplerDescriptor::default(),
+                            lanes: vec![interp::SampleLane { at: [k as f32, 0.0, 0.0], ..Default::default() }],
+                            implicit: false,
+                            explicit_level: false,
+                            texel_offset: [0; 3],
+                            lod: false,
+                            gather: None,
+                            compare: false,
+                        };
+                        let out = sample(&q, &img).unwrap().unwrap();
+                        assert_eq!(out, vec![[k as f32 + 4096.0, 0.0, 0.0, 1.0]]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(asked(), 8);
+        set(None);
     }
 }

@@ -6384,10 +6384,17 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // Scope UAV barriers to the specific readback destination buffers instead of a NULL global flush.
+                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owned.len());
+                for send in &owned {
+                    let raw = send.copy.buffer.as_raw();
+                    if !uav_barriers.iter().any(|b| b.Anonymous.UAV.pResource.as_ref().map(|r| r.as_raw()) == Some(raw)) {
+                        uav_barriers.push(uav_barrier_for(&send.copy.buffer));
+                    }
+                }
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
                 memmap::d3d12::record_copies(&list, owned.iter().map(|send| {
                     (&send.copy.buffer, send.at, &send.upload, send.offset, send.len)
                 }));
@@ -9304,7 +9311,16 @@ impl Host {
             // SAFETY: `list` is open on `alloc_kind`; scratch chunks and shadows stay live until `this_submission` finishes.
             let recorded = unsafe {
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(card_fills.len());
+                for (_, _, shadow, _, _) in &card_fills {
+                    let raw = shadow.buffer.as_raw();
+                    if !uav_barriers.iter().any(|b| b.Anonymous.UAV.pResource.as_ref().map(|r| r.as_raw()) == Some(raw)) {
+                        uav_barriers.push(uav_barrier_for(&shadow.buffer));
+                    }
+                }
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &card_fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -10482,11 +10498,9 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // What shaders of this list wrote to `shadow.buffer` before, first
+            // (scoped to `shadow.buffer` instead of a NULL global UAV flush).
+            self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -12662,6 +12676,19 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }

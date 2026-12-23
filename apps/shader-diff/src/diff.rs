@@ -15643,13 +15643,24 @@ pub mod host {
     /// Runs `list`, closed here, on `queue` and waits for it, at most 60 s.
     pub fn execute(device: &ID3D12Device, queue: &ID3D12CommandQueue, list: &ID3D12GraphicsCommandList) -> Result<(), String> {
         // SAFETY: D3D12 calls on live objects.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err)?;
+        execute_fence(device, queue, list, &fence, 1)
+    }
+
+    fn execute_fence(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        target: u64,
+    ) -> Result<(), String> {
+        // SAFETY: D3D12 calls on live objects.
         unsafe {
             list.Close().map_err(err)?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
-            queue.Signal(&fence, 1).map_err(err)?;
+            queue.Signal(fence, target).map_err(err)?;
             let start = std::time::Instant::now();
-            while fence.GetCompletedValue() < 1 {
+            while fence.GetCompletedValue() < target {
                 if let Err(e) = device.GetDeviceRemovedReason() {
                     return Err(format!("device removed: {e}"));
                 }
@@ -15822,13 +15833,23 @@ pub mod host {
     /// translation forms reaches (`Shader::heap_handle` clamps them).
     const SAMPLER_SLOTS: u32 = 2048;
 
+    struct Spare {
+        queue: ID3D12CommandQueue,
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        fence_value: u64,
+        heap: ID3D12DescriptorHeap,
+        sampler_heap: ID3D12DescriptorHeap,
+    }
+
     /// The root signature and pipeline of `shader` on a host.
     pub struct Pipeline {
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
         // One world at a time owns these. After the fence, restore null
-        // views and default samplers before returning the queue and heaps.
-        spare: Mutex<Option<(ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12DescriptorHeap)>>,
+        // views and default samplers before returning the queue, list, fence and heaps.
+        spare: Mutex<Option<Spare>>,
     }
 
     /// [`Pipeline`] of `shader` on `host`: a geometry program's behind a
@@ -15987,9 +16008,6 @@ pub mod host {
         // SAFETY: D3D12 calls on live objects with valid descriptions; every
         // resource outlives the list's execution (waited for below).
         unsafe {
-            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             let (null, _) = raw_desc(1);
             let handles = |ty, n, flags| -> Result<ID3D12DescriptorHeap, String> {
@@ -15999,27 +16017,36 @@ pub mod host {
             let plain = sampler_desc(&interp::SamplerDescriptor::default());
             let sampler_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             let cached = spare.lock().unwrap().take();
-            let (queue, heap, sampler_heap) = match cached.filter(|(_, h, _)| h.GetDesc().NumDescriptors == heap_slots) {
-                Some(resources) => resources,
-                None => {
-                    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
-                    let queue = device.CreateCommandQueue(&desc).map_err(err)?;
-                    let visible = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-                    let heap = handles(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, heap_slots, visible)?;
-                    let sampler_heap = handles(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, visible)?;
-                    let mut at = heap.GetCPUDescriptorHandleForHeapStart();
-                    for _ in 0..heap_slots {
-                        device.CreateShaderResourceView(None, Some(&null), at);
-                        at.ptr += step as usize;
+            let (queue, alloc, list, fence, mut fence_value, heap, sampler_heap) =
+                match cached.filter(|s| s.heap.GetDesc().NumDescriptors == heap_slots) {
+                    Some(s) => {
+                        s.alloc.Reset().map_err(err)?;
+                        s.list.Reset(&s.alloc, None).map_err(err)?;
+                        (s.queue, s.alloc, s.list, s.fence, s.fence_value, s.heap, s.sampler_heap)
                     }
-                    let mut at = sampler_heap.GetCPUDescriptorHandleForHeapStart();
-                    for _ in 0..SAMPLER_SLOTS {
-                        device.CreateSampler(&plain, at);
-                        at.ptr += sampler_step as usize;
+                    None => {
+                        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+                        let queue = device.CreateCommandQueue(&desc).map_err(err)?;
+                        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err)?;
+                        let list: ID3D12GraphicsCommandList =
+                            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(err)?;
+                        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                        let visible = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                        let heap = handles(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, heap_slots, visible)?;
+                        let sampler_heap = handles(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, visible)?;
+                        let mut at = heap.GetCPUDescriptorHandleForHeapStart();
+                        for _ in 0..heap_slots {
+                            device.CreateShaderResourceView(None, Some(&null), at);
+                            at.ptr += step as usize;
+                        }
+                        let mut at = sampler_heap.GetCPUDescriptorHandleForHeapStart();
+                        for _ in 0..SAMPLER_SLOTS {
+                            device.CreateSampler(&plain, at);
+                            at.ptr += sampler_step as usize;
+                        }
+                        (queue, alloc, list, fence, 0, heap, sampler_heap)
                     }
-                    (queue, heap, sampler_heap)
-                }
-            };
+                };
             let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             let mut dirty = Vec::new();
             let mut cpu = |slot: u32| {
@@ -16426,8 +16453,9 @@ pub mod host {
                     list.CopyBufferRegion(&back, offsets[k], r, 0, w.buffers[k].bytes.len() as u64);
                 }
             }
-            execute(device, &queue, &list)?;
-            // execute waits for the fence. Never return an in-flight allocation
+            fence_value += 1;
+            execute_fence(device, &queue, &list, &fence, fence_value)?;
+            // execute_fence waits for the fence. Never return an in-flight allocation
             // to the sampler, including on a failed submission.
             if let Some(t) = transfers.as_mut() {
                 t.upload = (staging.GetDesc().Width <= 256 * 1024).then_some(staging);
@@ -16440,7 +16468,7 @@ pub mod host {
             for (at, _) in bound {
                 device.CreateSampler(&plain, at);
             }
-            *spare.lock().unwrap() = Some((queue, heap, sampler_heap));
+            *spare.lock().unwrap() = Some(Spare { queue, alloc, list, fence, fence_value, heap, sampler_heap });
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(err)?;
             let bytes = std::slice::from_raw_parts(p.cast::<u8>(), back_bytes);

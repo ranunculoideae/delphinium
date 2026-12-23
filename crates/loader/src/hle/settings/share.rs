@@ -89,9 +89,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
-    // The console only when it was chosen in the menu: else it follows the host.
-    if menu::value(s, "console").is_some() {
-        out.push(entry(MENU_SECTION, "console", menu::chosen_console_in(s).slug()));
+    // The profile only when it was chosen in the menu: else it follows the host.
+    if menu::value(s, "profile").is_some() || menu::value(s, "console").is_some() {
+        out.push(entry(MENU_SECTION, "profile", menu::chosen_console_in(s).slug()));
     }
     for (i, start) in STARTS.iter().enumerate() {
         if start.store == Store::Menu && !not_kept(start.key) {
@@ -274,7 +274,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(t) => plan.menu.push(MenuSet::Text(t)),
                     None => bad(&mut plan),
                 },
-                "console" => match d3d12x::console::Console::parse(&l.value) {
+                "profile" | "console" => match d3d12x::console::Console::parse(&l.value) {
                     Some(console) => plan.menu.push(MenuSet::Console(console)),
                     None => bad(&mut plan),
                 },

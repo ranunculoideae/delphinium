@@ -1457,6 +1457,8 @@ struct Instructions {
     ranks: Vec<u32>,
     /// Each instruction's name ("" if it has none).
     names: Vec<&'static str>,
+    /// Precomputed compare category per instruction: 0 = other, 1 = `v_cmp*`, 2 = `s_cmp*`.
+    cmp_kind: Vec<u8>,
 }
 
 /// A product analysis builds the whole IR. Keep only its offsets for the
@@ -1561,13 +1563,16 @@ impl Instructions {
         let mut ranks = Vec::with_capacity(insts.len());
         let mut rank = 0;
         let mut names = Vec::with_capacity(insts.len());
+        let mut cmp_kind = Vec::with_capacity(insts.len());
         for (k, i) in insts.iter().enumerate() {
             at[i.offset / 4] = k as u32;
             ranks.push(rank);
+            let name = i.name().unwrap_or("");
             rank += u32::from(i.name().is_some_and(nudged_site));
-            names.push(i.name().unwrap_or(""));
+            names.push(name);
+            cmp_kind.push(if name.starts_with("v_cmp") { 1 } else if name.starts_with("s_cmp") { 2 } else { 0 });
         }
-        std::rc::Rc::new(Self { vgprs, counted: Default::default(), code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, ranks, names })
+        std::rc::Rc::new(Self { vgprs, counted: Default::default(), code, insts, fields, at, lanes: if wave64 { 64 } else { 32 }, ranks, names, cmp_kind })
     }
 
     fn counts_past(&self, pc: usize, back_edges: u32) -> bool {
@@ -1711,9 +1716,9 @@ impl Machine {
         let on = exec != 0;
         let lane = on.then(|| exec.trailing_zeros() as usize);
         let name = self.names[k];
-        let operands = match (&self.fields[k], name) {
-            (Fields::Valu(v), n) if n.starts_with("v_cmp") => lane.and_then(|l| Some([self.vsrc(w, v.src.first()?, l, Ty::B32), self.vsrc(w, v.src.get(1)?, l, Ty::B32)])),
-            (Fields::Sop { src, imm, .. }, n) if n.starts_with("s_cmp") => {
+        let operands = match (self.cmp_kind[k], &self.fields[k]) {
+            (1, Fields::Valu(v)) => lane.and_then(|l| Some([self.vsrc(w, v.src.first()?, l, Ty::B32), self.vsrc(w, v.src.get(1)?, l, Ty::B32)])),
+            (2, Fields::Sop { src, imm, .. }) => {
                 Some([self.scalar(w, src.first().unwrap_or(&Operand::Const(0)), Ty::B32), src.get(1).map_or(Ok(u64::from(imm.unwrap_or(0))), |b| self.scalar(w, b, Ty::B32))])
             }
             _ => None,
@@ -1748,18 +1753,20 @@ impl Machine {
         }
         // A branch back is a pass of the loop it goes to; come to from before, its passes
         // start anew ([`Error::Cut`]).
-        match (back, w.passes.iter().position(|p| p.0 == w.pc)) {
-            (false, Some(k)) => w.passes[k].1 = 0,
-            (false, None) => {}
-            (true, k) => {
-                let k = k.unwrap_or_else(|| {
-                    w.passes.push((w.pc, 0));
-                    w.passes.len() - 1
-                });
-                w.passes[k].1 += 1;
-                let n = w.passes[k].1;
-                if n >= self.limit && n >= self.loop_limit(w.pc) && self.cut.get().is_none_or(|c| n > c.1) && !self.counts_past(w.pc, n) {
-                    self.cut.set(Some((w.pc as u32, n)));
+        if back || !w.passes.is_empty() {
+            match (back, w.passes.iter().position(|p| p.0 == w.pc)) {
+                (false, Some(k)) => w.passes[k].1 = 0,
+                (false, None) => {}
+                (true, k) => {
+                    let k = k.unwrap_or_else(|| {
+                        w.passes.push((w.pc, 0));
+                        w.passes.len() - 1
+                    });
+                    w.passes[k].1 += 1;
+                    let n = w.passes[k].1;
+                    if n >= self.limit && n >= self.loop_limit(w.pc) && self.cut.get().is_none_or(|c| n > c.1) && !self.counts_past(w.pc, n) {
+                        self.cut.set(Some((w.pc as u32, n)));
+                    }
                 }
             }
         }

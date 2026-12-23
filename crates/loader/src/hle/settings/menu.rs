@@ -212,9 +212,10 @@ pub(super) fn classic(s: &State) -> bool {
     value(s, "style").as_deref() != Some("new")
 }
 
-/// The console chosen for the next start.
+/// The profile chosen for the next start.
 pub(super) fn chosen_console_in(s: &State) -> d3d12x::console::Console {
-    value(s, "console")
+    value(s, "profile")
+        .or_else(|| value(s, "console"))
         .as_deref()
         .and_then(d3d12x::console::Console::parse)
         .unwrap_or_else(d3d12x::console::current)
@@ -240,10 +241,11 @@ pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
 
-/// Sets the console for the next start and writes it to the menu's file.
+/// Sets the profile for the next start and writes it to the menu's file.
 pub(super) fn set_console(s: &mut State, to: d3d12x::console::Console) {
-    set_value(s, "console", Some(to.slug()));
-    println!("settings       menu: console at the next start -> {}", to.name());
+    set_value(s, "profile", Some(to.slug()));
+    set_value(s, "console", None);
+    println!("settings       menu: profile at the next start -> {}", to.name());
 }
 
 /// The other style, kept in its file.

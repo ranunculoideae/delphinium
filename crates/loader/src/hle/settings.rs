@@ -584,29 +584,38 @@ mod layer_tests {
     }
 }
 
-/// The console chosen in the settings menu for the next start, or `None` if not chosen.
+/// The profile chosen in the settings menu for the next start, or `None` if not chosen.
 pub fn chosen_console(settings: &Path) -> Option<d3d12x::console::Console> {
-    d3d12x::console::Console::parse(&menu_value(settings, "console")?)
+    menu_value(settings, "profile")
+        .or_else(|| menu_value(settings, "console"))
+        .and_then(|v| d3d12x::console::Console::parse(&v))
 }
 
-/// Applies console-profile base defaults (currently PS5 Pro's upgraded graphics
-/// dials) to `opts` based on the currently running console.
+/// Applies profile base defaults (PS5 Pro's upgraded graphics dials, or Max's
+/// maxed-out detail dials) to `opts` based on the currently running profile.
 fn update_profile_defaults(opts: &mut [Opt], console: d3d12x::console::Console) {
-    use crate::game::settings::{PS5_PRO_BASE_DIALS, PS5_PRO_MOTION_BLUR_SCALE};
+    use crate::game::settings::{MAX_BASE_DIALS, PS5_PRO_BASE_DIALS, PS5_PRO_MOTION_BLUR_SCALE};
     let blur_override = opts.iter().any(|o| {
         matches!(o.def.key, "motion_blur" | "motion_blur_scale")
             && o.explicit_written().is_some()
     });
     for o in opts {
-        o.profile_base = if console != d3d12x::console::Console::Ps5Pro {
-            None
-        } else if o.def.key == "motion_blur_scale" {
-            (!blur_override).then_some(PS5_PRO_MOTION_BLUR_SCALE)
-        } else {
-            PS5_PRO_BASE_DIALS
+        o.profile_base = match console {
+            d3d12x::console::Console::Ps5Pro => {
+                if o.def.key == "motion_blur_scale" {
+                    (!blur_override).then_some(PS5_PRO_MOTION_BLUR_SCALE)
+                } else {
+                    PS5_PRO_BASE_DIALS
+                        .iter()
+                        .find(|(key, _)| *key == o.def.key)
+                        .map(|(_, val)| *val)
+                }
+            }
+            d3d12x::console::Console::Max => MAX_BASE_DIALS
                 .iter()
                 .find(|(key, _)| *key == o.def.key)
-                .map(|(_, val)| *val)
+                .map(|(_, val)| *val),
+            _ => None,
         };
     }
 }

@@ -162,7 +162,7 @@ mod device_type {
     /// What the title's code maps to each model's device type.
     pub(super) fn console_mode(console: Console) -> u32 {
         match console {
-            Console::SeriesX | Console::Ps5 | Console::Ps5Pro => 0x64,
+            Console::SeriesX | Console::Ps5 | Console::Ps5Pro | Console::Max => 0x64,
             Console::SeriesS => 0x60,
         }
     }
