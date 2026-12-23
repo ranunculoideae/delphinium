@@ -3,6 +3,212 @@
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 {
 &[
+    // CS_Tiling_Generate_Water (5e7cd6d3557a6c35). Adapted from PegasusVI
+    // (GPL-3.0-or-later). At 1:1 GI trace resolution, still populates the third
+    // indirect dispatch argument (+64) with 4 groups per tile (shift s70 = 2)
+    // before branching past the half-res-only fourth argument so
+    // CS_TemporalResolve2_Water runs full coverage.
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x0174,
+        to: 0x0188,
+        every_host: true,
+        words: &[
+            0xBF09_1802,             // s_cmp_ge_u32 s2, s24
+            0x8546_8082,             // s_cselect_b32 s70, 2, 0
+            0xD406_0002, 0x0000_3002, // v_cmp_ge_f32 s[2:3], s2, s24
+            0x87EA_027E,             // s_and_b64 vcc, exec, s[2:3]
+        ],
+    },
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x01bc,
+        to: 0x01c4,
+        every_host: true,
+        words: &[
+            0x8F02_4602, // s_lshl_b32 s2, s2, s70
+            0x7E08_0202, // v_mov_b32 v4, s2
+        ],
+    },
+    Code {
+        len: 1344,
+        fnv: 0x837b_25ca_afc3_cdd5,
+        from: 0x01d4,
+        to: 0x01d8,
+        every_host: true,
+        words: &[
+            0xBF87_001C, // s_cbranch_vccnz +0x1c -> 0x248
+        ],
+    },
+    // CS_GenerateRayCoords (022eb4531da1421b). Adapted from larp-more-better
+    // (GPL-3.0-or-later). Rejects out-of-bounds padded tiles in the final 2x2
+    // group on odd tile grids before atomic list append.
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x708,
+        to: 0x718,
+        every_host: true,
+        words: &[
+            0xBF88_002A,              // s_cbranch_execz 0x7b4
+            0xF424_0318, 0xFA00_0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x75c,
+        every_host: true,
+        words: include!("fog_tile_bounds.rs"),
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x76c,
+        to: 0x780,
+        every_host: true,
+        words: &[
+            0xD501_0002, 0x0011_0081, // v_cndmask_b32 v2, 1, 0, s4
+            0xD76F_0000, 0x0415_2100, // v_lshl_or_b32 v0, v0, 16, v5
+            0x7E02_0280,              // v_mov_b32 v1, 0
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x798,
+        to: 0x79c,
+        every_host: true,
+        words: &[0x9304_0D0C], // s_mul_i32 s4, s12, s13
+    },
+    // CS_CalcRasterClassificationListCounts (eae3498e6553afa8) &
+    // CS_CalcRTClassificationListCounts (67353810417f6c19). Adapted from
+    // larp-more-better (GPL-3.0-or-later): initialize group counters even when
+    // thread 0 is masked out.
+    Code {
+        len: 4864,
+        fnv: 0x42c4_d6d2_d42c_eca5,
+        from: 0x138,
+        to: 0x13c,
+        every_host: true,
+        words: &[0xBF80_0000],
+    },
+    Code {
+        len: 4864,
+        fnv: 0x42c4_d6d2_d42c_eca5,
+        from: 0x278,
+        to: 0x2b0,
+        every_host: true,
+        words: &[
+            0xD76F_0002, 0x0406_0681, 0xD501_0001, 0x0002_0501,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E04_02FF, 0x0000_0400, 0x4A06_0502, 0x4A08_0702,
+            0x7E0A_0280,
+        ],
+    },
+    Code {
+        len: 4864,
+        fnv: 0x42c4_d6d2_d42c_eca5,
+        from: 0xf44,
+        to: 0xf48,
+        every_host: true,
+        words: &[0x7E08_02C0],
+    },
+    Code {
+        len: 4864,
+        fnv: 0x42c4_d6d2_d42c_eca5,
+        from: 0xf74,
+        to: 0xf98,
+        every_host: true,
+        words: &[
+            0x8F04_8505, 0xBE80_1000, 0xD747_0002, 0x0208_0900,
+            0x7E06_0200, 0xD834_0000, 0x0000_0302, 0xD834_0C00,
+            0x0000_0404,
+        ],
+    },
+    Code {
+        len: 4864,
+        fnv: 0x42c4_d6d2_d42c_eca5,
+        from: 0xfb0,
+        to: 0xfbc,
+        every_host: true,
+        words: &[0xBE80_047E, 0xBEFE_046A, 0xBF88_00A1],
+    },
+    Code {
+        len: 4864,
+        fnv: 0x42c4_d6d2_d42c_eca5,
+        from: 0x102c,
+        to: 0x1044,
+        every_host: true,
+        words: &[
+            0xD8D8_0BE0, 0x0000_0001, 0xBF8C_C07F, 0x7DAA_0080,
+            0xBF88_0080, 0xB004_0C80,
+        ],
+    },
+    Code {
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        from: 0x138,
+        to: 0x13c,
+        every_host: true,
+        words: &[0xBF80_0000],
+    },
+    Code {
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        from: 0x268,
+        to: 0x2a0,
+        every_host: true,
+        words: &[
+            0xD76F_0002, 0x0406_0681, 0xD501_0001, 0x0002_0501,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E04_02FF, 0x0000_0400, 0x4A06_0502, 0x4A08_0702,
+            0x7E0A_0280,
+        ],
+    },
+    Code {
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        from: 0xf34,
+        to: 0xf38,
+        every_host: true,
+        words: &[0x7E08_02C0],
+    },
+    Code {
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        from: 0xf64,
+        to: 0xf88,
+        every_host: true,
+        words: &[
+            0x8F04_8505, 0xBE80_1000, 0xD747_0002, 0x0208_0900,
+            0x7E06_0200, 0xD834_0000, 0x0000_0302, 0xD834_0C00,
+            0x0000_0404,
+        ],
+    },
+    Code {
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        from: 0xfa0,
+        to: 0xfac,
+        every_host: true,
+        words: &[0xBE80_047E, 0xBEFE_046A, 0xBF88_00A1],
+    },
+    Code {
+        len: 4800,
+        fnv: 0xf674_d57a_15df_1e2c,
+        from: 0x101c,
+        to: 0x1034,
+        every_host: true,
+        words: &[
+            0xD8D8_0BE0, 0x0000_0001, 0xBF8C_C07F, 0x7DAA_0080,
+            0xBF88_0080, 0xB004_0C80,
+        ],
+    },
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
     // (#533). Full resolution dispatches four groups per tile. Half resolution
     // still doubles coordinates.

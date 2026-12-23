@@ -423,6 +423,49 @@ pub(super) struct Lowering {
     pub serial_cascade: Option<Cascade>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Sample 2D-array image ops as cube arrays (far-lamp light profiles).
+    pub cube_arrays: bool,
+    /// Guard `CS_TemporalResolve2_Water` fallback radiance loads with ray-ID bit 29.
+    pub water_fallback: bool,
+}
+
+/// Programs whose `image_sample*` 2D-array ops sample a cube array (DXIL kind 9).
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// `CS_TemporalResolve2_Water` (`9a33a94e28209a2f`): its two 5-tap fallback
+/// searches omit the depth-guided taps' ray-ID check (bit 29).
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+
+pub(super) fn water_ray_load(active: bool, place: Option<(u8, u32)>) -> bool {
+    active && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(active: bool, offset: usize) -> bool {
+    active && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
 }
 
 /// The two flag tests that need a console-wide branch, and the number of
@@ -886,8 +929,17 @@ pub(super) fn lowering(h: u64) -> Lowering {
         layered_resolve: h == 0x9a6eb0b35e956927,
         keep_raw_types: matches!(h, 0x9a6eb0b35e956927 | 0x230256e20bfd61ab),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        uint_buffer: matches!(
+            h,
+            0x9991e29feaa26e3e
+                | 0x67353810417f6c19
+                | 0x4e9b58cc637d9272
+                | 0xeae3498e6553afa8
+                | 0xb8f3f7979d6bbc50
+        )
+        .then_some((4, 480)),
+        cube_arrays: CUBE_ARRAYS.contains(&h),
+        water_fallback: h == WATER_RESOLVE,
     }
 }
 
@@ -980,6 +1032,8 @@ thread_local! {
             caustics: false,
             mesh_depth: false,
             uint_buffer: None,
+            cube_arrays: false,
+            water_fallback: false,
         }) };
 }
 
@@ -1112,7 +1166,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             probe_endpoints, probe_indices, pedestrian,
             dynamic_particle, mirror_frame, mesh_projection, pose_terms, transform_scale,
             water_wave32, water_extrema, wet_sum, glass_sum, particle_sum, color_logs, deferred_srgb, volume_weight, packed_uv, shadow_mask_rne, occlusion_depth, histogram_depth, histogram_luminance, aces_transform, decal_trail_rne, alpha_blur, probe_filter_rne, trail_coords, trail_readback, skin_frame, skin_roots, particle_roots, bvh_angles, bvh_velocity, mirror_normal, unpack_normal, scope_bins, weather_depth, transmission_weight, bloom_weights, temporal_static, composite_quad, length_sqrt, hair_sqrt, deferred_roots, tangent_rotation, normal_frame, pre_skin_hit, water_seed, star_hash, dust_normal, wet_normal, wet_skin, underwater_dust_skin, wet_decal, dust_skin, srgb_round_trip, default_decal, ray_miss, voxel_resolve, volumetric_miss, interior_color, octa_pixel_rtz, octa_tint_green, ray_prepass, octa_projection, vfx_rotation, patch_decode, glare_jitter, spline_estimate, footage_hue, blend_start, alike, own_barriers, ordered_views, exchanged_adds, uint_buffer,
-            float_joins, recompute, keep_raw_types, material_resolve, layered_resolve, mesh_depth, caustics, skinning, serial_cascade,
+            float_joins, recompute, keep_raw_types, material_resolve, layered_resolve, mesh_depth, caustics, skinning, serial_cascade, cube_arrays, water_fallback,
         } = l;
         f.u64(4);
         f.bool(alike);
@@ -1402,6 +1456,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if cube_arrays {
+            f.u64(0x6375626501);
+        }
+        if water_fallback {
+            f.u64(0x776174657201);
+            f.u32(WATER_REJECT_BIT);
+            for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+                f.u64(u64::from(slot));
+                f.u32(dword);
+            }
+            f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
         }
         any = true;
     }
@@ -2109,6 +2175,7 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("FLOAT_JOINS", FLOAT_JOINS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -2139,5 +2206,40 @@ mod tests {
         assert_eq!(lds_rule(&s_endpgm_s_nop), None);
         let header = crate::native::ComputeIo { rsrc2: 3 << 15, threads: [8, 8, 1] };
         assert_eq!(lds_bytes(&s_endpgm_s_nop, &header), 1536);
+    }
+
+    #[test]
+    fn cube_arrays_and_water_fallback_rules_match_exact_targets() {
+        for &h in CUBE_ARRAYS {
+            assert!(lowering(h).cube_arrays, "{h:016x} must enable cube_arrays");
+        }
+        assert!(!lowering(0).cube_arrays);
+        assert!(lowering(WATER_RESOLVE).water_fallback);
+        assert!(!lowering(WATER_RESOLVE ^ 1).water_fallback);
+        for &offset in WATER_FALLBACK_LOADS {
+            assert!(water_fallback_load(true, offset));
+            assert!(!water_fallback_load(false, offset));
+        }
+        assert!(!water_fallback_load(true, 0x112bc));
+        assert!(water_ray_load(true, Some(WATER_RAY_ID)));
+        assert!(!water_ray_load(false, Some(WATER_RAY_ID)));
+        assert!(!water_ray_load(true, Some(WATER_RADIANCE)));
+        let ray_id = crate::UsedResource {
+            root: crate::RootType::Table,
+            kind: crate::ResourceType::Srv,
+            user_data: 4,
+            slot: 1,
+            table_offset_dwords: 48,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+        };
+        assert_eq!(water_ray_view(Some(WATER_RADIANCE), 4, &[ray_id]), Some(WATER_RAY_ID));
+        assert_eq!(water_ray_view(Some(WATER_RAY_ID), 4, &[ray_id]), None);
+        assert_eq!(water_ray_view(Some(WATER_RADIANCE), 5, &[ray_id]), None);
+        assert_eq!(water_ray_view(Some(WATER_RADIANCE), 4, &[]), None);
+        // Raster classifier R32_UINT coverage includes eae3498e and b8f3f797.
+        assert_eq!(lowering(0xeae3498e6553afa8).uint_buffer, Some((4, 480)));
+        assert_eq!(lowering(0xb8f3f7979d6bbc50).uint_buffer, Some((4, 480)));
     }
 }

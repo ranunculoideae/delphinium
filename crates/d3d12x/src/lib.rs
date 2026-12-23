@@ -77,7 +77,6 @@ pub mod shader_cache;
 pub mod shader_replace;
 mod memory;
 mod shadow;
-mod shadow_atlas;
 pub mod section_ram;
 mod safecopy;
 mod staging;

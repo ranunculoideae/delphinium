@@ -1568,7 +1568,10 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+#ifndef HOST_WAVE
+#define HOST_WAVE 64
+#endif
+[WaveSize(HOST_WAVE)]
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {

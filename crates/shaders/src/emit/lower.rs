@@ -15930,9 +15930,17 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (
+                if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays {
+                    9
+                } else {
+                    7
+                },
+                3,
+            ),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        let cube = matches!(kind, 5 | 9);
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -16178,7 +16186,16 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && image_load_read_as_int(self.x.p, &self.readers, inst);
+        let int_load = !sample
+            && !*d16
+            && (image_load_read_as_int(self.x.p, &self.readers, inst)
+                || (kind == 2
+                    && !uav
+                    && *dmask == 1
+                    && super::by_hash::water_ray_load(
+                        super::by_hash::current_lowering().water_fallback,
+                        self.table_place(src),
+                    )));
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
@@ -16193,6 +16210,7 @@ impl<'a> Lower<'a> {
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
         let mut nonnegative = None;
+        let mut valid_ray = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -16238,7 +16256,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -16258,7 +16276,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -16276,9 +16294,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -16328,7 +16349,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -16423,7 +16444,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -16467,7 +16488,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -16676,6 +16697,17 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
+                if kind == 2
+                    && !uav
+                    && !*d16
+                    && super::by_hash::water_fallback_load(
+                        super::by_hash::current_lowering().water_fallback,
+                        inst.machine.offset,
+                    )
+                {
+                    let ray_args = [h, mip, cs[0], cs[1], cs[2], iu, iu, iu];
+                    valid_ray = self.water_ray_valid(src, ray_args);
+                }
                 vec![self.s.op(
                     c,
                     "textureLoad.f32",
@@ -16716,6 +16748,12 @@ impl<'a> Lower<'a> {
             let x = if let Some(valid) = nonnegative {
                 let zero = self.s.m.f32(0);
                 self.s.m.select(c, valid, x, zero)
+            } else {
+                x
+            };
+            let x = if let Some(valid) = valid_ray {
+                let black = self.s.m.f32(0);
+                self.s.m.select(c, valid, x, black)
             } else {
                 x
             };
@@ -16764,13 +16802,44 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Reads the paired ray-ID texture for a `CS_TemporalResolve2_Water`
+    /// fallback tap and returns whether bit 29 ("no ray") is clear.
+    fn water_ray_valid(&mut self, radiance: &Source, mut args: [V; 8]) -> Option<V> {
+        let Source::Loaded { load, .. } = radiance else {
+            return None;
+        };
+        let param = self.scalar.get(load)?.param;
+        let (slot, dword) = super::by_hash::water_ray_view(
+            self.table_place(radiance),
+            self.x.native.layout.get(param)?.user_data,
+            &self.x.native.used,
+        )?;
+        let Val::I32(base) = self.user(param, 0) else {
+            return None;
+        };
+        self.slot_entries.insert((slot, dword / 8));
+        let offset = self.s.m.i32(dword * 4);
+        let address = self.s.m.bin(self.cur, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        let mask = self.s.m.i32(0x9fff_ffff);
+        let index = self.s.m.bin(self.cur, Bin::And, index, mask);
+        args[0] = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let id = self.s.m.extract(self.cur, result, 0);
+        let reject = self.s.m.i32(super::by_hash::WATER_REJECT_BIT);
+        let zero = self.s.m.i32(0);
+        let masked = self.s.m.bin(self.cur, Bin::And, id, reject);
+        Some(self.s.m.cmp(self.cur, pred::EQ, masked, zero))
+    }
+
     /// The direction a cube sample's face coordinates stand for: the
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array`, the third coordinate is `face + 8 * slice`, and the
+    /// slice is returned alongside the direction.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, mthree) = (k(self, 2.0), k(self, -3.0));
@@ -16782,7 +16851,14 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         let is_face: [V; 6] = std::array::from_fn(|n| {
             let kn = self.s.m.i32(n as u32);
             self.s.m.cmp(c, pred::EQ, f, kn)
@@ -16796,11 +16872,14 @@ impl<'a> Lower<'a> {
                 self.s.m.select(c, is_face[n], x, r)
             })
         };
-        [
-            pick(u, &[(0, one), (1, mone), (5, nu)]),
-            pick(nv, &[(2, one), (3, mone)]),
-            pick(nu, &[(1, u), (2, v), (3, nv), (4, one), (5, mone)]),
-        ]
+        (
+            [
+                pick(u, &[(0, one), (1, mone), (5, nu)]),
+                pick(nv, &[(2, one), (3, mone)]),
+                pick(nu, &[(1, u), (2, v), (3, nv), (4, one), (5, mone)]),
+            ],
+            slice,
+        )
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for

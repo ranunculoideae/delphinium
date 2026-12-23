@@ -249,6 +249,7 @@ pub fn run(
                 _ => loader::game::rt_local_shadows::Recorded::Nothing,
             }
         });
+        loader::game::rtultra::install(image.base(), image.info().size_of_image as usize);
     }
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
