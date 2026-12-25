@@ -387,6 +387,8 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
+    /// Precompiled root-SRV binding plan (classifies ordinary vs special slots once).
+    pub(crate) root_srv_ops: Box<[RootSrvOp]>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -431,7 +433,192 @@ pub(crate) struct Plan {
     pub(crate) stores: bool,
     pub(crate) stores_by_address: bool,
     pub(crate) has_half_views: bool,
-    pub(crate) user_data: Box<[shaders::emit::UserData]>,
+    /// Precompiled evaluation plan for `user_data` (coalesced constant runs,
+    /// paired view-slot/at lookups, and paired address halves).
+    pub(crate) user_ops: Box<[UserOp]>,
+    /// Whether any op in `user_ops` looks up a table placement in `scratch.starts`.
+    pub(crate) needs_placements: bool,
+}
+
+/// One precompiled root-SRV binding operation for a [`Stage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootSrvOp {
+    Ordinary { slot: u8, param: u32, biased: bool },
+    Memory { param: u32 },
+    Tables { param: u32 },
+    Strides { param: u32 },
+    Shifts { param: u32 },
+    Rtas { k: u32, param: u32 },
+    ConstantView { table: u8, dword: u32, end: u32, param: u32 },
+}
+
+/// One precompiled operation for packing a stage's root-constant user-data block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserOp {
+    /// Copy `len` consecutive constant dwords from root `slot` starting at `src` into `values[dst..dst+len]`.
+    ConstantRun { slot: u8, src: u32, dst: u8, len: u8 },
+    /// Write table offset for `slot` into `values[dst]`.
+    TableOffset { slot: u8, dst: u8 },
+    /// Write one `USER_VIEW_SLOT` / `USER_VIEW_HOST_SLOT` / `USER_VIEW_AT` word.
+    ListedWord { slot: u8, entry: u32, dst: u8, kind: u32 },
+    /// Write two listed words for the same `(slot, entry)` with one placement lookup.
+    ListedPair { slot: u8, entry: u32, dst_a: u8, kind_a: u32, dst_b: u8, kind_b: u32 },
+    /// Write `USER_VIEW_BIAS` for `slot` into `values[dst]`.
+    ViewBias { slot: u8, dst: u8 },
+    /// Write low and high 32-bit halves of `USER_VIEW_ADDRESS` with one `descriptor::view` lookup.
+    ViewAddressPair { slot: u8, dword: u32, dst_lo: u8, dst_hi: u8 },
+    /// Write `USER_QUAD_MASK` into `values[dst]`.
+    QuadMask { dst: u8 },
+    /// Write `USER_MEMORY_BASE` into `values[dst]`.
+    MemoryBase { dst: u8 },
+    /// Fallback for rare/unpaired user-data entries.
+    Generic(shaders::emit::UserData),
+}
+
+fn compile_user_ops(raw: &[shaders::emit::UserData]) -> (Box<[UserOp]>, bool) {
+    use shaders::RootType;
+    use shaders::emit::{
+        USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_AT,
+        USER_VIEW_BIAS, USER_VIEW_HOST_SLOT, USER_VIEW_SLOT, sites,
+    };
+    let is_listed = |k: u32| k == USER_VIEW_SLOT || k == USER_VIEW_HOST_SLOT || k == USER_VIEW_AT;
+    let is_zero_other = |k: u32| {
+        k == USER_GROUP_BASE || k.wrapping_sub(sites::USER_RTAS) < u32::from(sites::RTAS_VIEWS)
+    };
+    let mut ops = Vec::with_capacity(raw.len());
+    let mut needs_placements = false;
+    let mut written_mask = 0u64;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let u = raw[i];
+        let dst = u.index as u8;
+        match u.root {
+            RootType::Constants => {
+                let mut len = 1u8;
+                while i + usize::from(len) < raw.len() && len < u8::MAX {
+                    let next = raw[i + usize::from(len)];
+                    if next.root == RootType::Constants
+                        && next.slot == u.slot
+                        && next.dword == u.dword.wrapping_add(u32::from(len))
+                        && next.index == u.index + u32::from(len)
+                    {
+                        len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                for k in 0..len {
+                    let idx = dst.wrapping_add(k);
+                    if idx < 64 {
+                        written_mask |= 1u64 << idx;
+                    }
+                }
+                ops.push(UserOp::ConstantRun { slot: u.slot, src: u.dword, dst, len });
+                i += usize::from(len);
+                continue;
+            }
+            RootType::Table => {
+                needs_placements = true;
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::TableOffset { slot: u.slot, dst });
+            }
+            RootType::Other(USER_VIEW_BIAS) => {
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::ViewBias { slot: u.slot, dst });
+            }
+            RootType::Other(USER_QUAD_MASK) => {
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::QuadMask { dst });
+            }
+            RootType::Other(USER_MEMORY_BASE) => {
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::MemoryBase { dst });
+            }
+            RootType::Other(k) if is_zero_other(k) => {
+                // `values` is zero-initialized; skip if this dst has not been written yet.
+                if dst < 64 && (written_mask & (1u64 << dst)) != 0 {
+                    ops.push(UserOp::Generic(u));
+                }
+            }
+            RootType::Other(k) if is_listed(k) => {
+                needs_placements = true;
+                let entry = u.dword / 8;
+                if i + 1 < raw.len()
+                    && let RootType::Other(k2) = raw[i + 1].root
+                    && is_listed(k2)
+                    && raw[i + 1].slot == u.slot
+                    && raw[i + 1].dword / 8 == entry
+                    && raw[i + 1].index != u.index
+                {
+                    let dst_b = raw[i + 1].index as u8;
+                    if dst < 64 {
+                        written_mask |= 1u64 << dst;
+                    }
+                    if dst_b < 64 {
+                        written_mask |= 1u64 << dst_b;
+                    }
+                    ops.push(UserOp::ListedPair {
+                        slot: u.slot,
+                        entry,
+                        dst_a: dst,
+                        kind_a: k,
+                        dst_b,
+                        kind_b: k2,
+                    });
+                    i += 2;
+                    continue;
+                }
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::ListedWord { slot: u.slot, entry, dst, kind: k });
+            }
+            RootType::Other(USER_VIEW_ADDRESS) => {
+                if i + 1 < raw.len()
+                    && raw[i + 1].root == RootType::Other(USER_VIEW_ADDRESS + 1)
+                    && raw[i + 1].slot == u.slot
+                    && raw[i + 1].dword == u.dword
+                    && raw[i + 1].index != u.index
+                {
+                    let dst_hi = raw[i + 1].index as u8;
+                    if dst < 64 {
+                        written_mask |= 1u64 << dst;
+                    }
+                    if dst_hi < 64 {
+                        written_mask |= 1u64 << dst_hi;
+                    }
+                    ops.push(UserOp::ViewAddressPair {
+                        slot: u.slot,
+                        dword: u.dword,
+                        dst_lo: dst,
+                        dst_hi,
+                    });
+                    i += 2;
+                    continue;
+                }
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::Generic(u));
+            }
+            _ => {
+                if dst < 64 {
+                    written_mask |= 1u64 << dst;
+                }
+                ops.push(UserOp::Generic(u));
+            }
+        }
+        i += 1;
+    }
+    (ops.into_boxed_slice(), needs_placements)
 }
 
 /// One table of a [`Plan`].
@@ -457,6 +644,9 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// True when the table has no root-indexed picks or half-view twins, so an
+    /// unchanged standing `Built` with `owed == 0` can be placed directly.
+    pub(crate) simple_stand: bool,
 }
 
 impl Plan {
@@ -506,12 +696,14 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let indexed: Vec<_> = host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect();
+                let simple_stand = indexed.is_empty() && half_dwords.is_empty() && halves.is_empty();
                 TablePlan {
                     slot,
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed,
                     halves,
                     half_dwords,
                     slot_bits: {
@@ -526,9 +718,11 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, shaders::emit::EVERY_ENTRY)),
+                    simple_stand,
                 }
             })
             .collect();
+        let (user_ops, needs_placements) = compile_user_ops(&host.user_data);
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -541,7 +735,8 @@ impl Plan {
             stores: t.stores,
             stores_by_address: t.stores_by_address,
             has_half_views: !host.half_views.is_empty(),
-            user_data: host.user_data.clone().into_boxed_slice(),
+            user_ops,
+            needs_placements,
         }
     }
 
@@ -771,6 +966,7 @@ impl HostPipeline {
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
+                root_srv_ops: Box::new([]),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| shaders::emit::sites::is_rtas_slot(s))
                     && hash_u64.is_some_and(shaders::emit::sites::listed),
@@ -856,6 +1052,29 @@ impl HostPipeline {
                     });
                 }
             }
+            stage.root_srv_ops = stage
+                .root_srvs
+                .iter()
+                .filter_map(|&(slot, param)| {
+                    if slot < shaders::emit::SLOT_CONSTANT_VIEWS {
+                        Some(RootSrvOp::Ordinary { slot, param, biased: stage.plan.biased(slot) })
+                    } else {
+                        match slot {
+                            shaders::emit::SLOT_MEMORY => Some(RootSrvOp::Memory { param }),
+                            shaders::emit::SLOT_TABLES => Some(RootSrvOp::Tables { param }),
+                            shaders::emit::SLOT_STRIDES => Some(RootSrvOp::Strides { param }),
+                            shaders::emit::SLOT_SHIFTS => Some(RootSrvOp::Shifts { param }),
+                            s if shaders::emit::sites::is_rtas_slot(s) => {
+                                Some(RootSrvOp::Rtas { k: u32::from(s - shaders::emit::sites::SLOT_RTAS), param })
+                            }
+                            s => s
+                                .checked_sub(shaders::emit::SLOT_CONSTANT_VIEWS)
+                                .and_then(|k| stage.plan.constant_views.get(usize::from(k)))
+                                .map(|&(table, dword, end)| RootSrvOp::ConstantView { table, dword, end, param }),
+                        }
+                    }
+                })
+                .collect();
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -1705,5 +1924,47 @@ mod stage_tests {
         assert_eq!(visibilities(&[vs.clone(), gs.clone()], false), Ok(vec![v, g]));
         assert!(visibilities(&[vs, gs.clone(), ps.clone()], true).is_err(), "rectangles");
         assert!(visibilities(&[ms, gs, ps], false).is_err(), "a mesh shader");
+    }
+
+    #[test]
+    fn compile_user_ops_coalesces_constants_pairs_listed_and_addresses_and_preserves_overlaps() {
+        use shaders::RootType;
+        use shaders::emit::{
+            USER_GROUP_BASE, USER_VIEW_ADDRESS, USER_VIEW_AT, USER_VIEW_HOST_SLOT, UserData,
+        };
+        let raw = [
+            // 3 consecutive constants from slot 2, dword 4 -> dst 0..3
+            UserData { index: 0, slot: 2, root: RootType::Constants, dword: 4 },
+            UserData { index: 1, slot: 2, root: RootType::Constants, dword: 5 },
+            UserData { index: 2, slot: 2, root: RootType::Constants, dword: 6 },
+            // Paired HOST_SLOT + AT for same (slot 3, entry 2) -> dst 3, 4
+            UserData { index: 3, slot: 3, root: RootType::Other(USER_VIEW_HOST_SLOT), dword: 16 },
+            UserData { index: 4, slot: 3, root: RootType::Other(USER_VIEW_AT), dword: 16 },
+            // Paired lo + hi USER_VIEW_ADDRESS for (slot 5, dword 8) -> dst 5, 6
+            UserData { index: 5, slot: 5, root: RootType::Other(USER_VIEW_ADDRESS), dword: 8 },
+            UserData { index: 6, slot: 5, root: RootType::Other(USER_VIEW_ADDRESS + 1), dword: 8 },
+            // Known zero on unwritten dst 7 -> elided
+            UserData { index: 7, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
+            // Known zero overwriting previously written dst 1 -> preserved as Generic
+            UserData { index: 1, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
+        ];
+        let (ops, needs_placements) = compile_user_ops(&raw);
+        assert!(needs_placements);
+        assert_eq!(
+            &*ops,
+            &[
+                UserOp::ConstantRun { slot: 2, src: 4, dst: 0, len: 3 },
+                UserOp::ListedPair {
+                    slot: 3,
+                    entry: 2,
+                    dst_a: 3,
+                    kind_a: USER_VIEW_HOST_SLOT,
+                    dst_b: 4,
+                    kind_b: USER_VIEW_AT,
+                },
+                UserOp::ViewAddressPair { slot: 5, dword: 8, dst_lo: 5, dst_hi: 6 },
+                UserOp::Generic(UserData { index: 1, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 }),
+            ]
+        );
     }
 }

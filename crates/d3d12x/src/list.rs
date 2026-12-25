@@ -119,6 +119,9 @@ struct List {
     // and the idle pools. Moving a queue entry only moves their handles.
     host: Option<Box<crate::host::HostList>>,
     state: Box<crate::draw::State>,
+    /// The last build call the builder thread records into `host` (`crate::rt::built_up_to`), 0
+    /// for none: waited for before anything else is done with the host list ([`List::host`]).
+    builds: std::cell::Cell<u64>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -153,6 +156,29 @@ impl OpenEvents {
     }
 }
 
+impl List {
+    /// The host list, with every build call of the title's recorded.
+    #[inline]
+    fn host(&self) -> Option<&crate::host::HostList> {
+        self.built();
+        self.host.as_deref()
+    }
+
+    #[inline]
+    fn built(&self) {
+        if self.builds.get() != 0 {
+            crate::rt::built_up_to(self.builds.take());
+        }
+    }
+}
+
+impl Drop for List {
+    /// (a list let go while it records)
+    fn drop(&mut self) {
+        self.built();
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -171,6 +197,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     }
     // SAFETY: the title passes one of our lists, exclusively recorded on one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.built();
     let Some(host) = list.host.as_deref() else { return };
     f(host, &mut list.state);
 }
@@ -199,7 +226,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_deref() }
+    unsafe { (*this.cast::<List>()).host() }
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -223,6 +250,24 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    let list = ours(this)?;
+    list.built();
+    Some(f(list.host.as_deref()?, &mut list.state))
+}
+
+/// [`with_recording`] for a build call, which records no command itself: `f` hands them to the
+/// builder thread, behind those of the build calls before it, and returns their number there.
+pub(crate) fn with_builds(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> u64) -> Option<()> {
+    let list = ours(this)?;
+    let call = f(list.host.as_deref()?, &mut list.state);
+    if call != 0 {
+        list.builds.set(call);
+    }
+    Some(())
+}
+
+/// The title's list `this`, if it is one of ours.
+fn ours<'a>(this: This) -> Option<&'a mut List> {
     if this.is_null() {
         return None;
     }
@@ -233,9 +278,7 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     // SAFETY: one of our lists, by its table, exclusively recorded on this thread.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let host = list.host.as_deref()?;
-    Some(f(host, &mut list.state))
+    Some(unsafe { &mut *this.cast_mut().cast::<List>() })
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -454,6 +497,7 @@ fn cut_with(
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.built();
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -562,6 +606,7 @@ fn end_at_write_with(
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.built();
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -846,6 +891,7 @@ fn new_list(
             state.set_pipeline(pipeline);
             state
         },
+        builds: Default::default(),
         earlier: Vec::new(),
         gate: Vec::new(),
         taken: std::sync::atomic::AtomicBool::new(false),
@@ -884,6 +930,7 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     // SAFETY: the title passes one of our lists, exclusively recorded on this thread.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.built();
     if let Some(host) = list.host.as_deref() {
         list.state.flush_deferred_touches(host);
         host.close();
@@ -900,6 +947,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists, and neither records
     // into it nor submits it during its reset.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.built();
     list.uploads.clear();
     list.earlier.clear();
     list.gate.clear();
@@ -2040,22 +2088,18 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        super::count_draw();
         super::with_state(this, |host, state| state.draw(host, vertices, instances, first, first_instance));
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::count_dispatch();
         super::with_state(this, |host, state| state.dispatch(host, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        super::count_dispatch();
         super::with_state(this, |host, state| state.dispatch(host, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2072,7 +2116,6 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        super::count_draw();
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2088,15 +2131,8 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        super::count_draw();
         super::with_state(this, |host, state| state.draw_indexed(host, indices, instances, first, base, first_instance));
     }
-}
-
-fn count_draw() {
-    // Only the debug report of attempted commands reads these counters.
-    // Leave the native-frame and optional card timing measurements alone.
-    if false { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2117,7 +2153,6 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    count_draw();
     let Some(layout) = crate::signature::signature(signature) else {
         return;
     };
@@ -2140,7 +2175,6 @@ extern "system" fn execute_indirect(
         if ran {
             return;
         }
-    } else {
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -2163,18 +2197,6 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
-    if false { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-}
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Draws (any kind, mesh and indirect included) and compute dispatches
-/// recorded since the last call.
-pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
-}
 
 /// A GPU wait for a memory value: the list's commands after it run when
 /// the value at `address` compares as asked with `reference`. Only
@@ -2407,6 +2429,7 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     }
     // SAFETY: `this` is non-null and points to one of our live `List`s, exclusively recorded on this thread.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.built();
     let Some(host) = list.host.as_ref() else {
         return;
     };
@@ -2644,7 +2667,8 @@ mod pix_table_tests {
             uploads: Default::default(),
             host: Some(host.into()),
             state: Default::default(),
-            earlier: Vec::new(),
+            builds: Default::default(),
+        earlier: Vec::new(),
             gate: Vec::new(),
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),

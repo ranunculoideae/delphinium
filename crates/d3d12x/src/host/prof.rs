@@ -1,6 +1,7 @@
 //! Lightweight opt-in submission/wait profiler (`DELPHINIUM_PROFILE=1`): prints a
-//! per-phase ms/frame and GPU-wait breakdown alongside each 5-second frame line
-//! with near-zero overhead when off.
+//! per-phase ms/frame and GPU-wait breakdown alongside each 5-second frame line.
+//! Only in builds with the `profile` feature: in others [`on`] is false as
+//! compiled, and nothing of it is left.
 //! `DELPHINIUM_PROFILE=timings` retains GPU timestamps and omits per-draw
 //! pipeline statistics queries, which can distort timings under vkd3d.
 
@@ -70,6 +71,9 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
 
 #[inline]
 fn mode() -> Mode {
+    if !cfg!(feature = "profile") {
+        return Mode::Off;
+    }
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| parse_mode(std::env::var_os("DELPHINIUM_PROFILE").as_deref()))
 }

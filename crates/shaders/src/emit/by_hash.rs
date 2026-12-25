@@ -864,12 +864,13 @@ pub(super) fn lowering(h: u64) -> Lowering {
             _ => &[],
         },
         mirror_frame: matches!(h, 0xc471b8f4967d296a | 0xe87d225c40a2134f) && !super::lower::under_wine(),
-        particle_roots: false,
+        // The tree velocity shader packs a tangent frame: refine its roots only.
+        particle_roots: h == 0xaff8936db59182b7 && !super::lower::under_wine(),
         // In these mirror transforms a split product can cancel a
         // direction before normalization or perturb the projected
         // position on native D3D. The two VFX skin shaders can
         // also reverse a direction when only the roots are refined.
-        skin_roots: h == 0xaff8936db59182b7 || (!super::lower::under_wine() && matches!(h,
+        skin_roots: (!super::lower::under_wine() && matches!(h,
             0xad3ebf5a32697b31 | 0xb96ce7d1e01afdc3 | 0xc0d2ab7d937f4004 | 0xd7b729bd3b94ac74
             | 0xb3df887001d925d3 | 0xd317da6658992597 | 0xd5036e9e92676385
             | 0xd6fd58f70eb75962 | 0xeaf415e139719207 | 0xfb744e6bf8eca8bf
@@ -1621,7 +1622,8 @@ mod tests {
     #[test]
     fn skin_roots_leave_angle_and_deformation_operations_alone() {
         let tree = lowering(0xaff8936db59182b7);
-        assert!(tree.skin_roots);
+        assert!(!tree.skin_roots);
+        assert_eq!(tree.particle_roots, !super::super::lower::under_wine());
         assert!(!tree.bvh_angles && tree.skin_frame.is_none());
         assert!(!lowering(0xaff8936db59182b6).skin_roots);
         for h in [

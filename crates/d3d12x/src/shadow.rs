@@ -1696,9 +1696,8 @@ impl Shadow {
     }
 
     /// Holding the copy and noting any open object lock covers all of its views.
-    /// The diagnostic region counters additionally need ranges for unbacked GPU memory.
     pub(crate) fn heap_hold(&self) -> bool {
-        self.owned && (!false || self.uploaded.is_some() || self.fed)
+        self.owned
     }
 
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
@@ -1906,12 +1905,6 @@ impl Shadow {
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
-    }
-
-    /// Whether the copy's bytes can be had in a buffer on another element
-    /// grid ([`Shadow::on_element`]): the fed heap.
-    pub(crate) fn has_grids(&self) -> bool {
-        self.lines.is_some()
     }
 
     /// A host buffer showing the copy's bytes in which title address
@@ -3864,7 +3857,7 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// ([`Kept`]): from the start of the first buffer at or below `address`, or
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), &Entry, u64, u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
@@ -3874,7 +3867,7 @@ fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), 
                 .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
                 .next()
                 .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, e, from.max(passed), until));
         }
         passed = passed.max(e.end);
     }
@@ -4013,10 +4006,9 @@ fn lookup_span(address: u64, len: u64, end: u64) -> Option<(Arc<Shadow>, u64, u6
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, entry, from, until)) = holding_span(&map, address, end) else {
                 return missed(map, address, end, len).map(|s| (s, address, address.saturating_add(1), end));
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
                 match &entry.object {
                     // A buffer object in its class: its copy as made. Valid
@@ -4720,8 +4712,8 @@ mod grid_start_tests {
         ];
         for (addr, len) in probes {
             let end = addr + len;
-            let (key, from, until) = holding_span(&map, addr, end).expect("must hold");
-            let entry_end = map[&key].end;
+            let (key, entry, from, until) = holding_span(&map, addr, end).expect("must hold");
+            let entry_end = entry.end;
             assert!(from <= addr && addr < until && end <= entry_end);
             // Sample striding offsets across [from, until) capped to entry_end.
             let hi = until.min(entry_end);
@@ -4782,7 +4774,7 @@ mod grid_start_tests {
                                 sum = sum.wrapping_add(slots[idx].2);
                             } else {
                                 let g = shared.read().unwrap();
-                                let (key, _, _) = holding_span(&g, addr, addr + len).unwrap();
+                                let (key, _, _, _) = holding_span(&g, addr, addr + len).unwrap();
                                 slots[idx] = (addr, len, key.0);
                                 sum = sum.wrapping_add(key.0);
                             }
@@ -4821,8 +4813,8 @@ mod grid_start_tests {
                                 sum = sum.wrapping_add(key0);
                             } else {
                                 let g = shared.read().unwrap();
-                                let (key, from, until) = holding_span(&g, addr, end).unwrap();
-                                let cend = g[&key].end;
+                                let (key, entry, from, until) = holding_span(&g, addr, end).unwrap();
+                                let cend = entry.end;
                                 let idx = if len_s < 8 { let i = len_s; len_s += 1; i } else { let i = next; next = (i + 1) & 7; i };
                                 spans[idx] = (from, until, cend, key.0);
                                 sum = sum.wrapping_add(key.0);

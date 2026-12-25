@@ -1054,17 +1054,7 @@ pub(crate) fn record_scatter(
                     list.SetComputeRootShaderResourceView(3, address + at + u64::from(shape[2]) * 12);
                     list.Dispatch(groups, 1, 1);
                 }
-                // Scope the UAV barrier to `heap` (only resource written by this pass)
-                // rather than a NULL global all-UAV L2 flush.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                            pResource: std::mem::transmute_copy(heap),
-                        }),
-                    },
-                }]);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
             }
             cut.arena.is_none().then_some(cut.buffer)
         })();

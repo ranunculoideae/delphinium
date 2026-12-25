@@ -5,7 +5,8 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `DELPHINIUM_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! plays a script of presses on host slot 0 (`script`); pads can also come
+//! from a remote desktop host over loopback UDP (`remote`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -31,6 +32,7 @@ mod haptics;
 mod taps;
 mod playstation;
 mod ps5_trigger;
+mod remote;
 mod script;
 mod sdl;
 #[cfg(any(windows, test))]
@@ -1139,7 +1141,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(remote::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

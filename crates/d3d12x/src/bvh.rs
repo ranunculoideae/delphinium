@@ -49,18 +49,27 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
 /// The end is taken from the block records (all of them read); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
-/// piece's address.
+/// piece's address, once ([`crate::pieces::packed`]).
 pub(crate) fn packed_indices(ib: u64) -> u64 {
+    let piece = crate::pieces::packed(ib);
+    if let Some((_, Some(len))) = piece {
+        return len;
+    }
+    let at = ib;
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let mut records = vec![0u8; (blocks * 16) as usize];
     if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
+        let len = packed_indices_len(d0, d1, &records);
+        if let Some((of, _)) = piece {
+            crate::pieces::keep_packed(at, of, len);
+        }
+        len
     } else {
         // The records could not be read: the furthest placement falls back
         // to the format's maximum.
@@ -186,40 +195,75 @@ static ARENA: AtomicUsize = AtomicUsize::new(0);
 /// two qwords), in the image (0: not known for this build).
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
+/// Cached immutable vtable entries `(vtable, size_fn_0x48, owns_fn_0xc0)` for
+/// the title's BVH arena. The arena pointer itself is always read live from
+/// `ARENA` (a mapped global in the title image) so device teardown (`arena == 0`)
+/// and arena re-creation are always observed immediately.
+static ARENA_VTABLE_CACHE: std::sync::Mutex<Option<(u64, u64, u64)>> = std::sync::Mutex::new(None);
+
 /// The addresses of the title's `g_mem_bvh_arena_q` and `g_mem_bvh_alloc_fail_count_q`.
 pub fn arena_at(global: usize, failures: Option<usize>) {
     ARENA.store(global, Ordering::Release);
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
+    *ARENA_VTABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    let global = ARENA.load(Ordering::Acquire) as u64;
-    let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
-    Some((arena, entry))
+/// The title's structure arena: the object and its class's size and owns entries (its vtable's
+/// +0x48 and +0xC0). Each takes a lock of the title's: call them with no lock of the layer held.
+#[derive(Clone, Copy)]
+pub(crate) struct Arena {
+    at: u64,
+    size: u64,
+    owns: u64,
 }
 
-/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
-/// for an address it did not hand out or without an arena. By the allocator's own size entry
-/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
-/// lock of the layer held.
-pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
-    // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
+/// The arena; `None` without one (not known for this build, none made yet, or after the
+/// device's end). Looked up once for a call's structures.
+pub(crate) fn arena() -> Option<Arena> {
+    let global = ARENA.load(Ordering::Acquire);
+    if global == 0 {
+        return None;
+    }
+    // SAFETY: `global` is registered by `arena_at` as an aligned qword global
+    // in the mapped retail title image's `.data` section, which remains mapped
+    // for the lifetime of the process.
+    let at = unsafe { (*(global as *const std::sync::atomic::AtomicU64)).load(Ordering::Acquire) };
+    if at == 0 {
+        return None;
+    }
+    let vtable = read::<u64>(at).filter(|&v| v != 0)?;
+    let mut cache = ARENA_VTABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, size, owns) = match *cache {
+        Some(kept) if kept.0 == vtable => kept,
+        _ => {
+            let entry = |slot| read::<u64>(vtable + slot).unwrap_or(0);
+            *cache.insert((vtable, entry(0x48), entry(0xC0)))
+        }
+    };
+    Some(Arena { at, size, owns })
 }
 
-/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
-/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
-/// [`handed_out`].
-pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
-    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+impl Arena {
+    /// The size of the range the arena handed out at `at` (on its 256 bytes), 0 for an address
+    /// it did not hand out.
+    pub(crate) fn handed_out(self, at: u64) -> u64 {
+        if self.size == 0 {
+            return 0;
+        }
+        // SAFETY: the title's allocator's size entry, called as the title calls it.
+        let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(self.size as usize) };
+        size(self.at, at)
+    }
+
+    /// Whether `at` lies in the arena's block (what `xmem_free_bvh` asks).
+    pub(crate) fn owns(self, at: u64) -> bool {
+        if self.owns == 0 {
+            return false;
+        }
+        // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
+        let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(self.owns as usize) };
+        owns(self.at, at) != 0
+    }
 }
 
 

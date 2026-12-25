@@ -1158,9 +1158,17 @@ const STRIPE_WAITING: u64 = 1 << 16;
 const WRITERS: u64 = STRIPE_WAITING - 1;
 const STRIPE_DONE: u64 = 2 * STRIPE_WAITING;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// Coarse stripe shift: group 8 consecutive 32-byte descriptor slots (256 B) per
+/// stripe so table walks touch 8x fewer stripe cache lines.
+#[inline(always)]
+fn stripe_shift() -> u32 {
+    8
+}
+
+/// The stripe of the record at `handle`: by its 32-byte slot (or 8-slot group).
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[(handle >> stripe_shift()) as usize % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).

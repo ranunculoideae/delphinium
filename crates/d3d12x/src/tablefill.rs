@@ -71,21 +71,19 @@ thread_local! {
 /// The transient fill reads the shader resource views' words by the count
 /// at +11 and the unordered access views' by +13; the persistent tables'
 /// writer adds +10 and +12 to those runs. A transient layout with either
-/// set would be read in the wrong words by the title's own fill: counted,
-/// and the first said.
+/// set would be read in the wrong words by the title's own fill: the first is
+/// said.
 pub fn filled(table: u64, layout: u64) {
-    add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
         if a | b != 0 {
-            add(N::OddLayouts, 1);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
                     layout = format_args!("{layout:#x}"),
                     "descriptor tables: a transient table's layout has bytes +10 or +12 set, which its fill does not read \
-                     (said once; counted)"
+                     (said once)"
                 )
             });
         }
@@ -277,110 +275,3 @@ pub(crate) fn written(dst: u64, len: u64) {
         }
     }
 }
-
-/// What is counted of tables' lists, since the start.
-#[derive(Clone, Copy)]
-#[repr(usize)]
-pub(crate) enum N {
-    /// Fills noted ([`filled`]).
-    Fills,
-    /// Lists built, of transient and of persistent tables, and the entries
-    /// in them.
-    BuiltTransient,
-    BuiltPersistent,
-    Entries,
-    /// Of those entries, the ones named by their bytes' place in the heap
-    /// view (`crate::draw`'s `bytes_word`); and the views made of such
-    /// bytes at a bind, for a stage whose program takes the entry's word as
-    /// a slot alone, and those of them for a program that takes every entry
-    /// of the table so (a replacement shader, a table reached at a place
-    /// the code computes).
-    Bytes,
-    ByteViews,
-    ByteViewsEvery,
-    /// Binds that found their table's list standing with nothing owed by
-    /// the entries their stage reads, and of them those with no entry of
-    /// the list owed (no entry read).
-    Found,
-    Skipped,
-    /// Binds that made entries their stage reads readable, and those
-    /// entries.
-    Worked,
-    WorkedEntries,
-    /// Standing lists whose entries were taken again (a record's staged
-    /// slot may have moved), whose entries' work became owed again (the
-    /// host list's bits of buffer views or of texture views emptied), and
-    /// whose entries of buffer objects' copies' work did (a write lock on
-    /// an object opened).
-    Retaken,
-    Emptied,
-    Opened,
-    /// Lists copied forward into the scratch chunk a bind reads.
-    Copied,
-    /// Root arguments at a bind (`crate::draw`'s `Sent`): tables, views and
-    /// blocks of constants sent to the host list, and those not sent as the
-    /// list had them.
-    RootTables,
-    RootTablesSame,
-    RootViews,
-    RootViewsSame,
-    RootConstants,
-    RootConstantsSame,
-    /// Draws and dispatches dropped for a table nothing described.
-    Dropped,
-    /// Fills whose layout has +10 or +12 set.
-    OddLayouts,
-}
-
-const COUNTS: usize = N::OddLayouts as usize + 1;
-
-static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-
-/// A thread's counts not yet in [`TOTAL`], and how many were added since
-/// they last went there.
-struct Local {
-    counts: [Cell<u64>; COUNTS],
-    adds: Cell<u32>,
-}
-
-thread_local! {
-    static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
-}
-
-/// A thread's counts go to the total after this many additions.
-const TOGETHER: u32 = 256;
-
-/// Counts `by` of `n`. The recording threads count at every bind of every
-/// table, so each counts for itself and adds to the total [`TOGETHER`] at a
-/// time (a report is short of what its threads still hold: under that many
-/// additions each); and only where a report is printed (a diagnostics
-/// build, or with the card's time). What is rare and says a premise is
-/// wrong is counted at once, always.
-pub(crate) fn add(n: N, by: u64) {
-    if matches!(n, N::Dropped | N::OddLayouts) {
-        TOTAL[n as usize].fetch_add(by, Relaxed);
-        return;
-    }
-    if !false {
-        return;
-    }
-    LOCAL.with(|l| {
-        let c = &l.counts[n as usize];
-        c.set(c.get() + by);
-        l.adds.set(l.adds.get() + 1);
-        if l.adds.get() == TOGETHER {
-            l.adds.set(0);
-            for (total, mine) in TOTAL.iter().zip(&l.counts) {
-                match mine.replace(0) {
-                    0 => {}
-                    v => {
-                        total.fetch_add(v, Relaxed);
-                    }
-                }
-            }
-        }
-    });
-}
-
-
-

@@ -375,38 +375,11 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
-    /// Per-block: true if any UAV store/atomic in a predecessor (or loop back-edge) can reach the entry of block `b`.
-    uav_write_reaches: Vec<bool>,
 }
 
 fn is_uav_write(i: &crate::ir::Inst) -> bool {
-    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+    matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. })
         && (i.name().contains("store") || i.name().contains("atomic"))
-}
-
-fn uav_write_reaches_blocks(p: &Program) -> Vec<bool> {
-    let n = p.blocks.len();
-    let mut reaches = vec![false; n];
-    let mut stack = Vec::new();
-    for block in &p.blocks {
-        if block.insts.iter().any(is_uav_write) {
-            for succ in block.exit.successors() {
-                if !reaches[succ] {
-                    reaches[succ] = true;
-                    stack.push(succ);
-                }
-            }
-        }
-    }
-    while let Some(b) = stack.pop() {
-        for succ in p.blocks[b].exit.successors() {
-            if !reaches[succ] {
-                reaches[succ] = true;
-                stack.push(succ);
-            }
-        }
-    }
-    reaches
 }
 
 impl<'a> Fixed<'a> {
@@ -470,7 +443,6 @@ impl<'a> Fixed<'a> {
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(is_uav_write),
-            uav_write_reaches: uav_write_reaches_blocks(p),
         }
     }
 
@@ -684,9 +656,8 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too when a UAV write can reach them.
+    /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
-    uav_write_reaches: &'a [bool],
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3674,7 +3645,6 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
-            uav_write_reaches: &fixed.uav_write_reaches,
             src0: None,
             console_lanes,
             split_lds,
@@ -9243,19 +9213,16 @@ impl<'a> Lower<'a> {
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
-        let (lp, do_cas, exit) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(pre, Term::Br(lp));
         let i32t = self.s.t.i32;
         let old = self.s.m.phi(lp, i32t);
         self.cur = lp;
         let new = self.lds_float_pick(old, data, max);
-        // Skip the atomic RMW when this lane's value does not change the extremum.
-        let same = self.s.m.cmp(lp, pred::EQ, new, old);
-        self.s.m.terminate(lp, Term::CondBr(same, exit, do_cas));
-        let prev = self.s.m.cmpxchg(do_cas, p, old, new);
-        let done = self.s.m.cmp(do_cas, pred::EQ, prev, old);
-        self.s.m.set_phi(old, vec![(init, pre), (prev, do_cas)]);
-        self.s.m.terminate(do_cas, Term::CondBr(done, exit, lp));
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
         self.cur = exit;
         old
     }
@@ -9416,13 +9383,9 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence only when a UAV store/atomic can reach this barrier
-                // (omitting the global L2 flush on LDS-only reduction barriers
-                // that precede final UAV output writes).
-                let needs_uav_fence = self.writes_uavs
-                    && (self.uav_write_reaches[b]
-                        || self.x.p.blocks[b].insts[..i].iter().any(is_uav_write));
-                let mode = if needs_uav_fence { 1 | 2 | 8 } else { 1 | 8 };
+                // fence when the program writes UAVs (covers both RAW and WAR
+                // hazards across the barrier).
+                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -10772,7 +10735,10 @@ impl<'a> Lower<'a> {
                         row0
                     } else {
                         let d = self.s.m.i32(row_delta);
-                        self.s.m.bin(c, Bin::Add, row0, d)
+                        let sum = self.s.m.bin(c, Bin::Add, row0, d);
+                        // Preserve 32-bit byte-address wraparound (`(addr + 4*k) >> 4`).
+                        let mask = self.s.m.i32(0x0FFF_FFFF);
+                        self.s.m.bin(c, Bin::And, sum, mask)
                     };
                     self.s.op(
                         c,
@@ -19908,12 +19874,11 @@ mod native_alu_gpu_tests {
     }
 
     #[test]
-    fn uav_write_reaches_blocks_only_after_uav_store_or_loop_backedge() {
-        use crate::emit::lower::uav_write_reaches_blocks;
+    fn is_uav_write_recognizes_mubuf_and_flat_stores() {
         use crate::gfx10::{Encoding, Instruction, Words};
-        use crate::ir::{Block, Exit, Inst, Program};
+        use crate::ir::Inst;
         // Real MUBUF buffer_store_dword instruction (opcode 24).
-        let store_inst = || {
+        let buf_store = {
             let machine = Instruction {
                 offset: 0,
                 encoding: Encoding::Mubuf,
@@ -19923,32 +19888,20 @@ mod native_alu_gpu_tests {
             let fields = machine.fields(false);
             Inst { machine, fields, reads: Vec::new(), writes: Vec::new() }
         };
-        // Straight line: B0 (no store) -> B1 (no store) -> B2 (buffer_store) -> B3 (no store)
-        let straight = Program {
-            blocks: vec![
-                Block { offset: 0, phis: vec![], insts: vec![], exit: Exit::Jump(1), preds: vec![] },
-                Block { offset: 4, phis: vec![], insts: vec![], exit: Exit::Jump(2), preds: vec![0] },
-                Block { offset: 8, phis: vec![], insts: vec![store_inst()], exit: Exit::Jump(3), preds: vec![1] },
-                Block { offset: 12, phis: vec![], insts: vec![], exit: Exit::End, preds: vec![2] },
-            ],
-            wave64: false,
-            vgprs: 8,
-            inputs: vec![],
-        };
-        assert_eq!(uav_write_reaches_blocks(&straight), vec![false, false, false, true]);
+        assert!(crate::emit::lower::is_uav_write(&buf_store));
 
-        // Loop: B0 -> B1 (barrier) -> B2 (buffer_store) -> B1 (back-edge)
-        let looped = Program {
-            blocks: vec![
-                Block { offset: 0, phis: vec![], insts: vec![], exit: Exit::Jump(1), preds: vec![] },
-                Block { offset: 4, phis: vec![], insts: vec![], exit: Exit::Jump(2), preds: vec![0, 2] },
-                Block { offset: 8, phis: vec![], insts: vec![store_inst()], exit: Exit::Jump(1), preds: vec![1] },
-            ],
-            wave64: false,
-            vgprs: 8,
-            inputs: vec![],
+        // FLAT global_store_dword (seg=2, opcode=28) must also count as a UAV write.
+        let flat_store = {
+            let machine = Instruction {
+                offset: 0,
+                encoding: Encoding::Flat,
+                opcode: 28,
+                words: Words::from_slice(&[0xDC70_8000, 0x0000_0000]),
+            };
+            let fields = machine.fields(false);
+            Inst { machine, fields, reads: Vec::new(), writes: Vec::new() }
         };
-        assert_eq!(uav_write_reaches_blocks(&looped), vec![false, true, true]);
+        assert!(crate::emit::lower::is_uav_write(&flat_store));
     }
 }
 

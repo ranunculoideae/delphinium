@@ -5647,7 +5647,7 @@ fn relay_worker() {
                     // SAFETY: the relay owns this event and waits on one fence at a time.
                     unsafe { host.copy_fence.SetEventOnCompletion(tail, event) }
                         .unwrap_or_else(|e| fail(format_args!("copy retirement fence failed ({e})")));
-                    wait_card(event, "copy retirement");
+                    wait_card(event);
                 }
                 host.relay_land(items, &mut fetch);
                 needs_sweep = true;
@@ -5662,7 +5662,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event);
                     })
                 };
                 if waited.is_err() {
@@ -6384,17 +6384,10 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // Scope UAV barriers to the specific readback destination buffers instead of a NULL global flush.
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owned.len());
-                for send in &owned {
-                    let raw = send.copy.buffer.as_raw();
-                    if !uav_barriers.iter().any(|b| b.Anonymous.UAV.pResource.as_ref().map(|r| r.as_raw()) == Some(raw)) {
-                        uav_barriers.push(uav_barrier_for(&send.copy.buffer));
-                    }
-                }
-                if !uav_barriers.is_empty() {
-                    list.ResourceBarrier(&uav_barriers);
-                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
                 memmap::d3d12::record_copies(&list, owned.iter().map(|send| {
                     (&send.copy.buffer, send.at, &send.upload, send.offset, send.len)
                 }));
@@ -7675,7 +7668,7 @@ impl Host {
                 graphics.Signal(fence, sent)?;
                 self.card_sent_on(crate::queues::GRAPHICS, fence, sent);
                 fence.SetEventOnCompletion(sent, event)?;
-                wait_card(event, "a mip level read back");
+                wait_card(event);
                 Ok(())
             })()
         };
@@ -7816,7 +7809,7 @@ impl Host {
                 drop(order);
                 self.card_sent_on(crate::queues::GRAPHICS, &fence, sent);
                 fence.SetEventOnCompletion(sent, event)?;
-                wait_card(event, "the relay's fetch");
+                wait_card(event);
                 Ok(after)
             })()
         };
@@ -9311,16 +9304,7 @@ impl Host {
             // SAFETY: `list` is open on `alloc_kind`; scratch chunks and shadows stay live until `this_submission` finishes.
             let recorded = unsafe {
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(card_fills.len());
-                for (_, _, shadow, _, _) in &card_fills {
-                    let raw = shadow.buffer.as_raw();
-                    if !uav_barriers.iter().any(|b| b.Anonymous.UAV.pResource.as_ref().map(|r| r.as_raw()) == Some(raw)) {
-                        uav_barriers.push(uav_barrier_for(&shadow.buffer));
-                    }
-                }
-                if !uav_barriers.is_empty() {
-                    list.ResourceBarrier(&uav_barriers);
-                }
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &card_fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -9542,6 +9526,7 @@ impl Host {
                     }
                 }
                 text.push_str(&crate::shadow::near(va));
+                text.push_str(&crate::sparse::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
                 if let Some(pool) = crate::rt::pool() {
                     text.push_str(&format!("; rt positions pool {pool:#x} (delta {:#x})", va.wrapping_sub(pool)));
@@ -9596,7 +9581,11 @@ impl Host {
                             if !ops.is_empty() {
                                 let exec_idx = history[..done as usize]
                                     .iter()
-                                    .filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT || **op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH)
+                                    .filter(|op| {
+                                        **op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT
+                                            || **op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH
+                                            || **op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH
+                                    })
                                     .count();
                                 let lo = exec_idx.saturating_sub(4);
                                 let hi = (exec_idx + 4).min(ops.len());
@@ -10352,7 +10341,7 @@ impl HostList {
     }
 
     /// Whether nothing recorded since the list was opened does any work:
-    /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
+    /// no draw or dispatch (the first notes its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or name a texture), no barrier
     /// of a texture, no bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
@@ -10361,6 +10350,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && self.pipelines.borrow().is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.heap_copies.is_none()
                 && deferred.held.is_empty()
@@ -10498,9 +10488,11 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to `shadow.buffer` before, first
-            // (scoped to `shadow.buffer` instead of a NULL global UAV flush).
-            self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
+            // What shaders of this list wrote to the copy before, first.
+            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -11156,6 +11148,7 @@ impl HostList {
             had_deferred: !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && self.pipelines.borrow().is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.heap_copies.is_none()
                 && deferred.held.is_empty()
@@ -11659,69 +11652,11 @@ fn say_flights(flights: &[&Flight], what: &str, error: bool) {
     }
 }
 
-/// Diagnostics: the flights the card has not finished, as the line holds
-/// them now, each with its lists' pipelines and host queue, and the first
-/// one's noted commands (each host queue runs its flights in order, so the
-/// card stands in that one or in the first of the other queue's). Said
-/// when a wait for the card does not end ([`wait_card`]).
-#[cfg(feature = "diagnostics")]
-fn unfinished_flights() {
-    let line = line();
-    let flights = flights_of(&line);
-    if flights.is_empty() {
-        tracing::warn!("unfinished: no flight in the line");
-        return;
-    }
-    say_flights(&flights, "unfinished", false);
-}
-
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
-    }
-}
-
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+/// Waits for `event`, which the card sets at a fence value.
+fn wait_card(event: HANDLE) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
-    }
+    // SAFETY: an event of ours.
+    unsafe { WaitForSingleObject(event, INFINITE) };
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
@@ -11765,7 +11700,7 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 && done == len }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -12639,7 +12574,9 @@ fn sign_extended_fault(va: u64) -> Option<u64> {
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), grouped by the surrounding barriers.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -12676,19 +12613,6 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
-            }),
-        },
-    }
-}
-
-pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }

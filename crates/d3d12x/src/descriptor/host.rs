@@ -968,7 +968,13 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given, _freed| {
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given, freed| {
+            // Overwrite every actually-freed slot with a null view while still
+            // holding `self.next`'s lock so no concurrent allocation can race
+            // and no stale index can ever read a freed resource's GPU VA.
+            for &index in freed {
+                self.make_null(index);
+            }
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1144,8 +1150,7 @@ impl HostHeap {
         // Lock-free fast path for buffer writes (CBV / buffer SRV / UAV / placed buffer)
         // into an already-deferred untracked slot of the same null kind: avoids
         // `made_locks` Mutex, `read_record`, and `view_at` decode.
-        if !false
-            && by == By::Write
+        if by == By::Write
             && !self.sampler
             && index < self.count
             && let Some(v) = view
@@ -1755,58 +1760,6 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
-/// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
-/// named as `crate::nullviews` names it). Told at each doubling of the
-/// distinct views of a kind.
-fn left_null(_why: u8, _unordered: bool, _address: u64, _len: u64, _element: u64, _first: u64) {
-}
-
-/// Why a buffer view's host slot reads nothing, as `crate::nullviews`
-/// counts it (its names there): no host copy of its memory; a typed view
-/// not on an element of its copy, the copy a buffer of its own; the same
-/// in the fed heap, with no buffer of those bytes on the
-/// element's grid (`crate::shadow::Shadow::on_element`); a typeless typed view of channels under
-/// 32 bits; no element; no element inside the copy; a raw view the host
-/// refuses; another view the host refuses (format, stride); unordered
-/// access to a copy shaders cannot write. Then two that are not made by
-/// [`make`]: a structured view made structured as its bytes do not start
-/// on 16 of its copy, which is not null but read through raw handles
-/// (`crate::nullviews::MISMATCH`); a root view not on 16 bytes whose
-/// program adds no bias to its offsets (`crate::draw`, root SRVs).
-pub(crate) mod buffer_null {
-    pub(crate) const NO_COPY: u8 = 10;
-    pub(crate) const OFF_ELEMENT: u8 = 11;
-    pub(crate) const OFF_ELEMENT_NO_ALIAS: u8 = 12;
-    pub(crate) const TYPELESS: u8 = 13;
-    pub(crate) const NO_ELEMENTS: u8 = 14;
-    pub(crate) const PAST_END: u8 = 15;
-    pub(crate) const RAW_REFUSED: u8 = 16;
-    pub(crate) const REFUSED: u8 = 17;
-    pub(crate) const NOT_WRITABLE: u8 = 18;
-}
-
-/// Diagnostics: why the buffer view being made reads nothing
-/// (`crate::nullviews`, one of [`buffer_null`]), counted for the path
-/// making it.
-fn null_buffer(_why: u8) {}
-
-/// Diagnostics: which refusal of [`buffer_view_ok`] a view met.
-fn refusal(format: DXGI_FORMAT, first: u64, count: u32, raw: bool, unit: u64, width: u64) -> u8 {
-    use buffer_null as w;
-    let f = format.0 as u32;
-    if count == 0 {
-        w::NO_ELEMENTS
-    } else if first.saturating_mul(unit.max(1)) >= width {
-        w::PAST_END
-    } else if raw {
-        w::RAW_REFUSED
-    } else if f != 0 && crate::resource::family(f) == f && crate::resource::family(f + 1) == f {
-        w::TYPELESS
-    } else {
-        w::REFUSED
-    }
-}
-
 /// The typed format a typed shader view of a typeless format is made in,
 /// for the typeless formats of 32-bit channels (R32G32B32A32, R32G32B32,
 /// R32G32, R32): its float one. The host takes no typeless typed view;
@@ -1863,10 +1816,9 @@ fn buffer_srv(
         (0, 0)
     };
     let Some(shadow) = crate::shadow::found(address, len) else {
-        null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = buffer_srv_on(&shadow, address, desc, at)?;
     let kept = Some(on_grid.unwrap_or_else(|| shadow.buffer.clone()));
     let resolved = resolve
         .then(|| resolve_buffer(shadow, address, len, read.0, read.1))
@@ -1933,19 +1885,16 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     }
 }
 
-/// [`buffer_srv`] on `shadow`, the copy of the title buffer `[address,
-/// address + len)`: the buffer of the host's on the element grid it was
+/// [`buffer_srv`] on `shadow`, the copy of the title buffer at `address`: the buffer of the host's on the element grid it was
 /// made on instead of the copy's own (a typed view off the copy's elements,
 /// `crate::shadow::Shadow::on_element`), and the bytes its raw view begins
 /// early by.
 fn buffer_srv_on(
     shadow: &crate::shadow::Shadow,
     address: u64,
-    len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
-    use buffer_null as w;
     let offset = shadow.offset(address);
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
@@ -1996,13 +1945,6 @@ fn buffer_srv_on(
                     element,
                     "buffer view: not on an element of its host copy, left null"
                 );
-                let why = match () {
-                    () if element == 0 => w::REFUSED,
-                    () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
-                    () => w::OFF_ELEMENT,
-                };
-                left_null(why, false, address, len, element, buffer.FirstElement);
-                null_buffer(why);
                 return None;
             };
             start = at;
@@ -2019,7 +1961,6 @@ fn buffer_srv_on(
         // The title's view has no elements: it reads zeros and drops writes,
         // as the host's null view does. Not a refusal (#2297 read the
         // warning as a cause).
-        null_buffer(w::NO_ELEMENTS);
         once_debug!(
             format = desc.Format.0,
             first,
@@ -2031,9 +1972,6 @@ fn buffer_srv_on(
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let why = refusal(desc.Format, first, count, raw, unit, width);
-        left_null(why, false, address, len, element, first);
-        null_buffer(why);
         once!(
             format = desc.Format.0,
             first,
@@ -2073,15 +2011,12 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     resolve: bool,
 ) -> Option<(Kept, u32, Option<BufferCopyBy>)> {
-    use buffer_null as w;
     let Some(shadow) = crate::shadow::found(address, len) else {
-        null_buffer(w::NO_COPY);
         return None;
     };
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered buffer view: shaders cannot write its host copy, left null");
-        null_buffer(w::NOT_WRITABLE);
         return None;
     }
     // SAFETY: a buffer view's union member.
@@ -2115,8 +2050,6 @@ fn buffer_uav(
     } else {
         if element == 0 || offset % element != 0 {
             once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
-            left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
-            null_buffer(w::OFF_ELEMENT);
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -2136,7 +2069,6 @@ fn buffer_uav(
         // The title's view has no elements: it reads zeros and drops writes,
         // as the host's null view does. Not a refusal (#2297 read the
         // warning as a cause).
-        null_buffer(w::NO_ELEMENTS);
         once_debug!(
             format = desc.Format.0,
             first,
@@ -2148,9 +2080,6 @@ fn buffer_uav(
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let why = refusal(desc.Format, first, count, raw, unit, width);
-        left_null(why, true, address, len, element, first);
-        null_buffer(why);
         once!(
             format = desc.Format.0,
             first,
@@ -3270,6 +3199,7 @@ fn give_back<T>(
     let end = at.saturating_add(n).min(dynamic) as usize;
     if start < end {
         let mut count = 0u32;
+        let mut freed = Vec::new();
         let first_w = start >> 6;
         let end_w = (end - 1) >> 6;
         let first_mask = !0u64 << (start & 63);
@@ -3295,6 +3225,7 @@ fn give_back<T>(
                 bits &= bits - 1;
                 count += 1;
                 let index = (base as usize).saturating_add((w << 6) + b);
+                freed.push(index as u32);
                 if let Some(slot) = kept.get(index)
                     && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
@@ -3303,7 +3234,7 @@ fn give_back<T>(
             }
             *word &= !mask;
         }
-        given(count, &[]);
+        given(count, &freed);
     }
     drop(guard);
     old
@@ -3320,10 +3251,6 @@ mod tests {
         let (first, count) = (10891968, 0);
         assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
         assert_eq!(elements_inside(first, count, 4, 182452224), 0);
-        assert_eq!(
-            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
-            buffer_null::NO_ELEMENTS
-        );
         // Clipping to the copy never makes a view empty: one past the end
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
@@ -3857,5 +3784,177 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    /// Repro for stale descriptors after `HostHeap::release`: once a dynamic
+    /// slot is released, reading it on the GPU must hit a null view (0) rather
+    /// than the previously bound resource's GPU VA (which would page-fault once
+    /// the retired resource is destroyed).
+    #[test]
+    fn released_dynamic_slot_is_nulled_on_gpu() {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::{Interface, s};
+
+        let host = host().expect("a D3D12 host");
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let slot = heap.dynamic(1).expect("a dynamic slot");
+
+        let make_buf = |ty: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let hp = D3D12_HEAP_PROPERTIES { Type: ty, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe { host.device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res) }
+                .unwrap();
+            res.unwrap()
+        };
+
+        // Upload buffer holding sentinel 0xDEAD_BEEF; stays alive locally so a
+        // stale read returns 0xDEAD_BEEF cleanly instead of TDR'ing the desktop GPU.
+        let src = make_buf(
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            src.Map(0, None, Some(&mut ptr)).unwrap();
+            *(ptr as *mut u32) = 0xDEAD_BEEF;
+            src.Unmap(0, None);
+        }
+
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: 64,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe { host.device.CreateShaderResourceView(&src, Some(&srv), heap.cpu(slot)) };
+
+        let shader = "
+            ByteAddressBuffer src : register(t0);
+            RWByteAddressBuffer dst : register(u0);
+            [numthreads(1, 1, 1)]
+            void main() { dst.Store(0, src.Load(0)); }
+        ";
+        let code = crate::host::compile(shader, s!("main"), s!("cs_5_1")).unwrap();
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
+                },
+            },
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ];
+        let root = crate::host::root_signature_from_params(&host.device, &params).unwrap();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { host.device.CreateComputePipelineState(&pso_desc) }.unwrap();
+        drop(ManuallyDrop::into_inner(pso_desc.pRootSignature));
+
+        let run_once = || -> u32 {
+            let out = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let rb = make_buf(
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            unsafe {
+                let q: ID3D12CommandQueue = host
+                    .device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let alloc: ID3D12CommandAllocator = host
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let list: ID3D12GraphicsCommandList = host
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso)
+                    .unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                let slot_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: heap.gpu + u64::from(slot) * u64::from(heap.step),
+                };
+                list.SetComputeRootDescriptorTable(0, slot_gpu);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&rb, 0, &out, 0, 256);
+                list.Close().unwrap();
+                q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                q.Signal(&fence, 1).unwrap();
+                let ev = CreateEventW(None, false, false, None).unwrap();
+                fence.SetEventOnCompletion(1, ev).unwrap();
+                assert_eq!(WaitForSingleObject(ev, 10_000), WAIT_OBJECT_0);
+                CloseHandle(ev).unwrap();
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).unwrap();
+                let val = *(ptr as *const u32);
+                rb.Unmap(0, None);
+                val
+            }
+        };
+
+        // Before release: slot reads the live buffer's sentinel.
+        assert_eq!(run_once(), 0xDEAD_BEEF, "live dynamic slot must read src buffer");
+        // Release the dynamic slot.
+        heap.release(slot, 1);
+        // After release: slot MUST be nulled (0), NOT still pointing at `src`.
+        assert_eq!(
+            run_once(),
+            0,
+            "released dynamic slot still points at freed resource's GPU VA!"
+        );
     }
 }

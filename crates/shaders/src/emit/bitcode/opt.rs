@@ -607,6 +607,7 @@ impl Module {
             self.drop_dead();
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && super::super::by_hash::current_lowering().float_joins
             && self.float_joins()
         {
             self.drop_dead();
@@ -2453,7 +2454,7 @@ impl Module {
         }
         let reached = self.reached();
         let n = self.insts.len();
-        // 0 = unused, 1..=4 = (max_data_lane + 1), 5 = status-only (lane 4), 255 = non-extract use
+        // 0 = unused, 1..=4 = (max_data_lane + 1), 255 = status or non-extract use (do not narrow)
         let mut max_lane = vec![0u8; n];
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
@@ -2473,11 +2474,13 @@ impl Module {
                         if max_lane[s] != 255 {
                             if *lane <= 3 {
                                 let need = (*lane as u8) + 1;
-                                if max_lane[s] == 5 || need > max_lane[s] {
+                                if need > max_lane[s] {
                                     max_lane[s] = need;
                                 }
-                            } else if max_lane[s] == 0 {
-                                max_lane[s] = 5;
+                            } else {
+                                // Lane 4 is residency status (`CheckAccessFullyMapped`), which
+                                // depends on every lane of the original load mask.
+                                max_lane[s] = 255;
                             }
                         }
                     }
@@ -2511,8 +2514,7 @@ impl Module {
                 let Some((8, cur_mask)) = self.int_k(args[4]) else {
                     continue;
                 };
-                let needed_lanes = if m == 5 { 1 } else { m };
-                let needed_mask = (1u8 << needed_lanes) - 1;
+                let needed_mask = (1u8 << m) - 1;
                 if u64::from(needed_mask) < cur_mask {
                     to_narrow.push((i, needed_mask));
                 }
@@ -2608,8 +2610,10 @@ impl Module {
                 continue;
             }
             let pre = outside[0];
-            // Skip if pre branches to h on both arms of a CondBr.
-            if matches!(self.blocks[pre].term, Some(Term::CondBr(_, t, f)) if t == h && f == h) {
+            // Only hoist into an existing dedicated preheader (`Br(h)`). Splitting a
+            // `CondBr` edge creates the intermediate block shape that breaks the AMD
+            // driver when lanes exit a loop on different iterations (`two_searches`).
+            if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h) {
                 continue;
             }
             let blocks: Vec<usize> = order.iter().copied().filter(|&b| in_loop[b]).collect();
@@ -2650,33 +2654,52 @@ impl Module {
         let mut hoisted_mark = vec![0u32; self.insts.len()];
         let mut stamp = 0u32;
 
-        for lp_idx in 0..loops.len() {
-            let header = loops[lp_idx].header;
-            let pre = loops[lp_idx].pre;
-            let blocks = loops[lp_idx].blocks.clone();
+        for lp in &loops {
+            let header = lp.header;
+            let pre = lp.pre;
+            let blocks = &lp.blocks;
             in_loop.fill(false);
-            for &b in &blocks {
+            for &b in blocks {
                 in_loop[b] = true;
             }
             stamp += 1;
             let mut hoisted: Vec<u32> = Vec::new();
             loop {
                 let before = hoisted.len();
-                for &b in &blocks {
-                    let always_exec = b == header;
+                for &b in blocks {
+                    let mut always_exec = b == header;
                     for &i in &self.blocks[b].body {
                         if hoisted_mark[i as usize] == stamp {
                             continue;
                         }
+                        if always_exec
+                            && matches!(
+                                &self.insts[i as usize].op,
+                                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)
+                            )
+                            || (always_exec
+                                && matches!(&self.insts[i as usize].op, Op::Call(f, _) if effects[*f as usize] == Effect::Writes))
+                        {
+                            always_exec = false;
+                        }
                         let eligible = match &self.insts[i as usize].op {
                             Op::Phi(_) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Load(_) | Op::Alloca(..) => false,
-                            Op::Bin(Bin::UDiv | Bin::URem, ..) => always_exec && (passes & REUSE != 0),
+                            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..) => always_exec && (passes & REUSE != 0),
                             Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
                                 passes & REUSE != 0
                             }
-                            Op::Call(f, _) => {
+                            Op::Call(f, args) => {
                                 let eff = effects[*f as usize];
-                                if eff == Effect::Pure && passes & REUSE != 0 {
+                                // DerivCoarseX..DerivFineY are `dx.op.unary.*` opcodes 83..=86;
+                                // never hoist them across control flow where active quad lanes differ.
+                                let is_deriv = self.funcs[*f as usize].name.starts_with("dx.op.unary.")
+                                    && args
+                                        .first()
+                                        .and_then(|&a| self.int_value(a))
+                                        .is_some_and(|o| (83..=86).contains(&o));
+                                if is_deriv {
+                                    false
+                                } else if eff == Effect::Pure && passes & REUSE != 0 {
                                     always_exec || spec_safe_call[*f as usize]
                                 } else if eff == Effect::Reads && always_exec {
                                     fixed
@@ -2713,50 +2736,14 @@ impl Module {
                 continue;
             }
             changed = true;
-            // Remove hoisted instructions from their loop blocks.
-            for &b in &blocks {
+            // Remove hoisted instructions from their loop blocks and append to `pre`.
+            for &b in blocks {
                 self.blocks[b].body.retain(|&i| hoisted_mark[i as usize] != stamp);
             }
-            // Place hoisted instructions into `pre` if it is already a dedicated
-            // preheader (`Br(header)`), else split `pre -> header` with a new block.
-            let target_pre = if matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == header) {
-                pre
-            } else {
-                let ph = self.new_block();
-                in_loop.push(false);
-                self.blocks[ph].term = Some(Term::Br(header));
-                match self.blocks[pre].term {
-                    Some(Term::CondBr(c, t, f)) => {
-                        let t = if t == header { ph } else { t };
-                        let f = if f == header { ph } else { f };
-                        self.blocks[pre].term = Some(Term::CondBr(c, t, f));
-                    }
-                    _ => unreachable!(),
-                }
-                for &p in &self.blocks[header].phis {
-                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
-                        for (_, from) in incoming {
-                            if *from == pre {
-                                *from = ph;
-                            }
-                        }
-                    }
-                }
-                for outer in &mut loops[lp_idx + 1..] {
-                    if outer.blocks.contains(&pre) {
-                        if let Some(pos) = outer.blocks.iter().position(|&b| b == header) {
-                            outer.blocks.insert(pos, ph);
-                        } else {
-                            outer.blocks.push(ph);
-                        }
-                    }
-                }
-                ph
-            };
             for &i in &hoisted {
-                def_block[i as usize] = target_pre;
+                def_block[i as usize] = pre;
             }
-            self.blocks[target_pre].body.extend(hoisted);
+            self.blocks[pre].body.extend(hoisted);
         }
         changed
     }
@@ -4748,12 +4735,20 @@ mod tests {
         let r_c = m.call(0, f_load, vec![op_load, h, k32, undef, mask15, k4]);
         let c3 = m.extract(0, r_c, 3);
 
-        // Load D: only status (lane 4) extracted -> mask narrows 15 -> 1.
+        // Load D: status (lane 4) extracted -> mask must stay 15 (CheckAccessFullyMapped covers all lanes).
         let k48 = m.i32(48);
         let r_d = m.call(0, f_load, vec![op_load, h, k48, undef, mask15, k4]);
         let d4 = m.extract(0, r_d, 4);
 
-        m.call(0, sink, vec![a0, b1, c3, d4]);
+        // Load E: lane 0 + status (lane 4) extracted -> mask must stay 15.
+        let k64 = m.i32(64);
+        let r_e = m.call(0, f_load, vec![op_load, h, k64, undef, mask15, k4]);
+        let e0 = m.extract(0, r_e, 0);
+        let e4 = m.extract(0, r_e, 4);
+        let d4_e = m.bin(0, Bin::Add, d4, e0);
+        let d4_e = m.bin(0, Bin::Add, d4_e, e4);
+
+        m.call(0, sink, vec![a0, b1, c3, d4_e]);
         m.terminate(0, Term::Ret);
 
         m.optimise(DEAD);
@@ -4766,7 +4761,8 @@ mod tests {
         assert_eq!(mask_of(r_a), 1);
         assert_eq!(mask_of(r_b), 3);
         assert_eq!(mask_of(r_c), 15);
-        assert_eq!(mask_of(r_d), 1);
+        assert_eq!(mask_of(r_d), 15);
+        assert_eq!(mask_of(r_e), 15);
     }
 
     #[test]
@@ -4855,6 +4851,170 @@ mod tests {
         assert!(in_block(0, inv_alu), "invariant ALU should hoist to preheader");
         assert!(in_block(b_cond, h_cond), "conditional createHandleFromHeap must NOT hoist speculatively");
         assert!(m.write().starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn licm_does_not_hoist_reads_or_heap_handles_into_conditional_preheader() {
+        let (mut m, void, i1t, i32t, _f32t) = simple_module();
+        let i8t = m.int(8);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let f_heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        let src_ty = m.func_ty(i32t, vec![]);
+        let sink_ty = m.func_ty(void, vec![i32t, handle_ty]);
+        for t in [f_bind_ty, f_heap_ty, f_ann_ty, f_load_ty, src_ty, sink_ty] {
+            m.ptr(t);
+        }
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_heap = m.function("dx.op.createHandleFromHeap", f_heap_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let src = m.function("src", src_ty, Some(Attr::NoUnwind), false);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b_hdr = m.new_block();
+        let b_exit = m.new_block();
+
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c4 = m.i32(4);
+        let c11 = m.i32(11);
+        let slot_tbl = m.i32(u32::from(SLOT_TABLES));
+        let space = m.i32(ROOT_CBV_SPACE);
+        let srv_cls = m.i8(0);
+        let bind_tbl = m.aggregate(bind_ty, &[slot_tbl, slot_tbl, space, srv_cls]);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let op_bind = m.i32(217);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let b_false = m.bool(false);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+
+        let base = m.call(0, src, vec![]);
+        let lim = m.call(0, src, vec![]);
+        // Conditional entry into loop header: entry (0) is NOT an unconditional preheader!
+        let enter = m.cmp(0, pred::NE, lim, c0);
+        m.terminate(0, Term::CondBr(enter, b_hdr, b_exit));
+
+        let iv = m.phi(b_hdr, i32t);
+        let h_raw = m.call(b_hdr, f_bind, vec![op_bind, bind_tbl, slot_tbl, b_false]);
+        let h_ann = m.call(b_hdr, f_ann, vec![op_ann, h_raw, props]);
+        let r_tbl = m.call(b_hdr, f_load, vec![op_load, h_ann, base, undef, mask1, c4]);
+        let v_tbl = m.extract(b_hdr, r_tbl, 0);
+        let h_heap = m.call(b_hdr, f_heap, vec![op_heap, base, b_false, b_false]);
+        let div = m.bin(b_hdr, Bin::UDiv, base, lim);
+        let sdiv = m.bin(b_hdr, Bin::SDiv, base, lim);
+        let sum = m.bin(b_hdr, Bin::Add, v_tbl, div);
+        let sum = m.bin(b_hdr, Bin::Add, sum, sdiv);
+        m.call(b_hdr, sink, vec![sum, h_heap]);
+        let next = m.bin(b_hdr, Bin::Add, iv, c1);
+        let cont = m.cmp(b_hdr, pred::IULT, next, lim);
+        m.set_phi(iv, vec![(c0, 0), (next, b_hdr)]);
+        m.terminate(b_hdr, Term::CondBr(cont, b_hdr, b_exit));
+
+        m.terminate(b_exit, Term::Ret);
+
+        m.optimise(MODULE);
+
+        let in_block = |b: usize, v: V| -> bool {
+            let V::Inst(i) = v else { return false };
+            m.blocks[b].body.contains(&i)
+        };
+        assert!(in_block(b_hdr, r_tbl), "fixed_read must NOT hoist into a CondBr preheader");
+        assert!(in_block(b_hdr, h_heap), "createHandleFromHeap must NOT hoist into a CondBr preheader");
+        assert!(in_block(b_hdr, div), "UDiv must NOT hoist into a CondBr preheader");
+        assert!(in_block(b_hdr, sdiv), "SDiv must NOT hoist into a CondBr preheader");
+        assert!(m.write().starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn licm_does_not_split_a_loop_exit_into_the_next_header() {
+        let (mut m, void, _i1t, i32t, _f32t) = simple_module();
+        let src_ty = m.func_ty(i32t, vec![]);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        for t in [src_ty, sink_ty] {
+            m.ptr(t);
+        }
+        let src = m.function("src", src_ty, Some(Attr::NoUnwind), false);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+        let (h1, h2, exit) = (m.new_block(), m.new_block(), m.new_block());
+        let (c0, c1) = (m.i32(0), m.i32(1));
+        let a = m.call(0, src, vec![]);
+        let lim = m.call(0, src, vec![]);
+        m.terminate(0, Term::Br(h1));
+
+        let i = m.phi(h1, i32t);
+        let i2 = m.bin(h1, Bin::Add, i, c1);
+        let again = m.cmp(h1, pred::IULT, i2, lim);
+        m.set_phi(i, vec![(c0, 0), (i2, h1)]);
+        m.terminate(h1, Term::CondBr(again, h1, h2));
+
+        let j = m.phi(h2, i32t);
+        let inv = m.bin(h2, Bin::Add, a, lim);
+        m.call(h2, sink, vec![j, inv]);
+        let j2 = m.bin(h2, Bin::Add, j, c1);
+        let more = m.cmp(h2, pred::IULT, j2, a);
+        m.set_phi(j, vec![(i2, h1), (j2, h2)]);
+        m.terminate(h2, Term::CondBr(more, h2, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(MODULE);
+        assert!(
+            matches!(m.blocks[h1].term, Some(Term::CondBr(_, t, f)) if t == h1 && f == h2),
+            "LICM must NOT split a CondBr loop exit into a new preheader block (AMD driver bug)"
+        );
+    }
+
+    #[test]
+    fn licm_does_not_hoist_derivatives_out_of_loops() {
+        let (mut m, void, _i1t, i32t, f32t) = simple_module();
+        let src_ty = m.func_ty(i32t, vec![]);
+        let fsrc_ty = m.func_ty(f32t, vec![]);
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let sink_ty = m.func_ty(void, vec![f32t]);
+        for t in [src_ty, fsrc_ty, unary_ty, sink_ty] {
+            m.ptr(t);
+        }
+        let src = m.function("src", src_ty, Some(Attr::NoUnwind), false);
+        let fsrc = m.function("fsrc", fsrc_ty, Some(Attr::NoUnwind), false);
+        let unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let (b_hdr, b_cond, b_latch, b_exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (c0, c1, op_ddx) = (m.i32(0), m.i32(1), m.i32(83));
+        let lim = m.call(0, src, vec![]);
+        let x = m.call(0, fsrc, vec![]);
+        m.terminate(0, Term::Br(b_hdr));
+
+        let iv = m.phi(b_hdr, i32t);
+        let cond = m.cmp(b_hdr, pred::NE, iv, c0);
+        m.terminate(b_hdr, Term::CondBr(cond, b_cond, b_latch));
+
+        let ddx = m.call(b_cond, unary, vec![op_ddx, x]);
+        m.call(b_cond, sink, vec![ddx]);
+        m.terminate(b_cond, Term::Br(b_latch));
+
+        let next = m.bin(b_latch, Bin::Add, iv, c1);
+        let cont = m.cmp(b_latch, pred::IULT, next, lim);
+        m.set_phi(iv, vec![(c0, 0), (next, b_latch)]);
+        m.terminate(b_latch, Term::CondBr(cont, b_hdr, b_exit));
+        m.terminate(b_exit, Term::Ret);
+
+        m.optimise(MODULE);
+        let V::Inst(ddx_id) = ddx else { unreachable!() };
+        assert!(
+            m.blocks[b_cond].body.contains(&ddx_id),
+            "dx.op.unary.f32 DerivCoarseX (opcode 83) must NOT be hoisted out of conditional loop block"
+        );
     }
 
     #[test]

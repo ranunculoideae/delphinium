@@ -65,21 +65,18 @@ pub(crate) fn twin(view: &View) -> Option<View> {
 /// (none at the place, or not a typed buffer view, or of another format:
 /// the integers move unconverted, where the console would convert them).
 pub(crate) fn looked(view: Option<&View>) -> Option<View> {
-    add(N::Looked, 1);
     let format = view.and_then(buffer_format);
     match format {
         Some(f) if UNSIGNED.contains(&f) => None,
         Some(f) => {
             let twin = view.and_then(twin);
             if twin.is_none() {
-                add(N::Unhandled, 1);
                 once(f);
             }
             twin
         }
         None => {
             if view.is_some() {
-                add(N::Unhandled, 1);
                 once(0);
             }
             None
@@ -108,9 +105,6 @@ pub(crate) fn translated(hash: &str, stage: &str, host: &shaders::emit::HostShad
     if host.half_views.is_empty() {
         return;
     }
-    add(N::Programs, 1);
-    add(N::Places, host.half_views.len() as u64);
-    add(N::Accesses, u64::from(host.half_accesses));
     tracing::debug!(
         stage,
         hash,
@@ -120,28 +114,3 @@ pub(crate) fn translated(hash: &str, stage: &str, host: &shaders::emit::HostShad
          dword)"
     );
 }
-
-/// Counts: since the start unless said.
-#[derive(Clone, Copy)]
-pub(crate) enum N {
-    /// Programs translated that name half places, their places, their
-    /// accesses lowered as unsigned integers.
-    Programs,
-    Places,
-    Accesses,
-    /// Per frame: stage binds of such programs, half places looked at,
-    /// unsigned twins made, lists made afresh for them (not kept for other
-    /// stages).
-    Binds,
-    Looked,
-    Twins,
-    Fresh,
-    /// Half places whose view no integer handle serves exactly.
-    Unhandled,
-}
-
-#[inline]
-pub(crate) fn add(_n: N, _by: u64) {
-}
-
-

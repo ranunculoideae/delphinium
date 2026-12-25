@@ -964,7 +964,6 @@ pub extern "system" fn XMemMapPhysicalPages(
         // SAFETY: the title passes `n` page numbers.
         let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
         if shown_already(&physical, base, wanted) {
-            d3d12x::mapping_note(3, n as u64);
             return address;
         }
     }
@@ -1184,7 +1183,6 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let mut i = 0;
     while i < n {
         if shown[i] {
-            d3d12x::mapping_note(3, 1);
             i += 1;
             continue;
         }
@@ -1378,10 +1376,8 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // goes on as it would have: split, map.
     let mut view = MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() };
     if physical.placeholders.exact(base, len) {
-        d3d12x::mapping_note(4, 1);
         view = replace();
         if view.Value as usize != base {
-            d3d12x::mapping_note(5, 1);
             physical.placeholders.forget(base, len);
         }
     }

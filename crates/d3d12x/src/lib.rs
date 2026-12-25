@@ -97,6 +97,11 @@ pub mod wcdemand;
 pub use host::{
     WindowHost, ask_sync_interval, on_every_report, on_failure, on_report, set_window_host,
 };
+/// Whether the profiler is in the build and on (`host/prof.rs`).
+pub fn profiling() -> bool {
+    host::prof::on()
+}
+
 pub use output_mode::{NATIVE_OUTPUT, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -117,18 +122,6 @@ pub enum MappingCall {
 pub fn mapping_call_of<T>(_kind: MappingCall, f: impl FnOnce() -> T, _ok: impl FnOnce(&T) -> bool) -> T {
     f()
 }
-pub fn mapping_note(_what: usize, _n: u64) {}
-/// Where a change of title memory's mapping comes from ([`mapping_change`]).
-#[derive(Clone, Copy)]
-pub enum MappingOrigin {
-    /// `XMemMapPhysicalPages` called by `XMemMapPhysicalPagesScatter`, page
-    /// by page.
-    Scatter,
-    /// `XMemMapPhysicalPages` called by the title, returning to `at`; the
-    /// title's image is at `image` (0 unknown).
-    Title { at: usize, image: usize },
-}
-pub fn mapping_change(_origin: MappingOrigin, _map: bool, _pages: u64) {}
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

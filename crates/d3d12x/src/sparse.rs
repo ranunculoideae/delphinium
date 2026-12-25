@@ -80,7 +80,7 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const IDLE_US: u64 = 10_000_000;
 
 /// What a buffer is for, for the counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Class {
     /// The positions' pool.
@@ -136,6 +136,14 @@ pub(crate) struct Span {
     sparse: Arc<Sparse>,
     first: u32,
     last: u32,
+}
+
+impl Span {
+    /// Whether it is what [`Sparse::span`] would take on `sparse` for these bytes.
+    pub(crate) fn is(&self, sparse: &Arc<Sparse>, at: u64, len: u64) -> bool {
+        Arc::ptr_eq(&self.sparse, sparse)
+            && span_chunks(sparse.width, sparse.chunk, at, len) == Some((self.first, self.last))
+    }
 }
 
 /// A chunk with memory: its users, its piece, whether its mapping was sent, and since when it
@@ -536,6 +544,48 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire_release(0, (ended, back));
     }
+}
+
+/// Describes whether GPU virtual address `va` falls inside (or near) a live sparse reserved buffer.
+pub(crate) fn near(va: u64) -> String {
+    let r = registry();
+    let mut below: Option<(u64, u64, u64, Class)> = None;
+    let mut above: Option<(u64, u64, u64, Class)> = None;
+    for (&id, e) in &r.buffers {
+        // SAFETY: `e.resource` is a live reserved buffer.
+        let gpu = unsafe { e.resource.GetGPUVirtualAddress() };
+        if gpu == 0 {
+            continue;
+        }
+        if gpu <= va && va < gpu.saturating_add(e.width) {
+            let off = va - gpu;
+            let c = (off / e.chunk) as u32;
+            let state = match e.chunks.get(&c) {
+                Some(k) => format!("mapped={} users={} idle_at={:?}", k.mapped, k.users, k.idle_at),
+                None => "unmapped".into(),
+            };
+            return format!(
+                "; inside sparse {:?} id={id} {gpu:#x}+{:#x} off={off:#x} chunk={c} dead={} ({state})",
+                e.class, e.width, e.dead
+            );
+        }
+        if gpu < va && below.is_none_or(|b| gpu > b.0) {
+            below = Some((gpu, e.width, id, e.class));
+        } else if gpu > va && above.is_none_or(|a| gpu < a.0) {
+            above = Some((gpu, e.width, id, e.class));
+        }
+    }
+    let mut text = match below {
+        Some((gpu, width, id, class)) => format!(
+            "; nearest sparse below: {class:?} id={id} {gpu:#x}+{width:#x} (gap {:#x})",
+            va.saturating_sub(gpu.saturating_add(width))
+        ),
+        None => format!("; no sparse buffer below ({} total)", r.buffers.len()),
+    };
+    if let Some((gpu, width, id, class)) = above {
+        text.push_str(&format!("; nearest sparse above: {class:?} id={id} {gpu:#x}+{width:#x}"));
+    }
+    text
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),

@@ -1235,14 +1235,6 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if false && frame.is_power_of_two() {
-        let (draws, dispatches) = crate::list::take_counts();
-        tracing::debug!(frame, draws, dispatches, "present: draws and dispatches since the last line");
-        if frame >= 256 {
-            let (hits, misses) = crate::shader_cache::counts();
-            tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
-        }
-    }
     let all: &[Plane] = if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
         unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) }

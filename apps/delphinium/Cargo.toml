@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The profiler; `DELPHINIUM_PROFILE` picks its kind.
+profile = ["d3d12x/profile"]
+
 [dependencies]
 object.workspace = true
 loader.workspace = true

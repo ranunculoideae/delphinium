@@ -211,7 +211,7 @@ pub(crate) fn identity() -> [u8; 32] {
 }
 
 fn rt_profile() -> bool {
-    false || crate::host::prof::on()
+    crate::host::prof::on()
 }
 
 /// The folder's path and its files and those of its variant folders

@@ -386,7 +386,7 @@ fn work(shared: &Shared, queue: &Receiver<Queued>, streams: usize) {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let mut streams: Vec<Option<Stream>> = (0..streams).map(|_| None).collect();
     let mut pcm = Vec::new();
-    let profile = d3d12x::switch::on("DELPHINIUM_PROFILE");
+    let profile = d3d12x::profiling();
     let (mut since, mut packets, mut busy) = (Instant::now(), 0u32, Duration::ZERO);
     while let Ok(job) = queue.recv() {
         if shared.closed.load(Ordering::Relaxed) {

@@ -70,6 +70,15 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // A list not submitted yet may name them.
+        if let Some(Some(made)) = self.made.take() {
+            crate::descriptor::stage::pipeline_ended(made.pso, made.root);
+        }
+    }
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let described = graphics.as_deref().map(GraphicsState::describe);

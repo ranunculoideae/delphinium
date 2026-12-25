@@ -230,6 +230,10 @@ struct Piece {
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
+    /// Times the title wrote its system copy again ([`filled`]).
+    fills: u64,
+    /// The lengths of the packed indices read in it since ([`keep_packed`]), by address.
+    packed: Vec<(u64, u64)>,
 }
 
 impl Piece {
@@ -721,6 +725,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 kind,
                 written: false,
                 span,
+                fills: 0,
+                packed: Vec::new(),
             },
         );
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
@@ -873,6 +879,8 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
+                p.fills += 1;
+                p.packed.clear();
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
                 (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
@@ -963,6 +971,28 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
         add(READS_WRITTEN + reader as usize, 1);
     }
     p.system as u64 + (at - a)
+}
+
+/// Which bytes the piece at address `at` has now (its making and its fills), and the length
+/// kept for the packed indices there ([`keep_packed`]). None where no piece is.
+pub(crate) fn packed(at: u64) -> Option<([u64; 2], Option<u64>)> {
+    if !holds(at, 1) {
+        return None;
+    }
+    let g = state();
+    let (_, p) = g.as_ref()?.at(at)?;
+    Some(([p.id, p.fills], p.packed.iter().find(|k| k.0 == at).map(|k| k.1)))
+}
+
+/// Keeps the length of the packed indices at piece address `at`, read from the bytes `of`
+/// ([`packed`]): they stay as they are until the piece is filled again or released.
+pub(crate) fn keep_packed(at: u64, of: [u64; 2], len: u64) {
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    let Some(a) = s.at(at).map(|(a, _)| *a) else { return };
+    if let Some(p) = s.pieces.get_mut(&a).filter(|p| [p.id, p.fills] == of && p.packed.iter().all(|k| k.0 != at)) {
+        p.packed.push((at, len));
+    }
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
