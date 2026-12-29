@@ -1049,8 +1049,9 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
-/// RTX PRO 6000 under Wine can exchange dv/dx and du/dy on 2D
-/// SampleGrad. Rectangular mip chains make the difference observable.
+/// Where the device exchanges dv/dx and du/dy on 2D SampleGrad
+/// ([`super::transposed_gradients`]: an RTX PRO 6000 under Wine does, an
+/// RTX 4090 and an RTX 2070 SUPER do not). Rectangular mip chains make the difference observable.
 /// Split waves need the exchange even in loops. For native wave32 the
 /// observed workaround only holds for coordinates made together in a
 /// block without a join. Keep the ordinary order after reconvergence.
@@ -5962,7 +5963,7 @@ impl<'a> Lower<'a> {
         let position = self.seed_inputs.contains(&offset);
         // A split rotation changes particle lengths at byte 48.
         // The tree velocity shader packs the resulting tangent frame.
-        if ((rules.star_hash && offset <= 0x2e0) || position || rules.dynamic_particle || rules.skin_roots) && !under_wine()
+        if ((rules.star_hash && offset <= 0x2e0) || position || rules.skin_roots) && !under_wine()
         {
             return self.wide_mad(a, b, c);
         }
@@ -6105,9 +6106,9 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::FpTrunc, y, self.s.t.f32)
     }
 
-    // Fold sine and cosine to sin(2*pi*x) for |x| <= 1/4. The first omitted Taylor term
+    // sin(2*pi*x) for |x| <= 1/4. The first omitted Taylor term
     // is below 5e-14. Round only after evaluating the polynomial.
-    fn sine_in_turns(&mut self, x: V, cosine: bool) -> V {
+    fn sine_in_turns(&mut self, x: V) -> V {
         // (-1)^i * (2*pi)^(2i+1) / (2i+1)!
         const COEFF: [f64; 9] = [
             std::f64::consts::TAU,
@@ -6124,11 +6125,6 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::DOUBLES;
         let double = self.s.m.double();
         let x = self.s.m.cast(c, Cast::FpExt, x, double);
-        let x = if cosine {
-            // Subtract before rounding so small fractions of a turn survive.
-            let quarter = self.s.m.f64(0.25f64.to_bits());
-            self.s.m.bin(c, Bin::Sub, quarter, x)
-        } else { x };
         let z = self.s.m.bin(c, Bin::Mul, x, x);
         let mut p = self.s.m.f64(COEFF[8].to_bits());
         for k in COEFF[..8].iter().rev() {
@@ -6559,9 +6555,6 @@ impl<'a> Lower<'a> {
         let whole = self.unary(26, turns);
         let part = self.s.m.bin(c, Bin::Sub, turns, whole);
         let t = self.unary(6, part);
-        if super::by_hash::current_lowering().dynamic_particle {
-            return self.sine_in_turns(t, true);
-        }
         let x = self.s.m.bin(c, Bin::Sub, quarter, t);
         let dx = self.s.m.bin(c, Bin::Sub, quarter, x);
         let dx = self.s.m.bin(c, Bin::Sub, dx, t);
@@ -12793,7 +12786,7 @@ impl<'a> Lower<'a> {
                 let saturation = lowering.deferred_roots
                     && super::feedback::saturation_reciprocal(&self.x.native.code, inst.machine.offset);
                 let r = if normal_feedback
-                    || ((octa || star || spline || water || mirror || decal_reciprocal || lowering.dynamic_particle || lowering.skin_roots) && !under_wine())
+                    || ((octa || star || spline || water || mirror || decal_reciprocal || lowering.skin_roots) && !under_wine())
                 {
                     self.wide_inverse(a, r, false)
                 } else if blend || saturation || (lowering.bvh_velocity && inst.machine.offset == 0x2114) || self.cascade.is_some() || lowering.mesh_depth || lowering.caustics || lowering.skinning || lowering.histogram_luminance || lowering.occlusion_depth || depth_scale || timestep || waveform || interior || attenuation || weather || transform_float || decal_reciprocal || transmission || self.dissolve_cos.is_some() || footage_scale || probe_index || bloom || lowering.temporal_static.is_some() || star || spline || water || lowering.ray_prepass.is_some() || lowering.octa_projection || lowering.skin_roots || lowering.particle_roots || lowering.skin_frame.is_some() {
@@ -12951,7 +12944,7 @@ impl<'a> Lower<'a> {
                         let r = self.unary(24, a);
                         let zero = self.s.m.f32(0);
                         let neg = self.s.m.bin(c, Bin::Sub, zero, r);
-                        let error = if rules.static_particle() || under_wine() || rules.wet_decal { self.fmad(neg, r, a) } else { self.wide_mad(neg, r, a) };
+                        let error = if rules.particle_roots || under_wine() || rules.wet_decal { self.fmad(neg, r, a) } else { self.wide_mad(neg, r, a) };
                         let half = self.s.m.f32(0.5f32.to_bits());
                         // Zero is valid for both ray lengths and decal channels.
                         // Avoid inf * 0 in the correction, which can survive the
@@ -12961,7 +12954,7 @@ impl<'a> Lower<'a> {
                             self.max_min(true, r, floor)
                         } else { r };
                         let inv = self.s.m.bin(c, Bin::SDiv, half, denom);
-                        let result = if rules.static_particle() || under_wine() || rules.wet_decal || rules.mirror_normal { self.fmad(inv, error, r) } else { self.wide_mad(inv, error, r) };
+                        let result = if rules.particle_roots || under_wine() || rules.wet_decal || rules.mirror_normal { self.fmad(inv, error, r) } else { self.wide_mad(inv, error, r) };
                         // sqrt(1 - 2^-24) is just below the midpoint to 1.
                         // The Newton step can round up, biasing the ray
                         // weight down when the length is in its denominator.
@@ -13086,7 +13079,7 @@ impl<'a> Lower<'a> {
                         let rounded = self.s.m.f32(0x3f80_0001);
                         self.s.m.select(c, correct, rounded, r)
                     }
-                    25 if refine_rsq && !rules.static_particle() && !under_wine() => {
+                    25 if refine_rsq && !rules.particle_roots && !under_wine() => {
                         let r = self.unary(25, a);
                         self.wide_inverse(a, r, true)
                     }
@@ -13141,7 +13134,7 @@ impl<'a> Lower<'a> {
                         let folded = self.s.m.bin(c, Bin::Sub, half, t);
                         let x = self.max_min(false, t, folded);
                         let zero = self.s.m.f32(0);
-                        let r = if self.noise_sines.contains(&inst.machine.offset) || rules.glare_jitter || rules.static_particle() || (under_wine() && !rules.dynamic_particle) { self.quarter_sine(x, zero) } else { self.sine_in_turns(x, false) };
+                        let r = if self.noise_sines.contains(&inst.machine.offset) || rules.glare_jitter || rules.particle_roots || under_wine() { self.quarter_sine(x, zero) } else { self.sine_in_turns(x) };
                         let neg = self.s.m.bin(c, Bin::Sub, zero, r);
                         let below = self.s.m.cmp(c, pred::OLT, part, zero);
                         self.s.m.select(c, below, neg, r)
@@ -16420,7 +16413,7 @@ impl<'a> Lower<'a> {
                         g[k] = dx;
                         g[3 + k] = dy;
                     }
-                    if kind == 2 && self.s.wave_size == Some(32) && super::nvidia_wine()
+                    if kind == 2 && self.s.wave_size == Some(32) && super::transposed_gradients()
                         && transpose_quad_gradients(self.x.native.wave64, local, self.x.p.blocks[self.cur_ir].preds.len())
                     {
                         g.swap(1, 3);

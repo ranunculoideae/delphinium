@@ -22,50 +22,6 @@ mod stripes;
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
-/// Compact tag for the null descriptor kind currently resident in a title slot
-/// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
-/// SRV, `3` = null typed buffer UAV of unsigned channels, `4` = default null
-/// 2D SRV, `5` = null raw buffer UAV, `6` = null typed buffer UAV of float
-/// channels).
-const NULL_KIND_OTHER: u8 = 0;
-const NULL_KIND_CBV: u8 = 1;
-const NULL_KIND_BUF_SRV: u8 = 2;
-const NULL_KIND_BUF_UAV: u8 = 3;
-const NULL_KIND_DEFAULT_SRV: u8 = 4;
-const NULL_KIND_BUF_UAV_RAW: u8 = 5;
-const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
-/// Bit 7 of `HostHeap::null_kind`: whether this slot may have state in
-/// `crate::texevents` (`by_handle`, `lingering`, `HELD`, or `FREED`).
-/// Protected by the slot's stripe lock; lets non-registry slots skip global
-/// `FREED`/`HELD`/`REGISTRY` locks on every descriptor write and mirror.
-const TEXEVENTS_TRACKED: u8 = 0x80;
-const NULL_KIND_MASK: u8 = 0x7F;
-
-fn null_kind_for(view: &View) -> u8 {
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
-    match view {
-        View::Constant(..) => NULL_KIND_CBV,
-        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
-        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
-        View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
-        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
-        _ => NULL_KIND_OTHER,
-    }
-}
-
-/// The null kind of a null unordered buffer view: a raw one, a typed one of
-/// float channels and a typed one of unsigned channels are different nulls
-/// (`null_uav_buffer_desc`).
-fn null_kind_buf_uav(view: &View) -> u8 {
-    if null_uav_buffer_raw(view) {
-        NULL_KIND_BUF_UAV_RAW
-    } else if null_uav_format(unordered_format(view)) == DXGI_FORMAT_R32_FLOAT {
-        NULL_KIND_BUF_UAV_FLOAT
-    } else {
-        NULL_KIND_BUF_UAV
-    }
-}
-
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -90,9 +46,10 @@ pub(crate) struct HostHeap {
     /// so recording threads do not serialize on one global mutex.
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per-slot null descriptor kind (protected by the same stripe)
-    /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
-    null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Whether each slot may have state in `crate::texevents` (`by_handle`,
+    /// `lingering`, `HELD`, or `FREED`), under its stripe: other slots skip
+    /// that module's locks.
+    tracked: Box<[std::sync::atomic::AtomicBool]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -127,9 +84,6 @@ pub(crate) struct HostHeap {
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
     shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
     /// Lock-free 1-bit-per-slot membership of title slots holding buffer views.
-    /// Such a view gets its host slot (and its memory a host copy) only when
-    /// something reads it: a draw through a table, or [`HostHeap::buffer_slots`]
-    /// for shaders that pick buffers from the whole heap.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Lock-free 1-bit-per-slot set of buffer slots written or cleared since
     /// [`HostHeap::buffer_changes`] last drained them.
@@ -170,25 +124,12 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whether the host device is gone, and why (the first time it is asked
-/// after that): for passes that make many views, to name the one that did
-/// it.
-pub(crate) fn device_removed() -> Option<String> {
-    let host = host()?;
-    // SAFETY: a plain query.
-    let reason = unsafe { host.device.GetDeviceRemovedReason() };
-    reason.err().map(|e| e.to_string())
-}
 
 /// Writes of title view-heap slots with a placed texture view and with a
 /// view of a texture object, since the start (diagnostic counts).
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Slots of a view heap the title gave back to its pool
-/// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
-/// view, since the last frame-rate line.
-pub(crate) static FREED_SLOTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Packed stride-table word (`stride | kind`, `None` if `view` is not a buffer
 /// view): bytes per element in `VIEW_STRIDE_BITS` plus `VIEW_INTEGER` /
@@ -521,9 +462,7 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            null_kind: (0..count as usize)
-                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
-                .collect(),
+            tracked: (0..count).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             kept: (0..dynamic_base + dynamic).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -845,17 +784,10 @@ impl HostHeap {
             return;
         }
         match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => {
-                null_for(&view, self.cpu(index));
-                self.null_kind[index as usize]
-                    .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
-            }
-            None => {
-                null_view(self.cpu(index));
-                self.null_kind[index as usize]
-                    .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
-            }
+            Some(view) => null_for(&view, self.cpu(index)),
+            None => null_view(self.cpu(index)),
         }
+        self.tracked[index as usize].store(false, std::sync::atomic::Ordering::Relaxed);
         self.keep(index, None);
     }
 
@@ -892,12 +824,9 @@ impl HostHeap {
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
+    /// there.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
-        use std::sync::atomic::Ordering::Relaxed;
-        FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.is_buffer_slot(index) {
-            FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.mark_changed(index);
         }
     }
@@ -1142,33 +1071,6 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` from the record the title has at `handle`
-    /// again, changed or not (`super::remake`), as `by` makes it: as
-    /// [`HostHeap::mirror_by`], with the record taken for changed
-    /// ([`HostHeap::make_from`]'s `again`).
-    pub(crate) fn mirror_written(&self, index: u32, handle: u64, by: By, view: Option<&View>, again: bool) {
-        // Lock-free fast path for buffer writes (CBV / buffer SRV / UAV / placed buffer)
-        // into an already-deferred untracked slot of the same null kind: avoids
-        // `made_locks` Mutex, `read_record`, and `view_at` decode.
-        if by == By::Write
-            && !self.sampler
-            && index < self.count
-            && let Some(v) = view
-            && v.is_buffer()
-            && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == 0
-        {
-            let wanted = null_kind_for(v);
-            if wanted != NULL_KIND_OTHER
-                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
-            {
-                self.note_buffer(index, Some(v));
-                self.set_shift(index, 0);
-                return;
-            }
-        }
-        let _ = self.make_from(index, handle, by, again);
-    }
-
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
@@ -1195,9 +1097,7 @@ impl HostHeap {
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
-    /// if it changed since, and returns the view recorded there. Buffer
-    /// views are made only for draws ([`By::Draw`]), which also copy their
-    /// data: a host copy of a buffer is made on first use.
+    /// if it changed since, and returns the view recorded there.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
         self.make_from(index, handle, by, false)
     }
@@ -1217,7 +1117,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    pub(crate) fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
@@ -1240,9 +1140,8 @@ impl HostHeap {
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
-        let prev_tag = self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
-        let prev_null = prev_tag & NULL_KIND_MASK;
-        let mut tracked = !self.sampler && (prev_tag & TEXEVENTS_TRACKED) != 0;
+        let slot_tracked = &self.tracked[index as usize];
+        let mut tracked = slot_tracked.load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -1262,10 +1161,7 @@ impl HostHeap {
             // title released): nothing to read.
             if prev_made != 0 {
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                self.null_kind[index as usize].store(
-                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                slot_tracked.store(false, std::sync::atomic::Ordering::Relaxed);
                 self.make_null(index);
                 self.note_buffer(index, None);
                 if tracked {
@@ -1278,7 +1174,7 @@ impl HostHeap {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
-                self.null_kind[index as usize].store(prev_null, std::sync::atomic::Ordering::Relaxed);
+                slot_tracked.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             return None;
         };
@@ -1301,10 +1197,7 @@ impl HostHeap {
             if event {
                 match crate::texevents::hold(handle, key, &view, for_draw) {
                     crate::texevents::Hold::Keep => {
-                        if !tracked {
-                            self.null_kind[index as usize]
-                                .store(prev_null | TEXEVENTS_TRACKED, std::sync::atomic::Ordering::Relaxed);
-                        }
+                        slot_tracked.store(true, std::sync::atomic::Ordering::Relaxed);
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes
@@ -1333,7 +1226,7 @@ impl HostHeap {
             }
             self.note_buffer(index, Some(&view));
             // A view of a texture object that has no host copy yet waits
-            // for it, as buffer views wait for a draw: the slot is made
+            // for it: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
             // here when a draw reads the slot through a table. One the
             // title fills and has stated written does not wait: the copy
@@ -1366,7 +1259,7 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = waiting.is_some();
             if self.sampler {
                 // Publish `key` with Release only after `make()` finishes below so
                 // lock-free `ensure_sampler` readers never observe a half-written slot.
@@ -1413,29 +1306,15 @@ impl HostHeap {
             if self.sampler && !later {
                 self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
             }
-            let flag = if tracked { TEXEVENTS_TRACKED } else { 0 };
-            let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
-                let wanted = null_kind_for(&view);
-                if prev_made == 0 && wanted != NULL_KIND_OTHER && prev_null == wanted {
-                    skip_keep_none = true;
-                    if prev_tag != (wanted | flag) {
-                        self.null_kind[index as usize].store(wanted | flag, std::sync::atomic::Ordering::Relaxed);
-                    }
-                } else {
-                    null_for(&view, self.cpu(index));
-                    self.null_kind[index as usize].store(wanted | flag, std::sync::atomic::Ordering::Relaxed);
-                }
-            } else if kept.is_some() {
-                self.null_kind[index as usize].store(NULL_KIND_OTHER | flag, std::sync::atomic::Ordering::Relaxed);
+                null_for(&view, self.cpu(index));
             }
+            slot_tracked.store(tracked, std::sync::atomic::Ordering::Relaxed);
             // A shader view the title placed at an object's memory, made
             // at its write.
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
             let kept = kept.map(|k| k.0);
-            if !skip_keep_none {
-                self.keep(index, kept.flatten());
-            }
+            self.keep(index, kept.flatten());
         }
         Some(view)
     }
@@ -3028,11 +2907,10 @@ fn collect_bits(words: &[std::sync::atomic::AtomicU64], from: u32, most: usize, 
     let mut out = Vec::new();
     let start = (from as usize) >> 6;
     for (off, w) in words.get(start..).unwrap_or(&[]).iter().enumerate() {
-        let mut bits = if clear {
-            w.swap(0, std::sync::atomic::Ordering::AcqRel)
-        } else {
-            w.load(std::sync::atomic::Ordering::Relaxed)
-        };
+        let mut bits = w.load(std::sync::atomic::Ordering::Relaxed);
+        if clear && bits != 0 {
+            bits = w.swap(0, std::sync::atomic::Ordering::AcqRel);
+        }
         if off == 0 {
             bits &= !0u64 << (from & 63);
         }
@@ -3320,18 +3198,10 @@ mod tests {
         assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
         assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
         assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
-        // The slot's null kind tells raw and typed apart, so a slot holding
-        // one is made again when the title writes the other there.
-        assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
-        assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
-        assert_eq!(null_kind_for(&uav(12, 0, 0)), null_kind_for(&uav(42, 0, 0)));
         // A view with no description (`View::Unordered(.., None)` over a
-        // buffer) is taken as raw, its null and its slot's null kind both.
+        // buffer) is taken as raw.
         let bare = View::Unordered(0, 0, None);
         assert!(is_raw(null_uav_buffer_desc(&bare)), "no description");
-        assert_eq!(null_kind_buf_uav(&bare), NULL_KIND_BUF_UAV_RAW);
-        assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
-        assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
     }
 
     /// An unordered view of the title's: format, dimension, then zeros (a
@@ -3493,7 +3363,6 @@ mod tests {
                 let desc = null_unordered(&unordered(format, dimension));
                 assert_eq!(desc.Format, DXGI_FORMAT_R32_UINT, "format {format}, dimension {dimension}");
             }
-            assert_eq!(null_kind_buf_uav(&unordered(format, 1)), NULL_KIND_BUF_UAV, "format {format}");
         }
         // Raw and structured buffer views: raw, whatever is looked at.
         let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
@@ -3525,59 +3394,6 @@ mod tests {
                 assert_eq!(words(&null_unordered(&view)), RAW_NULL, "format {format}");
             }
         }
-    }
-
-    /// The slot's null kind tells the nulls apart: every kind has a code of
-    /// its own, and a typed buffer view of float channels has another than
-    /// one of integers, so a slot that holds the null of one is made again
-    /// when the title writes the other there. The kind is the null's.
-    #[test]
-    fn null_kinds_are_distinct_and_tell_float_channels_from_unsigned() {
-        let kinds = [
-            NULL_KIND_OTHER,
-            NULL_KIND_CBV,
-            NULL_KIND_BUF_SRV,
-            NULL_KIND_BUF_UAV,
-            NULL_KIND_DEFAULT_SRV,
-            NULL_KIND_BUF_UAV_RAW,
-            NULL_KIND_BUF_UAV_FLOAT,
-        ];
-        for (i, a) in kinds.iter().enumerate() {
-            assert!(kinds[i + 1..].iter().all(|b| a != b), "kind {a} twice");
-        }
-        // R16G16B16A16_FLOAT, R8G8B8A8_UNORM; R16G16B16A16_UINT, R32_SINT;
-        // raw.
-        let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]));
-        assert_eq!(null_kind_for(&unordered(10, 1)), NULL_KIND_BUF_UAV_FLOAT);
-        assert_eq!(null_kind_for(&unordered(28, 1)), NULL_KIND_BUF_UAV_FLOAT);
-        assert_eq!(null_kind_for(&unordered(12, 1)), NULL_KIND_BUF_UAV);
-        assert_eq!(null_kind_for(&unordered(43, 1)), NULL_KIND_BUF_UAV);
-        assert_eq!(null_kind_for(&raw), NULL_KIND_BUF_UAV_RAW);
-        // A placed view's likewise.
-        let mut resource = [0u32; 14];
-        resource[0] = 1;
-        let placed = |format: u32| {
-            let mut desc = [0u32; 16];
-            (desc[0], desc[1]) = (format, 1);
-            View::Placed(true, resource, desc)
-        };
-        assert_eq!(null_kind_for(&placed(10)), NULL_KIND_BUF_UAV_FLOAT);
-        assert_eq!(null_kind_for(&placed(12)), NULL_KIND_BUF_UAV);
-        // Every buffer view's kind names the null made for it.
-        for format in 0..=300 {
-            for (stride, flags) in [(0, 0), (0, 1), (16, 0)] {
-                let view = View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
-                let desc = null_uav_buffer_desc(&view);
-                let kind = match desc.Format {
-                    DXGI_FORMAT_R32_TYPELESS => NULL_KIND_BUF_UAV_RAW,
-                    DXGI_FORMAT_R32_FLOAT => NULL_KIND_BUF_UAV_FLOAT,
-                    _ => NULL_KIND_BUF_UAV,
-                };
-                assert_eq!(null_kind_for(&view), kind, "format {format}, stride {stride}, flags {flags}");
-            }
-        }
-        // A texture view's null is made at every making: no kind is kept.
-        assert_eq!(null_kind_for(&unordered(10, 4)), NULL_KIND_OTHER);
     }
 
     /// GPU-based validation, #819: "UAV resource format channel class

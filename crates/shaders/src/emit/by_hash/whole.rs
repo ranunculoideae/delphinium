@@ -289,4 +289,11 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // `CS_EntityFireResolve_Scalarized` of `firevbuffer_emissive` and `firevbuffer` (8 x 8 threads, a waterfall over the
+    // tile's objects): the head of an object's list of fires is a scalar loaded or set to -1
+    // behind `s_cbranch_vccnz` ("some lane has no list"). A lane of another object, outside
+    // EXEC, loaded it and walked zeros: 36-49 ms a frame near fire on an RTX 2070 (the first).
+    (0xda903250b26c2b55, Rule::WaveScalars),
+    (0x2e92491c2ae5472b, Rule::WaveScalars),
 ]

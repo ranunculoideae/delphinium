@@ -87,8 +87,6 @@ pub(crate) enum N {
     LeftNotCastable,
     /// Per frame: the copies `crate::texture::alias` recorded.
     Copies,
-    /// Recorded refreshes suppressed at submission.
-    Skipped,
     /// Views refused as of another family (`crate::descriptor::host` `fits`).
     OtherFamily,
     /// The title's committed resources (device 0x3f8) with a castable list.
@@ -110,12 +108,3 @@ pub(crate) fn sub(n: N, by: u64) {
 
 
 
-#[cfg(test)]
-pub(crate) fn alias_copies() -> u64 {
-    COUNT[N::Copies as usize].load(Relaxed)
-}
-
-#[cfg(test)]
-pub(crate) fn skipped_alias_copies() -> u64 {
-    COUNT[N::Skipped as usize].load(Relaxed)
-}

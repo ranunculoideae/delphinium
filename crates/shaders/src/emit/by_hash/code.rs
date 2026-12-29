@@ -3,6 +3,19 @@
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 {
 &[
+    // GpuParticleUpdate CS_InitFrameCompute (4e7bba07ffbe5625): the groups of each
+    // emitter's indirect dispatches, (count + 63) >> 6. The update adds the frame's
+    // living particles to the count and the collision passes take their hits off it, so
+    // a count without its update is below zero and asked for 2^26 groups, which hangs
+    // the card. The wait before the sum, nothing here, becomes the count's floor of 0.
+    Code {
+        len: 576,
+        fnv: 0xf47b_fcca_6deb_ad71,
+        from: 0x0174,
+        to: 0x0178,
+        every_host: true,
+        words: &[0x2402_0280], // v_max_i32 v1, 0, v1
+    },
     // CS_Tiling_Generate_Water (5e7cd6d3557a6c35). Adapted from PegasusVI
     // (GPL-3.0-or-later). At 1:1 GI trace resolution, still populates the third
     // indirect dispatch argument (+64) with 4 groups per tile (shift s70 = 2)

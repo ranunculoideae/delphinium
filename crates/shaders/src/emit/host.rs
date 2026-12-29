@@ -132,6 +132,135 @@ impl Host {
         }
     }
 
+    /// Whether a 2D `SampleGrad` exchanges dv/dx and du/dy: measured, on a
+    /// 16 by 32 image whose texels hold their level. A step of 1/16 in v
+    /// across x is two texels (level 1); taken as a step in u, one (level 0).
+    /// A device that cannot be asked is taken not to.
+    pub fn transposes_gradients(&self) -> bool {
+        self.sampled_level([0.0, 0.0625], [0.0; 2]).is_ok_and(|level| level == 0.0)
+    }
+
+    /// The level `SampleGrad` takes with these gradients, read by the shader
+    /// from a buffer so that no compiler folds them.
+    fn sampled_level(&self, dx: [f32; 2], dy: [f32; 2]) -> Result<f32, String> {
+        const LEVELS: u32 = 2;
+        const LEVEL_BYTES: u32 = 32 * 256; // 32 rows at the copy pitch.
+        const INPUT: u32 = LEVELS * LEVEL_BYTES;
+        let d = &self.device;
+        // SAFETY: valid descriptions and out pointers, resources that live to
+        // the fence's signal, and maps within their buffers.
+        unsafe {
+            let upload = buffer(d, u64::from(INPUT) + 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let output = buffer(d, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let read = buffer(d, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut at = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at)).map_err(err)?;
+            let floats = std::slice::from_raw_parts_mut(at.cast::<f32>(), INPUT as usize / 4 + 4);
+            for (i, x) in floats.iter_mut().enumerate() {
+                *x = (i / (LEVEL_BYTES as usize / 4)) as f32;
+            }
+            floats[INPUT as usize / 4..].copy_from_slice(&[dx[0], dx[1], dy[0], dy[1]]);
+            upload.Unmap(0, None);
+
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 32,
+                DepthOrArraySize: 1,
+                MipLevels: LEVELS as u16,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            d.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture).map_err(err)?;
+            let texture = texture.ok_or("no texture")?;
+
+            let heap = |kind, count| {
+                d.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(err)
+            };
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3)?;
+            let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1)?;
+            let step = d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let slot = |i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
+            d.CreateShaderResourceView(&texture, None, slot(0));
+            d.CreateShaderResourceView(&upload, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: u64::from(INPUT / 4), NumElements: 4, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            }), slot(1));
+            d.CreateUnorderedAccessView(&output, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { NumElements: 4, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                },
+            }), slot(2));
+            let address = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            d.CreateSampler(&D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR,
+                AddressU: address,
+                AddressV: address,
+                AddressW: address,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            }, samplers.GetCPUDescriptorHandleForHeapStart());
+
+            let (root, pipeline) = self.compute_pipeline(&sampled_level_cs())?;
+            let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let queue: ID3D12CommandQueue = d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err)?;
+            let allocator: ID3D12CommandAllocator = d.CreateCommandAllocator(kind).map_err(err)?;
+            let list: ID3D12GraphicsCommandList = d.CreateCommandList(0, kind, &allocator, &pipeline).map_err(err)?;
+            for level in 0..LEVELS {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: u64::from(level * LEVEL_BYTES),
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_FLOAT, Width: 16 >> level, Height: 32 >> level, Depth: 1, RowPitch: 256 },
+                        },
+                    },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&read, 0, &output, 0, 4);
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            // Without an event the call returns when the fence is signalled.
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).map_err(err)?;
+            let mut at = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut at)).map_err(err)?;
+            let level = *at.cast::<f32>();
+            read.Unmap(0, None);
+            Ok(level)
+        }
+    }
+
     /// Whether stream output captures SV_ClipDistance and SV_CullDistance: not on
     /// vkd3d-proton (a device that answers its `ID3D12DeviceExt`), whose dxil-spirv gives
     /// the clip and cull builtins no transform feedback offset
@@ -692,6 +821,40 @@ pub fn stub_shader(dxil: Vec<u8>) -> HostShader {
     }
 }
 
+/// [`Host::sampled_level`]'s: the texture at view heap index 0 sampled at its
+/// middle with the four floats of the raw view at 1, its red to the raw view at 2.
+fn sampled_level_cs() -> HostShader {
+    use super::bitcode::{Attr, Cast, Term};
+    let mut s = super::shader::Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    s.flags |= super::shader::flags::RAW_BUFFERS;
+    let b = s.entry;
+    let (i32t, void, res_ret) = (s.t.i32, s.t.void, s.t.res_ret);
+    let (zero, one, two) = (s.m.i32(0), s.m.i32(1), s.m.i32(2));
+    let texture = s.heap_handle(b, zero, false, false, (2, 0x409));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let input = s.heap_handle(b, one, false, false, (11, 0));
+    let output = s.heap_handle(b, two, false, false, (11 | 0x1000, 0));
+    let (iu, fu, half, align) = (s.m.undef(i32t), s.m.undef(s.t.f32), s.m.f32(0.5f32.to_bits()), s.m.i32(4));
+    let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+    let all = s.m.i8(0xF);
+    let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[input, zero, iu, all, align]);
+    let g: Vec<_> = (0..4)
+        .map(|c| {
+            let x = s.m.extract(b, r, c);
+            s.m.cast(b, Cast::Bitcast, x, s.t.f32)
+        })
+        .collect();
+    let args = [texture, sampler, half, half, fu, fu, iu, iu, iu, g[0], g[1], fu, g[2], g[3], fu, fu];
+    let r = s.op(b, "sampleGrad.f32", Attr::ReadOnly, res_ret, 63, &args);
+    let x = s.m.extract(b, r, 0);
+    let x = s.m.cast(b, Cast::Bitcast, x, i32t);
+    let red = s.m.i8(1);
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[output, zero, iu, x, iu, iu, iu, red, align]);
+    s.m.terminate(b, Term::Ret);
+    HostShader { stage: crate::native::HwStage::Cs, ..stub_shader(s.finish()) }
+}
+
 /// A shader whose outputs are zeros, or with `pass` the inputs of their rows.
 fn stub(pixel: bool, outputs: Vec<SigElement>, pass: bool) -> HostShader {
     use super::bitcode::{Attr, Cast, Term};
@@ -821,5 +984,26 @@ pub fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RES
                 StateAfter: to,
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The probe reads the level the gradients ask for, and tells the two orders apart.
+    #[test]
+    fn a_level_is_read_for_each_gradient_order() {
+        let _lock = super::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for warp in [true, false] {
+            let Ok(host) = super::adapter(warp) else { continue };
+            let level = |dx, dy| host.sampled_level(dx, dy).unwrap();
+            let step = 0.0625;
+            // One texel in u across x, one across y: level 0 in either order.
+            assert_eq!(level([step, 0.0], [0.0; 2]), 0.0);
+            // Two texels in v across y: level 1 in either order.
+            assert_eq!(level([0.0; 2], [0.0, step]), 1.0);
+            let (dv_dx, du_dy) = (level([0.0, step], [0.0; 2]), level([0.0; 2], [step, 0.0]));
+            println!("warp={warp} dv/dx level {dv_dx}, du/dy level {du_dy}, transposed {}", host.transposes_gradients());
+            assert_eq!((dv_dx, du_dy), if host.transposes_gradients() { (0.0, 1.0) } else { (1.0, 0.0) });
+        }
     }
 }

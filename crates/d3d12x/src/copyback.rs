@@ -223,14 +223,11 @@ pub(crate) struct DirectOverwrite {
 /// readback objects' ranges they wrote (`readbacks`), leaving each texture
 /// in the layouts it has. Called once the runs' layouts are applied
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
-/// layouts are those the runs leave it in. The textures it takes to the
-/// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// layouts are those the runs leave it in.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
-    moved: &mut Vec<usize>,
     direct: &[DirectOverwrite],
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
@@ -253,9 +250,6 @@ pub(crate) fn behind(
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
-        }
         to.extend(there);
         from.extend(back);
     }

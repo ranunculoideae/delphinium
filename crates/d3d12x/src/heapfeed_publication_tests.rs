@@ -64,25 +64,15 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
     let mut expected = ram.to_vec();
     expected[GAP].fill(0xd6);
     assert!(fill(&target));
-    assert_eq!(queued_count(), 2, "initial DMA omits the protected gap");
+    assert_eq!(feed().queued.len(), 2, "initial DMA omits the protected gap");
     ram.fill(0xee);
     verify(&expected, None);
     assert!(!queued());
 
-    for (a, b, value, commands) in [
-        (700, 1100, 0x31, 1),
-        (720, 920, 0x42, 1),
-        (830, 1320, 0x53, 2),
-        (740, 890, 0x64, 3),
-    ] {
+    for (a, b, value) in [(700, 1100, 0x31), (720, 920, 0x42), (830, 1320, 0x53), (740, 890, 0x64)] {
         ram[a..b].fill(value);
         expected[a..b].fill(value);
         written(address + a, b - a, Event::WriteBack);
-        assert_eq!(
-            queued_count(),
-            commands,
-            "only the newest pending snapshot may be patched"
-        );
     }
     ram[GAP.start - 19..GAP.end + 27].fill(0x78);
     expected[GAP.start - 19..GAP.start].fill(0x78);
@@ -101,6 +91,16 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
         expected[a..a + n].fill(value);
     }
     ram.fill(0x99);
+    verify(&expected, None);
+
+    // Another thread's newer bytes stay on top when this thread goes on to the range beside its own.
+    ram[4096..4608].fill(0x11);
+    written(address + 4096, 256, Event::WriteBack);
+    ram[4096..4352].fill(0x22);
+    std::thread::scope(|s| { s.spawn(|| written(address + 4096, 256, Event::WriteBack)); });
+    written(address + 4352, 256, Event::WriteBack);
+    expected[4096..4352].fill(0x22);
+    expected[4352..4608].fill(0x11);
     verify(&expected, None);
 
     // Detach a production batch and defer its copy, then publish again
@@ -174,24 +174,6 @@ fn published_heap_snapshots_survive_overwrites_and_preserve_gpu_gaps() {
     shadow::unregister(address, address as u64);
     assert!(regions::untake(address));
     assert_ne!(unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) }, 0);
-}
-
-#[test]
-#[ignore = "requires a fresh process to inspect thread-local writer slots"]
-fn per_thread_slots_are_independent() {
-    with_thread_slot(|s| {
-        let slot_a = std::ptr::from_ref(s) as usize;
-        let _guard = s.feed.lock().unwrap_or_else(|e| e.into_inner());
-        let slot_b = std::thread::spawn(|| {
-            with_thread_slot(|other| {
-                assert!(other.feed.try_lock().is_ok(), "another thread's slot must not be blocked");
-                std::ptr::from_ref(other) as usize
-            })
-        })
-        .join()
-        .unwrap();
-        assert_ne!(slot_a, slot_b);
-    });
 }
 
 #[test]
@@ -347,4 +329,62 @@ fn scatter_debug_layer_multi_queue_repro() {
     shadow::unregister(address, address as u64);
     assert!(regions::untake(address));
     assert_ne!(unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+#[ignore = "requires D3D12 and a fresh process for the singleton title heap"]
+fn a_write_never_lands_after_a_later_one_of_another_thread() {
+    use crate::{regions, shadow};
+    use std::sync::atomic::AtomicUsize;
+    use windows_sys::Win32::System::Memory::*;
+
+    const SIZE: usize = 2 << 20;
+    const TURNS: usize = 300_000;
+    let address = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert!(regions::take(address, SIZE));
+    shadow::register(address, address as u64, SIZE as u64);
+    hooked();
+    assert!(fill(&shadow::find(address as u64, SIZE as u64).unwrap()));
+    let _ = take_for_send(u64::MAX);
+    // Two threads write the same bytes in turn, others write elsewhere, submissions drain meanwhile.
+    let turn = AtomicUsize::new(0);
+    let mut last = 0;
+    std::thread::scope(|s| {
+        for t in 0..8usize {
+            let turn = &turn;
+            s.spawn(move || loop {
+                let i = turn.load(Ordering::Acquire);
+                if i >= TURNS {
+                    break;
+                }
+                if matches!(t, 0 | 7) {
+                    if i % 2 == t % 2 {
+                        unsafe { (address as *mut u64).write_volatile(i as u64 + 1) };
+                        written(address, 8, Event::WriteBack);
+                        turn.store(i + 1, Ordering::Release);
+                    }
+                } else {
+                    written(address + t * 4096, 64, Event::WriteBack);
+                    std::thread::yield_now();
+                }
+            });
+        }
+        while turn.load(Ordering::Acquire) < TURNS || queued() {
+            for q in take_for_send(u64::MAX).into_iter().flat_map(|(batch, _)| batch).filter(|q| q.at == 0) {
+                let mut data = std::ptr::null_mut();
+                let value = unsafe {
+                    q.buffer.Map(0, None, Some(&mut data)).unwrap();
+                    let value = data.cast::<u8>().add(q.offset as usize).cast::<u64>().read_unaligned();
+                    q.buffer.Unmap(0, None);
+                    value
+                };
+                if value < last {
+                    turn.store(TURNS, Ordering::Release);
+                    panic!("write {value} is sent after write {last}");
+                }
+                last = value;
+            }
+        }
+    });
+    assert_eq!(last, TURNS as u64);
 }

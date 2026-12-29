@@ -5096,6 +5096,31 @@ pub mod tests {
         encode_buffer_descriptor(&BufferDescriptor { base, stride, num_records, dst_sel, format, oob_select, ..BufferDescriptor::default() })
     }
 
+    /// The groups CS_InitFrameCompute (4e7bba07ffbe5625) asks for a particle count, with the
+    /// floor `by_hash::CODE` puts before the sum: none for a count below zero, which without
+    /// it is 2^26 groups and hangs the card; the title's own for every other count.
+    #[test]
+    fn particle_groups_of_a_negative_count_are_none() {
+        let sum = [vop2("v_add_nc_u32", 1, 128 + 63, 1), vop2("v_lshrrev_b32", 10, k(6), 1)];
+        assert_eq!(sum, [0x4A02_02BF, 0x2C14_0286]);
+        let groups = |count: i32, floor: &[u32]| {
+            let mut w = vec![vop1("v_mov_b32", 1, LIT), count as u32];
+            w.extend(floor);
+            w.extend(sum);
+            w.extend(store(10, 0));
+            out(&run(&w, false, 1), 0, 0)
+        };
+        let floor = [vop2("v_max_i32", 1, k(0), 1)];
+        assert_eq!(floor, [0x2402_0280]);
+        for count in [0, 1, 64, 65, 100_000] {
+            assert_eq!(groups(count, &floor), groups(count, &[]));
+        }
+        for count in [-1, -64, -500, i32::MIN] {
+            assert_eq!(groups(count, &floor), 0);
+        }
+        assert_eq!(groups(-500, &[]), 0x03FF_FFF8 + 1);
+    }
+
     #[test]
     fn deferred_normals_replay_only_near_midpoint_reciprocal_roots() {
         for (input, host) in [(0x2e344a11, 0x481886c0), (0x3e5dd463, 0x4009816a), (0x3d021d66, 0x40b38acd), (0x38e2ddd5, 0x42c04a95)] {

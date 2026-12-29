@@ -294,11 +294,6 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
-    #[cfg(test)]
-    pub(crate) fn from_host(host: crate::host::HostList) -> Self {
-        Self { host: Box::new(host), _uploads: Vec::new(), _state: None }
-    }
-
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -378,8 +373,7 @@ fn fresh_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list_of(alloc_kind).ok()?;
-            list.mark_title();
+            let list = h.new_list_of(alloc_kind).ok()?;
             Some(Box::new(list))
         }),
     }
@@ -392,8 +386,7 @@ fn fresh_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
 fn spare_list(alloc_kind: usize) -> Option<Box<crate::host::HostList>> {
     idle_list(alloc_kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list_of(alloc_kind).ok()?;
-            list.mark_title();
+            let list = h.new_closed_list_of(alloc_kind).ok()?;
             Some(Box::new(list))
         })
     })
@@ -879,11 +872,10 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| {
-            let mut list = h.new_list_of(alloc_kind_for(kind)).ok().or_else(|| {
+            let list = h.new_list_of(alloc_kind_for(kind)).ok().or_else(|| {
                 tracing::warn!(kind, "command lists: no host command list");
                 None
             })?;
-            list.mark_title();
             Some(Box::new(list))
         }),
         state: {
@@ -1062,7 +1054,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             host.push(UAV_BARRIER);
         }
         if !host.is_empty() {
-            list.noted_barrier();
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never

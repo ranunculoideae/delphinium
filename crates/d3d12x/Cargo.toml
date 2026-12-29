@@ -17,7 +17,7 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
-shaders.workspace = true
+shaders = { workspace = true, features = ["host"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
@@ -37,9 +37,6 @@ windows = { workspace = true, features = [
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
-
-[dev-dependencies]
-shaders = { workspace = true, features = ["host"] }
 
 [lints]
 workspace = true

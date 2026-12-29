@@ -840,6 +840,7 @@ fn run(o: Options) -> Result<()> {
     let host_wave = hosts[0].wave_lanes().map_or(0, |l| l.1);
     shaders::emit::set_host_max_wave(host_wave);
     shaders::emit::set_nvidia_wine(hosts[0].is_nvidia_wine());
+    shaders::emit::set_transposed_gradients(shaders::emit::nvidia_wine() && hosts[0].transposes_gradients());
     let warp = adapter(true).ok();
     // SAFETY: plain calls on live devices.
     if warp.as_ref().is_some_and(|w| unsafe { w.device.GetAdapterLuid() == hosts[0].device.GetAdapterLuid() }) {
@@ -1303,6 +1304,7 @@ fn host_only(bytes: &[u8], seeds: &[u64], card: bool, dump_to: Option<&Path>) ->
     let device = if card { "hardware" } else { "WARP" };
     let first = adapter(!card);
     shaders::emit::set_nvidia_wine(first.as_ref().is_ok_and(|h| h.is_nvidia_wine()));
+    shaders::emit::set_transposed_gradients(shaders::emit::nvidia_wine() && first.as_ref().is_ok_and(|h| h.transposes_gradients()));
     if let Some(dir) = dump_to {
         let o = caught(|| match diff::shaped(bytes) {
             Ok(shaped) => {

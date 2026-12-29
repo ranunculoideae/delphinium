@@ -183,16 +183,16 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
-    mirror_at(handle, by, None, false);
+    mirror_at(handle, by, false);
 }
 
-fn mirror_at(handle: u64, by: host::By, view: Option<&View>, again: bool) {
+fn mirror_at(handle: u64, by: host::By, again: bool) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_written(index, handle, by, view, again);
+            host.make_from(index, handle, by, again);
         }
         return;
     }
@@ -202,7 +202,7 @@ fn mirror_at(handle: u64, by: host::By, view: Option<&View>, again: bool) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_written(index, handle, by, view, again);
+                host.make_from(index, handle, by, again);
             }
         }
     }
@@ -275,7 +275,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
         return;
     };
     if let Some(Some(host)) = heap.host.get() {
-        host.mirror_written(index, handle, by, None, true);
+        host.make_from(index, handle, by, true);
     }
 }
 
@@ -1083,7 +1083,7 @@ fn record(handle: u64, view: View) {
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
-    mirror_at(handle, host::By::Write, Some(&view), false);
+    mirror_at(handle, host::By::Write, false);
 }
 
 /// Writes the record words of view entry `i` of `generation` at `handle`
@@ -1594,7 +1594,7 @@ fn placed_record(handle: u64, view: View) {
     // squares until something makes the slot again, seen at load-in). The
     // title's create always makes the slot, as every create did when the
     // padding made each record new.
-    mirror_at(handle, host::By::Write, Some(&view), true);
+    mirror_at(handle, host::By::Write, true);
 }
 
 /// Device method.

@@ -23,7 +23,6 @@ pub(crate) const TOUCH_ORDER: usize = 10;
 pub(crate) const SEND: usize = 11;
 pub(crate) const BUF_OWNED: usize = 12;
 pub(crate) const BUF_HEAP: usize = 13;
-pub(crate) const BUF_COPY_PLAN: usize = 14;
 pub(crate) const BUF_COPY_REC: usize = 15;
 pub(crate) const DRAW_BIND: usize = 16;
 pub(crate) const DRAW_INPUT: usize = 17;
@@ -95,10 +94,7 @@ static PHASE_NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static PHASE_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static TBL_COUNT: [AtomicU64; TBL_COUNTERS] = [const { AtomicU64::new(0) }; TBL_COUNTERS];
 static SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static COALESCED: AtomicU64 = AtomicU64::new(0);
-static COPY_WAIT: AtomicU64 = AtomicU64::new(0);
-static XQUEUE_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static BUF_COPIES: AtomicU64 = AtomicU64::new(0);
+static XQUEUE_WAIT: AtomicU64 = AtomicU64::new(0);
 static CARD_CLOCK_SUM: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 #[inline]
@@ -234,31 +230,9 @@ pub(crate) fn submitted(queue: usize) {
 }
 
 #[inline]
-pub(crate) fn coalesced(n: u64) {
-    if n > 0 && on() {
-        COALESCED.fetch_add(n, Ordering::Relaxed);
-    }
-}
-
-#[inline]
-pub(crate) fn copy_wait() {
+pub(crate) fn xqueue_wait() {
     if on() {
-        COPY_WAIT.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-#[inline]
-pub(crate) fn xqueue_wait(why: usize) {
-    if on() {
-        let idx = why.min(XQUEUE_WHY.len() - 1);
-        XQUEUE_WHY[idx].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-#[inline]
-pub(crate) fn buf_copies(n: u64) {
-    if n > 0 && on() {
-        BUF_COPIES.fetch_add(n, Ordering::Relaxed);
+        XQUEUE_WAIT.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -280,25 +254,21 @@ pub(crate) fn report(frames: f64) {
     let ms = |slot: usize| PHASE_NS[slot].swap(0, Ordering::Relaxed) as f64 / 1_000_000.0 / frames;
     let g = SUBMITS[0].swap(0, Ordering::Relaxed) as f64 / frames;
     let c = SUBMITS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-    let coal = COALESCED.swap(0, Ordering::Relaxed) as f64 / frames;
-    let cw = COPY_WAIT.swap(0, Ordering::Relaxed) as f64 / frames;
-    let xq = [0, 1, 2, 3, 4].map(|i| XQUEUE_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    let xq_tot: f64 = xq.iter().sum();
-    let buf_copies = BUF_COPIES.swap(0, Ordering::Relaxed) as f64 / frames;
+    let xq = XQUEUE_WAIT.swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::info!(
-        "profile (ms/frame): submits {:.1}/f (G {:.1}, C {:.1}, coalesced {:.1}) | lock {:.2}, settle {:.2}, sweep {:.2}, ask_once {:.2}, deferred {:.2}, snapshots {:.2}, tex_send {:.2}, open_uses {:.2}, buf_uploads {:.2}, card_before {:.2}, touch_order {:.2}, send {:.2}",
-        g + c, g, c, coal,
+        "profile (ms/frame): submits {:.1}/f (G {:.1}, C {:.1}) | lock {:.2}, settle {:.2}, sweep {:.2}, ask_once {:.2}, deferred {:.2}, snapshots {:.2}, tex_send {:.2}, open_uses {:.2}, buf_uploads {:.2}, card_before {:.2}, touch_order {:.2}, send {:.2}",
+        g + c, g, c,
         ms(LOCK), ms(SETTLE), ms(SWEEP), ms(ASK_ONCE), ms(DEFERRED),
         ms(SNAPSHOTS), ms(TEX_SEND), ms(OPEN_USES), ms(BUF_UPLOADS),
         ms(CARD_BEFORE), ms(TOUCH_ORDER), ms(SEND),
     );
     tracing::info!(
-        "profile (buf_uploads): owned {:.2} ms, heap {:.2} ms, copy_plan {:.2} ms, copy_rec {:.2} ms, copies {:.0}/f",
-        ms(BUF_OWNED), ms(BUF_HEAP), ms(BUF_COPY_PLAN), ms(BUF_COPY_REC), buf_copies,
+        "profile (buf_uploads): owned {:.2} ms, heap {:.2} ms, copy_rec {:.2} ms",
+        ms(BUF_OWNED), ms(BUF_HEAP), ms(BUF_COPY_REC),
     );
     tracing::info!(
-        "profile (waits/frame): copy_waits {:.1}, xqueue_waits {:.1} (title {:.1}, shared {:.1}, send {:.1}, untold {:.1}, other {:.1})",
-        cw, xq_tot, xq[0], xq[1], xq[2], xq[3], xq[4],
+        "profile (waits/frame): xqueue_waits {:.1}",
+        xq,
     );
     let cnt = |slot: usize| PHASE_COUNT[slot - DRAW_BIND].swap(0, Ordering::Relaxed) as f64 / frames;
     let tc = |slot: usize| TBL_COUNT[slot].swap(0, Ordering::Relaxed) as f64 / frames;

@@ -118,7 +118,7 @@ pub(crate) mod by_hash;
 mod feedback;
 mod pixel_loops;
 pub use pixel_loops::extended_pixel_loop;
-pub use by_hash::{code_key, rules_for, nvidia_wine, set_nvidia_wine};
+pub use by_hash::{code_key, rules_for, nvidia_wine, set_nvidia_wine, set_transposed_gradients, transposed_gradients};
 pub mod census;
 pub mod sites;
 /// The container writer, for `shader-diff` (a console container's signatures: its tests' and
@@ -591,6 +591,16 @@ fn emit_forms(
     }
     // (the blocks the form above named are not this one's: the retry below widens this one's)
     lower::take_needs();
+    if rule == Some(by_hash::Rule::WaveScalars) {
+        let escapes = lower::scalar_escapes(p, st).unwrap_or_default();
+        let blocks: Vec<usize> = (0..p.blocks.len()).filter(|&b| escapes.iter().any(|e| e.0 == p.blocks[b].offset)).collect();
+        let wide = lower::branches_around_of(p, st, res, &blocks).unwrap_or_default();
+        let again = widen_with(c, native, p, false, wide, Some((st, io, res)));
+        if matches!(&again, Ok((_, wave)) if *wave != Some(64) || !host_uses_wave32()) {
+            return again.map(|(shader, _)| shader);
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every

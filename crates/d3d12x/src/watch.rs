@@ -279,18 +279,6 @@ fn ask_kernel(found: &mut Vec<usize>, written: &mut BTreeMap<usize, u64>, now: u
     true
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
-}
-
 /// Drains fresh 4 KiB write-watch hits for `[start, end)` directly from the
 /// kernel (bypassing the `ahead` cache) while recording every hit into the
 /// 64 KiB journal so mirrored buffers never lose a dirty bit. Also includes

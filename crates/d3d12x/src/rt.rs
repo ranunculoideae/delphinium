@@ -746,9 +746,6 @@ const C_SCRATCH_NONE: usize = 48;
 const C_SCRATCH_NOT_OWNED: usize = 49;
 const C_SCRATCH_SHORT: usize = 50;
 const C_SCRATCH_UNALIGNED: usize = 51;
-/// Updates of a structure whose update before left another compacted size than its full
-/// build's ([`Structure::resized`]).
-const C_UPDATE_RESIZED: usize = 52;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
 const C_REFUSED: usize = 53;
@@ -879,8 +876,6 @@ struct Structure {
     /// and its qword), kept through its updates: the size the title is given (only a full build
     /// asks) and sizes a compaction copy's destination from.
     compacted: Option<(Arc<PostBuild>, u32)>,
-    /// An updated structure: where the card writes its newest update's compacted size.
-    updated: Option<(Arc<PostBuild>, u32)>,
 }
 
 impl Structure {
@@ -892,28 +887,12 @@ impl Structure {
         unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
     }
 
-    /// The size a compaction copy recorded now compacts it to, if the card has written it: not
-    /// 0 and no more than the structure. The copy reads the structure as its newest update left
-    /// it: that update's compacted size once the card has run the update, else its full
-    /// build's. The title compacts two fills after the build and updates the structure every
-    /// fill in between, so the copy is recorded before the card has run the last update; the
-    /// build's size is written whenever the title has read it (its readback is that qword, put
-    /// into title memory after the list that wrote it has run, [`size_copied`]). D3D12 keeps an
-    /// update's bytes ("the memory requirement for the output acceleration structure is the
-    /// same as in the input") and does not say an update keeps the compacted size; the title
-    /// takes it to, sizing the copy's destination from the build's. An update's size, written,
-    /// that is larger than that range refuses the copy, counted ([`placed`]); one the card
-    /// writes after the copy's recording is not seen here, and the card's copy takes that size:
-    /// whether updates change it at all is counted ([`Structure::resized`]).
+    /// The size a compaction copy recorded now compacts it to, if the card has written it (it
+    /// has whenever the title has read it: its readback is that qword, [`size_copied`]): not 0
+    /// and no more than the structure. The full build's stands through updates: NVIDIA answers
+    /// an update's ask with the build's size and AMD does not answer it (`examples/rtsize.rs`).
     fn compacted_size(&self) -> Option<u64> {
-        let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
-        (n <= self.size).then_some(n)
-    }
-
-    /// Its newest update's compacted size, written, is not its full build's.
-    fn resized(&self) -> bool {
-        let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
-        matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
+        self.compacted.as_ref().map(Self::qword).filter(|&n| n != 0 && n <= self.size)
     }
 }
 
@@ -1254,7 +1233,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
-        list.mark_rt_read();
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -1911,7 +1889,6 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         for (title, now) in s.by_handle.values() {
             if let Some(now) = now {
                 shown += 1;
-                list.mark_rt_read();
                 list.keep(&now.resource);
                 keep_span(list, &now.span);
                 if let Some(holds) = &now.holds {
@@ -2337,9 +2314,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
         // compacted again; a clone keeps the source's flags and compacted size.
-        let (updatable, compactable, compacted, updated) = match compact {
-            Some(_) => (from.updatable, false, None, None),
-            None => (from.updatable, from.compactable, from.compacted.clone(), from.updated.clone()),
+        let (updatable, compactable, compacted) = match compact {
+            Some(_) => (from.updatable, false, None),
+            None => (from.updatable, from.compactable, from.compacted.clone()),
         };
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -2370,7 +2347,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        l.noted_barrier();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
@@ -2401,7 +2377,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
-        l.mark_rt_write();
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -2422,7 +2397,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 ranges,
                 compactable,
                 compacted,
-                updated,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3548,7 +3522,7 @@ fn record_jobs(ready: &'static Ready, l: &HostList, calls: &mut Calls, rehydrate
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| compactable && (!updating || !job.posts.is_empty())).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3556,13 +3530,8 @@ fn record_jobs(ready: &'static Ready, l: &HostList, calls: &mut Calls, rehydrate
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
-            // (an update keeps the full build's qword of the structure it updates, and its own
-            // is its newest update's, [`Structure::compacted_size`])
-            if updating && now.is_some_and(Structure::resized) {
-                C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
-            }
-            let (compacted, updated) =
-                if updating { (now.and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // An update keeps the full build's qword of the structure it updates.
+            let compacted = if updating { now.and_then(|s| s.compacted.clone()) } else { slot };
             put(
                 m,
                 job.dest,
@@ -3579,7 +3548,6 @@ fn record_jobs(ready: &'static Ready, l: &HostList, calls: &mut Calls, rehydrate
                     ranges,
                     compactable,
                     compacted,
-                    updated,
                 },
             );
             descs.push((
@@ -3630,7 +3598,6 @@ fn record_jobs(ready: &'static Ready, l: &HostList, calls: &mut Calls, rehydrate
         let was = if p.ran.swap(true, Ordering::Relaxed) { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_COMMON };
         before.push(transition(&p.resource, was, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    l.mark_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     if !writes.is_empty() {
         l.used_pipeline("[layer: position copies]");

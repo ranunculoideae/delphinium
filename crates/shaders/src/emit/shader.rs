@@ -1065,7 +1065,7 @@ impl Shader {
         // forming the inverse square root residual in the Octa passes.
         // Trail readback sums four clamped samples with an exact 1/4
         // weight. Reassociation changes the result even without fusion.
-        if rules.occlusion_depth || rules.ray_prepass.is_some() || rules.skin_roots || (rules.dynamic_particle || (rules.static_particle() && super::lower::under_wine())) || rules.skin_frame.is_some() || rules.trail_readback || rules.alpha_blur || rules.star_hash || rules.spline_estimate || (rules.water_seed.is_some() && super::lower::under_wine()) || rules.pre_skin_hit || (rules.interior_color && super::lower::under_wine()) || rules.ray_miss || rules.volumetric_miss || rules.octa_projection {
+        if rules.occlusion_depth || rules.ray_prepass.is_some() || rules.skin_roots || (rules.particle_roots && super::lower::under_wine()) || rules.skin_frame.is_some() || rules.trail_readback || rules.alpha_blur || rules.star_hash || rules.spline_estimate || (rules.water_seed.is_some() && super::lower::under_wine()) || rules.pre_skin_hit || (rules.interior_color && super::lower::under_wine()) || rules.ray_miss || rules.volumetric_miss || rules.octa_projection {
             // For pre-skin hits, keep the two fused subtractions forming
             // the third barycentric weight (1 - u/4095 - v/4095).
             let factor = rules.pre_skin_hit.then_some((-1.0f32 / 4095.0).to_bits());

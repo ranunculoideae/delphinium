@@ -50,7 +50,7 @@
 //! - **Bytes up.** At the making the system copy's bytes are read into
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
-//!   to the copy queue ahead of the next host submission, which runs behind
+//!   to the graphics queue ahead of the next host submission, which runs behind
 //!   them (`Host::send_buffer_uploads`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
@@ -130,8 +130,7 @@ const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
+/// (a mapping is an operation on the graphics queue), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
@@ -802,7 +801,6 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     let (to, offset_in) = to;
     s.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
         offset,
@@ -1137,7 +1135,6 @@ mod at {
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
-    pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
     pub(super) const COUNTS: usize = 56;
 }
@@ -1148,12 +1145,6 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 #[inline]
 fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
-}
-
-/// The copy queue was told to wait for tile mappings of the pieces'
-/// buffers before a submission's copies (`Host::copies_behind_tiles`).
-pub(crate) fn copies_waited() {
-    add(COPY_WAITS, 1);
 }
 
 /// The rectangle expansion found a piece's system copy gone at submission

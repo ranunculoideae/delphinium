@@ -12,9 +12,9 @@ use windows::core::Interface;
 
 use super::{
     BUDGET_SPENT, CARD_PASSES, CLAMP_NOTES, COPY_BACK, DIRECT_UPLOAD_BYTES, FINISHED,
-    HEAP_UPLOAD_BYTES, Host, HostList, MESH_GROUPS, ON_EVERY_REPORT, PREPARING, SCRATCH_ON_CARD,
-    SNAPSHOT_QUEUE_BYTES, STAGED_SHADOW_BYTES, SUBMISSION_US, WHY_SYNC, busy_text,
-    card_clock_line, card_memory_line, copy_line, host_if_initialized, late_line,
+    Host, HostList, MESH_GROUPS, ON_EVERY_REPORT, PREPARING, SCRATCH_ON_CARD,
+    STAGED_SHADOW_BYTES, SUBMISSION_US, WHY_SYNC, busy_text,
+    card_clock_line, card_memory_line, host_if_initialized, late_line,
     present_ahead, presents_ahead_line, prof, retire_release, settle_now, transition,
 };
 
@@ -371,7 +371,6 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
-        copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -410,8 +409,6 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
-        let [picked_views, picked_copies] =
-            [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -468,32 +465,8 @@ impl Meter {
                 );
             }
             crate::allocators::log(line_frames);
-            {
-                let why = [0, 1, 2, 3, 4].map(|i| {
-                    crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / line_frames
-                });
-                let freed = [0, 1].map(|i| {
-                    crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64
-                        / line_frames
-                });
-                // The sweep is a diagnostics build's (`crate::draw`'s pass).
-                let sweep = "no sweep in this build";
-                tracing::debug!(
-                    "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
-                     view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
-                     {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
-                     written)",
-                    why[0],
-                    why[1],
-                    why[2],
-                    why[3],
-                    freed[0],
-                    freed[1],
-                );
-            }
             tracing::debug!(
-                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
+                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
@@ -529,8 +502,6 @@ impl Meter {
                 direct_upload_bytes = DIRECT_UPLOAD_BYTES.load(Ordering::Relaxed),
                 direct_download_bytes = crate::section_ram::DIRECT_DOWNLOAD_BYTES.load(Ordering::Relaxed),
                 staged_shadow_upload_bytes = STAGED_SHADOW_BYTES.load(Ordering::Relaxed),
-                fed_heap_upload_bytes = HEAP_UPLOAD_BYTES.load(Ordering::Relaxed),
-                snapshot_copy_queue_bytes = SNAPSHOT_QUEUE_BYTES.load(Ordering::Relaxed),
                 "GPU buffer transfers since launch"
             );
             crate::shadow::memory_line();
@@ -807,7 +778,6 @@ fn present_back_end_transitions(
 #[cfg(test)]
 mod present_back_transitions_tests {
     use super::*;
-    use super::super::{TexUse, Touch, meet};
 
     fn post_frame_back_state(whole: bool, drawn: bool, capture: bool) -> D3D12_RESOURCE_STATES {
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -856,23 +826,6 @@ mod present_back_transitions_tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn present_touch_orders_compute_writes_to_presented_textures() {
-        let mut present = Touch { from: 4, ..Touch::default() };
-        present.textures.insert(0x1000, TexUse { write: false, bracket: true });
-        present.textures.insert(0x2000, TexUse { write: false, bracket: true });
-
-        let mut compute_writes_shown = Touch::default();
-        compute_writes_shown.textures.insert(0x1000, TexUse { write: true, bracket: false });
-        let shared = meet(&present, &compute_writes_shown);
-        assert!(shared.order);
-
-        let mut compute_writes_other = Touch::default();
-        compute_writes_other.textures.insert(0x3000, TexUse { write: true, bracket: false });
-        let disjoint = meet(&present, &compute_writes_other);
-        assert!(!disjoint.order);
     }
 }
 
@@ -1060,9 +1013,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             copy.close();
-            let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
-                .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-            let flown = self.execute_own(copy, textures);
+            let flown = self.execute_own(copy);
             p.ahead[slot].1 = flown;
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.

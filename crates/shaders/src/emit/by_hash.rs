@@ -162,6 +162,12 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+    /// A console compute program with a branch on a lane mask whose sides leave different
+    /// scalars for the code behind it (`lower::scalar_escapes`): the whole wave takes such
+    /// branches together, on every host. Taken per lane, a lane outside EXEC goes the way its
+    /// clear bit says and reads other scalars than the wave: `CS_EntityFireResolve_Scalarized`
+    /// walked a list its object does not have, to the iteration limit.
+    WaveScalars,
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
@@ -300,8 +306,6 @@ pub(super) struct Lowering {
     pub skin_roots: bool,
     /// Keep normalized directions from shortening the emitted particle vector.
     pub particle_roots: bool,
-    /// Dynamic mesh emitters rotate before normalizing the direction.
-    pub dynamic_particle: bool,
     /// Preserve the projected coordinates of two mirrored mesh variants.
     pub mirror_frame: bool,
     /// Projection multiply-adds with mixed fusion on native Windows draws.
@@ -497,12 +501,6 @@ impl Lowering {
             0x244 | 0x260 | 0x274 | 0x290 | 0x2a4 | 0x2c0 |
             0x404..=0x4c8 | 0x5dc | 0x5f4)
     }
-
-    // Static model and box emitters need the compensated f32 root and
-    // angle paths. Keep the dynamic mesh rotation on its existing path.
-    pub(super) fn static_particle(&self) -> bool {
-        self.particle_roots && !self.dynamic_particle
-    }
 }
 
 static NVIDIA_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -516,6 +514,19 @@ pub fn set_nvidia_wine(enabled: bool) {
 /// Whether translations target NVIDIA through Wine. Include this in the shader cache key.
 pub fn nvidia_wine() -> bool {
     NVIDIA_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static TRANSPOSED_GRADIENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set beside [`set_nvidia_wine`], from what the device was seen to do
+/// (`host::Host::transposes_gradients`).
+pub fn set_transposed_gradients(transposed: bool) {
+    TRANSPOSED_GRADIENTS.store(transposed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the device exchanges dv/dx and du/dy on 2D SampleGrad. Include this in the shader cache key.
+pub fn transposed_gradients() -> bool {
+    TRANSPOSED_GRADIENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn pedestrian_mesh(h: u64, nvidia_wine: bool, wave32: bool) -> bool {
@@ -573,7 +584,6 @@ pub(super) fn program_lowering(h: u64, program: Option<&crate::native::NativePro
     {
         let dynamic = io.lds_bytes() > 512;
         rules.particle_roots = super::feedback::particle_emitter(&p.code, dynamic, super::lower::under_wine());
-        rules.dynamic_particle = dynamic && rules.particle_roots;
     }
     if let Some(p) = program
         && let crate::native::StageIo::Cs(io) = &p.io
@@ -728,7 +738,7 @@ pub(super) fn lowering(h: u64) -> Lowering {
             0xafbd83c8d3eb99c3 if !super::lower::under_wine() => Some(0xc88),
             _ => None,
         },
-        octa_projection: matches!(h, 0x2c4d89e197c8d862 | 0x6177c7e549659db2 | 0x6298b7be286f8d88 | 0x3e7798eea89d629b | 0x45f081396c2c59ba) && super::lower::under_wine(),
+        octa_projection: matches!(h, 0x2c4d89e197c8d862 | 0x6177c7e549659db2 | 0x6298b7be286f8d88 | 0x3e7798eea89d629b | 0x45f081396c2c59ba | 0x0bd4d80ad23b106b) && super::lower::under_wine(),
         patch_decode: h == 0x13bb8f0b03f87385 && !super::lower::under_wine(),
         probe_endpoints: None,
         probe_indices: None,
@@ -747,7 +757,6 @@ pub(super) fn lowering(h: u64) -> Lowering {
         unpack_normal: h == 0x64fe9fa3cb71d57f && super::lower::under_wine(),
         bvh_angles: matches!(h, 0x81dc252c4d183e30 | 0x6b39336022e5e663 | 0x72f552f4553fb5f9)
             && super::lower::under_wine(),
-        dynamic_particle: false,
         transform_scale: match h {
             // Pose normalization and inverse weight both feed the packed position.
             0xda1656ad2910e4c7 if super::host_uses_wave32() && super::lower::under_wine() =>
@@ -970,7 +979,6 @@ thread_local! {
             pedestrian: false,
             skin_roots: false,
             particle_roots: false,
-            dynamic_particle: false,
             mirror_frame: false,
             mesh_projection: &[],
             pose_terms: false,
@@ -1156,6 +1164,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::WaveScalars => 5,
         });
         any = true;
     }
@@ -1165,7 +1174,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             fire_swizzle,
             probe_endpoints, probe_indices, pedestrian,
-            dynamic_particle, mirror_frame, mesh_projection, pose_terms, transform_scale,
+            mirror_frame, mesh_projection, pose_terms, transform_scale,
             water_wave32, water_extrema, wet_sum, glass_sum, particle_sum, color_logs, deferred_srgb, volume_weight, packed_uv, shadow_mask_rne, occlusion_depth, histogram_depth, histogram_luminance, aces_transform, decal_trail_rne, alpha_blur, probe_filter_rne, trail_coords, trail_readback, skin_frame, skin_roots, particle_roots, bvh_angles, bvh_velocity, mirror_normal, unpack_normal, scope_bins, weather_depth, transmission_weight, bloom_weights, temporal_static, composite_quad, length_sqrt, hair_sqrt, deferred_roots, tangent_rotation, normal_frame, pre_skin_hit, water_seed, star_hash, dust_normal, wet_normal, wet_skin, underwater_dust_skin, wet_decal, dust_skin, srgb_round_trip, default_decal, ray_miss, voxel_resolve, volumetric_miss, interior_color, octa_pixel_rtz, octa_tint_green, ray_prepass, octa_projection, vfx_rotation, patch_decode, glare_jitter, spline_estimate, footage_hue, blend_start, alike, own_barriers, ordered_views, exchanged_adds, uint_buffer,
             float_joins, recompute, keep_raw_types, material_resolve, layered_resolve, mesh_depth, caustics, skinning, serial_cascade, cube_arrays, water_fallback,
         } = l;
@@ -1382,7 +1391,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(0x6d6972726f7202);
         }
         if particle_roots {
-            f.u64(if dynamic_particle { 0x70617274727103 } else { 0x70617274727102 });
+            f.u64(0x70617274727102);
         }
         if skin_roots {
             f.u64(if super::lower::under_wine() { 0x736b696e02 } else { 0x736b696e04 });
@@ -1853,6 +1862,7 @@ mod tests {
             assert_eq!(!lowering(h).mesh_projection.is_empty(), native);
             assert!(lowering(h ^ 1).transform_scale.is_none());
         }
+        assert_eq!(lowering(0x0bd4d80ad23b106b).octa_projection, crate::emit::lower::under_wine());
     }
 
     #[test]

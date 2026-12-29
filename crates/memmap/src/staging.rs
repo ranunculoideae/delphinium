@@ -61,8 +61,6 @@ struct Arena {
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
-    /// Unpadded end offset of the most recent cut.
-    last_end: usize,
     usage: Usage,
 }
 
@@ -133,10 +131,9 @@ impl<D: UploadDevice> Staging<D> {
             };
             let a = self.arenas[i].as_mut().unwrap();
             a.used = 0;
-            a.last_end = 0;
             self.current = Some(i);
         }
-        Ok(self.cut_current(len, piece))
+        Ok(self.cut_current(piece))
     }
 
     /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
@@ -157,7 +154,7 @@ impl<D: UploadDevice> Staging<D> {
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, last_end: 0, usage: Usage::default() });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -168,7 +165,7 @@ impl<D: UploadDevice> Staging<D> {
         if !self.has_room(piece) {
             self.current = Some(i);
         }
-        Ok(self.cut_current(len, piece))
+        Ok(self.cut_current(piece))
     }
 
     /// [`Staging::cut_with`] of `made` where there is some and it holds the
@@ -191,38 +188,15 @@ impl<D: UploadDevice> Staging<D> {
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
-    fn cut_current(&mut self, len: u64, piece: u64) -> Piece {
+    fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
         a.used += piece;
-        a.last_end = (at + len) as usize;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
-    }
-
-    /// Extends the most recent cut in `arena` by `add_len` bytes when its
-    /// unpadded end matches `expected_end` and the arena has room. Does not
-    /// increment `waiting` because it extends an already-queued entry.
-    pub fn extend_last(&mut self, arena: usize, expected_end: u64, add_len: usize) -> Option<*mut u8> {
-        if add_len == 0 {
-            return None;
-        }
-        let a = self.arenas.get_mut(arena)?.as_mut()?;
-        if a.usage.waiting == 0 || a.last_end as u64 != expected_end {
-            return None;
-        }
-        let new_end = a.last_end.checked_add(add_len)?;
-        if new_end > ARENA as usize {
-            return None;
-        }
-        // SAFETY: `a.last_end + add_len <= ARENA`, inside the arena's mapping.
-        let ptr = unsafe { a.data.add(a.last_end) };
-        a.last_end = new_end;
-        a.used = (new_end as u64).next_multiple_of(16).min(ARENA);
-        Some(ptr)
     }
 
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
@@ -239,18 +213,9 @@ impl<D: UploadDevice> Staging<D> {
     /// Every outstanding cut from this staging pool is part of submission
     /// `number`. The caller drains its whole queue under the writer lock.
     pub fn take_all(&mut self, number: u64) {
-        self.take_all_except(number, None);
-    }
-
-    /// Like [`Staging::take_all`], but leaves one `waiting` reference on
-    /// arena `keep` when the writer thread holds an unlocked in-flight cut
-    /// from that arena.
-    pub fn take_all_except(&mut self, number: u64, keep: Option<usize>) {
-        for (i, arena) in self.arenas.iter_mut().enumerate() {
-            let Some(arena) = arena else { continue };
-            let min_waiting = u32::from(keep == Some(i));
-            if arena.usage.waiting > min_waiting {
-                arena.usage.waiting = min_waiting;
+        for arena in self.arenas.iter_mut().flatten() {
+            if arena.usage.waiting > 0 {
+                arena.usage.waiting = 0;
                 arena.usage.sent_in = arena.usage.sent_in.max(number);
             }
         }

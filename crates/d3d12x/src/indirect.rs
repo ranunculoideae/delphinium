@@ -442,6 +442,26 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
+/// The programs whose indirect dispatches are executed in parts
+/// ([`bound_split`]): by their writer's arithmetic the record can pass
+/// [`PART`] groups in x at a render size the layer gives. Every other
+/// program's record is executed as made: the clamp's barrier keeps the
+/// card from overlapping dispatches the title does not order.
+/// By hash, in order.
+pub(crate) const OVER: &[&str] = &[
+    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 2560x1440, 154,800 at 3440x1440, 259,200 at 2160p
+    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
+    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 2560x1440, 154,800 at 3440x1440, 259,200 at 2160p
+    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
+    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+];
+
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
 pub(crate) const SPLIT: u32 = 4;

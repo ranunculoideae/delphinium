@@ -41,6 +41,7 @@ pub fn main() -> ExitCode {
         .ok()
         .and_then(|h| {
             shaders::emit::set_nvidia_wine(h.is_nvidia_wine());
+            shaders::emit::set_transposed_gradients(shaders::emit::nvidia_wine() && h.transposes_gradients());
             h.wave_lanes()
         });
     shaders::emit::set_host_max_wave(card.map_or(0, |l| l.1));

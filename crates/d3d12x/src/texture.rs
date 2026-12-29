@@ -94,8 +94,7 @@ impl Through {
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are, through a buffer (the host copies between
 /// two formats of one texel width in no other way). Refresh at the first
-/// read and after either texture changes. Adjacent lists sharing the same
-/// unchanged view can suppress the repeated copy at submission.
+/// read and after either texture changes.
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
@@ -114,32 +113,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let Some(through) = Through::for_view(&src, &dest) else { return false };
     list.uses(source, &src, COPY_SOURCE);
     list.uses(placed, &dest, COPY_DEST);
-    // A fresh word per eligible recording. Only a detached submission may
-    // suppress its copy. The default also covers synchronous and internal lists.
-    let gate = if before == [0, 0] {
-        list.scratch_view(8)
-    } else {
-        None
-    };
-    if let Some((_, _, _, ptr)) = &gate {
-        // SAFETY: a new 256-byte aligned mapping owned by this recording.
-        unsafe { ptr.cast::<u64>().write(1) };
-    }
-    list.alias_refreshed(pair, before, gate.as_ref().map(|g| g.3 as usize));
+    list.alias_refreshed(pair, before);
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
 
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        if let Some((buffer, offset, _, _)) = &gate {
-            list.list.SetPredication(&**buffer, *offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
-        }
-        copy_through(&list.list, &through.buffer, from, to, [0, 0],
-            through.parts.iter().map(|(a, b)| (a, b)));
-        if gate.is_some() {
-            list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-        }
-    }
+    copy_through(&list.list, &through.buffer, from, to, [0, 0],
+        through.parts.iter().map(|(a, b)| (a, b)));
     list.keep(&through.buffer);
     true
 }

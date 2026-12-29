@@ -71,7 +71,8 @@ pub(crate) struct Shadow {
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Last `watch::dirty_4k_since` asking recorded for `owned_upload` (0: untracked).
-    owned_watch: AtomicU64,
+    /// Held until the bytes it found are queued.
+    owned_watch: Mutex<u64>,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
@@ -489,17 +490,6 @@ pub(crate) fn has_card_dirty() -> bool {
     CARD_DIRTY.load(Ordering::Acquire)
 }
 
-pub(crate) fn dirty_card_keys(out: &mut Vec<usize>) {
-    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    for weak in carded.iter() {
-        if let Some(shadow) = weak.upgrade()
-            && shadow.card.as_ref().is_some_and(|c| c.has_dirty.load(Ordering::Acquire))
-        {
-            out.push(Arc::as_ptr(&shadow) as usize);
-        }
-    }
-}
-
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !CARD_DIRTY.swap(false, Ordering::AcqRel) {
         return Vec::new();
@@ -618,14 +608,10 @@ pub(crate) fn relay_fetched(number: u64) {
 /// asked at every declaration (6,900 a frame in that run), and a list of the
 /// ranges of every flight in the air was searched from the start each
 /// time.
-///
-/// `closed` holds the ranges declared only by [`Shadow::closing`]: closed
-/// to refreshes and with no snapshot (nothing of them is put back).
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
-    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -640,21 +626,16 @@ impl Pending {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
-        let (set, closed) = (&mut self.set, &mut self.closed);
+        let set = &mut self.set;
         self.list.retain(|r| {
             let kept = keep(r);
             if !kept {
                 set.remove(r);
-                closed.remove(r);
             }
             kept
         });
     }
 
-    /// Whether `range` is declared only as closed ([`Shadow::closing`]).
-    fn closed(&self, range: &(usize, usize)) -> bool {
-        !self.closed.is_empty() && self.closed.contains(range)
-    }
 }
 
 impl std::ops::Deref for Pending {
@@ -1628,11 +1609,6 @@ impl Shadow {
         }
     }
 
-    /// The copy's own number (see the field).
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
@@ -1769,7 +1745,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
-            owned_watch: AtomicU64::new(0),
+            owned_watch: Mutex::new(0),
             pending: Mutex::default(),
             has_pending: AtomicBool::new(false),
             flights: Mutex::default(),
@@ -2056,37 +2032,6 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
-    /// At submission: a card copy of a flight writes `[address, address +
-    /// len)` of this copy from another copy's bytes (`crate::host`'s
-    /// refreshes done on the card, its `Closed` ranges). As [`Shadow::writing`]
-    /// for refreshes (they leave the range alone until the flight lands)
-    /// and for the flights' counts, but with no snapshot: nothing of such a
-    /// range is put back into title memory, and the title's bytes are not
-    /// put in beside it either ([`Shadow::merge_under_writes`]: the card
-    /// copy would write over them).
-    ///
-    /// Five runs: these ranges were declared with `writing`, and in
-    /// windows mapped in the card's memory ([`WINDOW_MAPPED_MOST`]) its
-    /// snapshot read them over the bus, write-combined:
-    /// under 1 MB a frame took the snapshots from 2.3 ms (a run that had no
-    /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
-    /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
-    pub(crate) fn closing(&self, address: usize, len: usize) {
-        self.needs_merge_baseline();
-        if self.owned {
-            return;
-        }
-        let range = (address, address + len);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
-        if pending.contains(&range) {
-            return;
-        }
-        pending.push(range);
-        pending.closed.insert(range);
-        self.has_pending.store(true, Ordering::Release);
-    }
-
     /// At submission, after the range's refresh: a submitted list's shaders
     /// write this range. Its bytes are kept to tell later what the GPU wrote:
     /// one snapshot per copy and submission, each byte taken once, when the
@@ -2111,14 +2056,9 @@ impl Shadow {
             let mut flights = locked(&self.flights, 3);
             flights.declare(range, PREPARED.load(Ordering::Relaxed));
         }
-        // Dispatches declare the same ranges thousands of times. A range
-        // declared closed only (`closing`) has no snapshot yet: it gets one
-        // now, as a range shaders write.
+        // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
-            if !pending.closed(&range) || self.card.is_some() {
-                return;
-            }
-            pending.closed.remove(&range);
+            return;
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
@@ -2133,9 +2073,8 @@ impl Shadow {
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
         for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+            // (Most declared ranges lie elsewhere in the copy.)
+            if e <= address || a >= address + len || (a, e) == range {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
@@ -2310,49 +2249,6 @@ impl Shadow {
         self.has_pending.load(Ordering::Acquire)
     }
 
-    /// Whether [`Shadow::update`] of `[address, address + len)` would leave
-    /// title bytes behind, and why: a range shaders may be writing holds a
-    /// page the title wrote since the copy last took it. The answer comes
-    /// from the write-watch journal alone, as the submission's one asking
-    /// left it (`crate::watch::asked`); where the journal cannot say it is
-    /// yes. A page the copy never took whole counts as written if the title
-    /// ever wrote it. Why: 0 the memory
-    /// is not write-watched, 1 the submission's asking did not cover the
-    /// range (view memory that is guarded and not write-watched), 2 the
-    /// journal has a page there that the title wrote since the copy took
-    /// it (whole 64 KiB pages: the title may have written other bytes of
-    /// the page than the declared ones).
-    pub(crate) fn stale_why(&self, address: usize, len: usize) -> Option<usize> {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return None;
-        }
-        let busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|&&(a, e)| a < to && e > from)
-            .map(|&(a, e)| (a.max(from), e.min(to)))
-            .collect();
-        if busy.is_empty() {
-            return None;
-        }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return Some(0);
-        }
-        let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
-            None => Some(1),
-        })
-    }
-
     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
     /// title changed into the copy, in the ranges shaders may be writing,
     /// and only those bytes, so that what the shaders write beside them
@@ -2383,7 +2279,7 @@ impl Shadow {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending
                 .iter()
-                .filter(|&&(a, e)| a < to && e > from && !pending.closed(&(a, e)))
+                .filter(|&&(a, e)| a < to && e > from)
                 .map(|&(a, e)| (a.max(from), e.min(to)))
                 .collect()
         };
@@ -3572,7 +3468,7 @@ fn arm_owned_watch(shadow: &Shadow) {
         let start = shadow.start as usize;
         let end = shadow.start.saturating_add(shadow.len) as usize;
         if let Some((now, _)) = crate::watch::dirty_4k_since(start, end, 0) {
-            shadow.owned_watch.fetch_max(now, Ordering::AcqRel);
+            *shadow.owned_watch.lock().unwrap_or_else(|e| e.into_inner()) = now;
         }
     }
 }
@@ -3588,39 +3484,31 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, range: Option<(usize, usize)>
     let Some((src_addr, at, len)) = upload_span(shadow, range) else {
         return;
     };
-    let full = src_addr == shadow.start && len == shadow.len;
-    if matches!(why, Upload::Written) && shadow.readback.is_none() && full && len >= DIRTY_WATCH_MIN {
-        let prev = shadow.owned_watch.load(Ordering::Acquire);
-        if prev != 0 {
-            let end = src_addr.saturating_add(len) as usize;
-            if let Some((now, runs)) = crate::watch::dirty_4k_since(src_addr as usize, end, prev) {
-                shadow.owned_watch.fetch_max(now, Ordering::AcqRel);
-                for (r_start, r_end) in runs {
-                    let r_len = (r_end - r_start) as u64;
-                    let r_at = at + (r_start as u64 - src_addr);
-                    let mut made: Option<crate::staging::Made> = None;
-                    let Some(piece) = cut_owned_piece(r_len, &mut made) else {
-                        no_upload(shadow);
-                        return;
-                    };
-                    drop(made);
-                    fill_upload(&piece, shadow, why, r_start as u64, r_len);
-                    push_owned_send(piece, shadow, r_at, r_len);
-                }
-                return;
-            }
-        } else {
-            arm_owned_watch(shadow);
+    let end = src_addr.saturating_add(len) as usize;
+    let mut runs = vec![(src_addr as usize, end)];
+    // Held until the last piece is queued: another thread's close finds these bytes queued, not
+    // only no longer dirty, and its newer bytes go up after them.
+    let mut watch = shadow.owned_watch.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(why, Upload::Written)
+        && shadow.readback.is_none()
+        && (src_addr, len) == (shadow.start, shadow.len)
+        && len >= DIRTY_WATCH_MIN
+        && let Some((now, dirty)) = crate::watch::dirty_4k_since(src_addr as usize, end, *watch)
+    {
+        if std::mem::replace(&mut *watch, now) != 0 {
+            runs = dirty;
         }
     }
-    let mut made: Option<crate::staging::Made> = None;
-    let Some(piece) = cut_owned_piece(len, &mut made) else {
-        no_upload(shadow);
-        return;
-    };
-    drop(made);
-    fill_upload(&piece, shadow, why, src_addr, len);
-    push_owned_send(piece, shadow, at, len);
+    for (from, to) in runs {
+        let (from, len) = (from as u64, (to - from) as u64);
+        let Some(piece) = cut_owned_piece(len, &mut None) else {
+            *watch = 0;
+            no_upload(shadow);
+            return;
+        };
+        fill_upload(&piece, shadow, why, from, len);
+        push_owned_send(piece, shadow, at + (from - src_addr), len);
+    }
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -4830,5 +4718,70 @@ mod grid_start_tests {
             "Memo 4T x 21.6k lookups/frame (5700 buffers): old exact-hash+BTree={old_ms:.3} ms/f, new 8-span={new_ms:.3} ms/f ({:.1}x faster)",
             old_ms / new_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod owned_upload_tests {
+    use super::*;
+
+    /// Two threads write their own parts of one buffer, close it and submit: one nearly all of
+    /// it, one the last page. Whatever a thread wrote before its close is on the copy once it has
+    /// taken the uploads waiting.
+    #[test]
+    #[ignore = "requires D3D12, alone: another test's submission takes the uploads"]
+    fn a_close_leaves_no_bytes_behind_for_another_threads_upload() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        const LEN: usize = 1 << 20;
+        const ROUNDS: u32 = 1000;
+        // SAFETY: a new allocation.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(base, 0);
+        let shadow = Arc::new(Shadow::owned_copy(base as u64, LEN as u64, false).expect("D3D12"));
+        // What the card's copy would hold, the uploads run in their order.
+        let card = Mutex::new(vec![0u8; LEN]);
+        let submit = || {
+            let mut card = card.lock().unwrap();
+            for send in owned_sends(1) {
+                let mut data = std::ptr::null_mut();
+                // SAFETY: an upload buffer, `len` bytes from `offset` in it.
+                let from = unsafe {
+                    send.upload.Map(0, None, Some(&mut data)).unwrap();
+                    std::slice::from_raw_parts(data.cast::<u8>().add(send.offset as usize), send.len as usize)
+                };
+                card[send.at as usize..][..send.len as usize].copy_from_slice(from);
+            }
+            card
+        };
+        let stale = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for part in [0..LEN - 4096, LEN - 4096..LEN] {
+                let (shadow, submit, stale) = (&shadow, &submit, &stale);
+                s.spawn(move || {
+                    for round in 1..=ROUNDS {
+                        for at in part.clone().step_by(4096) {
+                            // SAFETY: this thread's part of the allocation.
+                            unsafe { ((base + at) as *mut u32).write_volatile(round) };
+                        }
+                        owned_upload(shadow, Upload::Written, None);
+                        let card = submit();
+                        let old = part
+                            .clone()
+                            .step_by(4096)
+                            .any(|at| card[at..at + 4] != round.to_ne_bytes());
+                        stale.fetch_add(old as u64, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        drop(shadow);
+        // SAFETY: the allocation above, nothing left that reads it.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(stale.into_inner(), 0, "submissions of {} without the bytes just written", 2 * ROUNDS);
     }
 }
